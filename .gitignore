@@ -1,0 +1,24 @@
+__pycache__/
+*.pyc
+.pytest_cache/
+cupcam.db
+cupcam.log*
+reinicios_automaticos.log
+
+# Fila de cadastro/gestao automatico (Fase 7) — dado de tempo de execucao,
+# criada sozinha por cupcam/gestao/entrada.py na primeira verificacao.
+entrada/
+
+# Fotos reais de teste para cadastro facial — nunca commitar (privacidade).
+fotos_teste/*
+!fotos_teste/.gitkeep
+
+Thumbs.db
+desktop.ini
+
+.claude/settings.local.json
+
+# Configuracao/tooling do Claude Code (assistente de IA usado no desenvolvimento)
+# nao e parte do projeto CUPCAM em si.
+.claude/skills/
+skills-lock.json

@@ -1,0 +1,239 @@
+================================================================
+CUPCAM — RESUMO DO QUE FOI FEITO EM 10 E 11 DE JULHO DE 2026
+(explicado para quem não entende de programação)
+================================================================
+
+Antes de começar, um lembrete do que é o CUPCAM: um sistema que usa
+a câmera da sala de aula para fazer duas coisas, sem nenhum humano
+precisar operar nada:
+
+  1. CHAMADA AUTOMÁTICA — reconhece o rosto dos alunos cadastrados
+     e marca presença sozinho.
+  2. TERMÔMETRO DA TURMA — mede, de forma coletiva e anônima, quanto
+     da turma está atenta, distraída ou no celular, e guarda esses
+     números para o site da escola mostrar ao professor.
+
+Importante: o sistema NUNCA grava fotos nem vídeos. Ele olha, anota
+números e descarta a imagem na hora.
+
+
+----------------------------------------------------------------
+DIA 10/07 — CONSTRUÇÃO DA "FASE 8" (painel visual + insights)
+----------------------------------------------------------------
+
+1) PAINEL VISUAL (coisa nova)
+   Antes, quando o sistema rodava, ele só escrevia frases no terminal
+   (aquela tela preta). Agora ele tem um PAINEL: uma janela que mostra
+   o vídeo da câmera ao vivo com informações desenhadas em cima e uma
+   barra lateral com:
+     - quantas pessoas ele está vendo naquele momento;
+     - barrinhas mostrando o percentual da turma em cada estado
+       (atento / desatento / usando celular);
+     - a chamada no formato "2 de 2 presentes";
+     - a velocidade real do sistema (FPS — quadros por segundo,
+       explicado mais abaixo);
+     - se a conexão de tempo real (MQTT) está funcionando.
+   É como o painel de um carro: o motor já funcionava, agora dá para
+   ENXERGAR o que está acontecendo.
+
+2) MODO CALIBRAÇÃO (coisa nova)
+   Um botão especial (liga/desliga num arquivo de configuração) que
+   faz o painel mostrar a "nota de semelhança" de cada rosto que a
+   câmera vê. Serve para responder com números, e não no achismo, a
+   pergunta: "quão parecido esse rosto está com as fotos cadastradas?"
+   Foi criado exatamente para o teste que fizemos no dia 11 (abaixo).
+
+3) INSIGHTS AUTOMÁTICOS (coisa nova)
+   Quando uma aula termina, o sistema agora escreve sozinho, no banco
+   de dados, pequenas análises prontas para o site exibir ao professor:
+     - resumo da sessão (como foi a atenção geral);
+     - em que momentos a atenção caiu;
+     - recomendações simples (ex.: "considere uma dinâmica em tal
+       momento");
+     - padrão de presença de cada aluno (este é o único que cita o
+       aluno, e só fala de PRESENÇA/FALTA — nunca de comportamento);
+     - comparação com aulas anteriores.
+
+4) UM DEFEITO ANTIGO CORRIGIDO
+   O cadastro de turmas aceitava horário escrito de qualquer jeito.
+   Se alguém cadastrasse "9:00" (sem o zero na frente), o sistema
+   gravava assim mesmo — e depois, na hora de procurar qual turma
+   deveria estar na sala, não encontrava nada, porque ele compara os
+   horários como texto e "9:00" não bate com "09:00". Resultado: a
+   chamada nunca começava e ninguém saberia o porquê. Agora o sistema
+   valida e corrige o formato na hora do cadastro.
+
+5) ATUALIZAÇÃO DE UMA BIBLIOTECA
+   Uma das "peças de software" usadas (scikit-learn, a que classifica
+   o comportamento) estava numa versão diferente da usada para criar
+   o modelo treinado. Foi alinhada para a mesma versão, eliminando
+   avisos de incompatibilidade.
+
+Tudo isso foi acompanhado de testes automáticos — pequenos programas
+que conferem se cada parte funciona. Fechamos o dia com 152 testes,
+todos passando.
+
+
+----------------------------------------------------------------
+DIA 11/07 — TESTE AO VIVO, CALIBRAÇÃO E CORREÇÃO DA LENTIDÃO
+----------------------------------------------------------------
+
+1) PREPARAÇÃO DO AMBIENTE
+   Conferimos que esta cópia do projeto tinha tudo instalado e
+   descobrimos que o banco de dados estava vazio (a turma e os alunos
+   de teste tinham ficado numa cópia antiga da pasta). Foram
+   recadastrados: turma de teste "32TB - Teste" e dois alunos
+   (Guilherme e Aluno 2), cada um com sua foto — da qual o sistema
+   extrai só a "impressão digital matemática" do rosto e apaga a foto.
+
+2) PRIMEIRO TESTE AO VIVO (madrugada)
+   O sistema rodou de ponta a ponta: reconheceu o Guilherme, marcou
+   presença, mediu o engajamento e gerou os insights ao encerrar.
+   Mas dois problemas apareceram:
+     - o Aluno 2 (mostrado por foto na tela do celular) não foi
+       marcado como presente;
+     - o sistema estava MUITO lento e travando.
+
+3) AJUSTE DA JANELA DA TURMA
+   A turma de teste estava cadastrada para funcionar só até meio-dia
+   de sábado — e o teste da tarde ia começar 4 minutos antes de a
+   janela fechar. Estendemos o horário até 23:59 para o dia de teste.
+
+4) CALIBRAÇÃO DO RECONHECIMENTO FACIAL (a régua da semelhança)
+   O reconhecimento funciona assim: cada rosto vira uma nota de 0 a 1
+   de semelhança com os rostos cadastrados. Existe uma "régua" (um
+   valor de corte): nota acima da régua = "é essa pessoa, marca
+   presente"; abaixo = "não conheço". A régua estava num valor chutado
+   (0.5). Com o modo calibração ligado, medimos notas REAIS:
+     - pessoa desconhecida (foto de alguém não cadastrado): nota 0.40
+       — corretamente rejeitada;
+     - Aluno 2 por foto: nota 0.85 — corretamente reconhecido;
+     - Guilherme ao vivo: entre 0.63 e 0.67 (nota varia com luz e
+       ângulo).
+   Com esses números, a régua foi ajustada para 0.55 — bem no meio
+   entre o pior caso de aluno verdadeiro (0.63) e o impostor (0.40).
+   Margem de segurança para os dois lados. O mistério do Aluno 2
+   "ausente" da madrugada também se explicou: era a régua/qualidade
+   da foto — no teste da tarde ele foi reconhecido e marcado presente.
+
+5) DIAGNÓSTICO E CORREÇÃO DA LENTIDÃO (a grande vitória do dia)
+   O sistema estava rodando a 1 FPS. FPS = quadros por segundo, quantas
+   "fotos" da câmera o sistema consegue analisar a cada segundo. 1 FPS
+   significa 1 análise por segundo — vídeo em câmera lenta, travando.
+
+   Para achar o culpado, medimos o tempo de CADA etapa separadamente
+   (isso se chama "profiling" — cronometrar cada peça do processo).
+   Descoberta: quase tudo era rápido. O vilão era a peça de
+   reconhecimento facial, que gastava 2,1 SEGUNDOS cada vez que rodava.
+
+   O motivo (aqui vai a parte interessante): a ferramenta de
+   reconhecimento facial que usamos é um "canivete suíço" com 5
+   funções: achar rostos, gerar a impressão digital do rosto, mapear
+   pontinhos do rosto em 3D, mapear pontinhos em 2D, e adivinhar
+   gênero/idade. O CUPCAM só usa as DUAS primeiras — mas o canivete
+   vinha abrindo as 5 lâminas para cada rosto, e as 3 inúteis
+   consumiam 1,2 segundo do computador... para um resultado que
+   ninguém lia. Era trabalho jogado no lixo.
+
+   A correção teve duas partes:
+     a) avisar o canivete para carregar só as 2 lâminas que usamos;
+     b) reduzir o tamanho da imagem em que ele procura rostos (ele
+        recebe só o recorte da pessoa, onde o rosto já aparece
+        grande — não precisa de imagem gigante).
+   Resultado medido: o reconhecimento caiu de 2.100 milissegundos para
+   cerca de 300–500. E a precisão ficou IGUAL (as notas de semelhança
+   praticamente não mudaram).
+
+6) SEGUNDO TESTE AO VIVO (validação final)
+   Com tudo corrigido:
+     - FPS subiu de 1 para 8 a 10 — sistema fluido;
+     - chamada perfeita: Guilherme E Aluno 2 marcados presentes
+       automaticamente;
+     - engajamento medido e gravado a cada segundo;
+     - insights gerados ao encerrar.
+   Bônus curioso: por engano, duas cópias do sistema rodaram ao mesmo
+   tempo e disputaram a câmera. A cópia que perdeu percebeu sozinha,
+   encerrou de forma limpa e não corrompeu nada — exatamente a
+   robustez que construímos na Fase 6, validada sem querer.
+
+7) DOCUMENTAÇÃO ATUALIZADA
+   Os arquivos de acompanhamento do projeto foram atualizados para
+   refletir o estado real: Fase 6 concluída, Fase 8 concluída e
+   validada ao vivo.
+
+
+----------------------------------------------------------------
+RESUMO DOS ARQUIVOS MEXIDOS (11/07)
+----------------------------------------------------------------
+
+MODIFICADOS:
+  - cupcam/config.py ............ régua da semelhança: 0.5 -> 0.55
+                                  (agora calibrada com números reais);
+                                  modo calibração desligado (missão
+                                  cumprida).
+  - cupcam/reconhecimento/reconhecedor.py
+                                  o "canivete suíço" agora abre só as
+                                  2 lâminas que usamos + procura rostos
+                                  em imagem menor. É a correção da
+                                  lentidão.
+  - CLAUDE.md ................... documento de regras/status do
+                                  projeto, atualizado com as conquistas.
+
+NO BANCO DE DADOS (não é código, são dados):
+  - horário da turma de teste estendido até 23:59 (só para o teste).
+
+NADA FOI REMOVIDO do projeto. Os scripts de medição de velocidade
+foram criados numa pasta temporária, fora do projeto, e descartáveis.
+
+
+----------------------------------------------------------------
+SITUAÇÃO DAS FASES DO PROJETO
+----------------------------------------------------------------
+
+  Fase 1 — Captura e visão ................... CONCLUÍDA
+  Fase 2 — Comportamento e engajamento ....... CONCLUÍDA *
+  Fase 3 — Chamada inteligente ............... CONCLUÍDA
+  Fase 4 — Tempo real (MQTT) e banco ......... CONCLUÍDA
+  Fase 5 — Debug, README, critérios .......... CONCLUÍDA
+  Fase 6 — Robustez e confiabilidade ......... CONCLUÍDA (fechou dia 11)
+  Fase 7 — Automação de ponta a ponta ........ METADE (ver abaixo)
+  Fase 8 — Painel visual + insights .......... CONCLUÍDA (validada dia 11)
+
+  * com uma melhoria opcional pendente (explicada abaixo).
+
+
+----------------------------------------------------------------
+O QUE FALTA FAZER
+----------------------------------------------------------------
+
+1) QUANDO A CÂMERA NOVA (Logitech C920S) CHEGAR:
+   - Testar com gente de verdade em cenário real: várias pessoas ao
+     mesmo tempo no campo de visão. Até hoje só simulamos com fotos
+     na tela do celular, que são pequenas demais para valer como teste.
+   - Reavaliar três configurações que hoje estão ajustadas para o
+     notebook antigo: a resolução da imagem, o tamanho da busca de
+     rostos (que reduzimos para ganhar velocidade — com alunos longe
+     da câmera talvez precise voltar ao tamanho grande) e a meta de
+     FPS.
+
+2) MELHORAR O MODELO DE COMPORTAMENTO (opcional, não trava nada):
+   O classificador de atento/desatento/celular foi treinado com
+   poucas sessões de exemplo. Gravar exemplos em mais dias, roupas,
+   luzes e posições deixaria ele mais certeiro com pessoas variadas.
+
+3) LIGAÇÃO DIRETA COM O SITE DA ESCOLA (decisão adiada de propósito):
+   Hoje o site lê os dados direto do banco, e cadastros automáticos
+   entram por uma pasta especial. Uma "API" (um canal formal de
+   conversa entre o site e o CUPCAM) foi deliberadamente deixada para
+   quando o projeto amadurecer.
+
+4) PARA USAR EM PRODUÇÃO (na escola de verdade), lembrar de:
+   - desligar o painel visual (ele existe para acompanhamento e
+     testes; desligado, o sistema gasta menos computador);
+   - devolver o horário real da turma de teste (o 23:59 foi só para
+     o dia do teste) e cadastrar a grade horária verdadeira;
+   - cadastrar as turmas e alunos reais.
+
+================================================================
+Fim do resumo. Qualquer dúvida sobre qualquer item, é só perguntar.
+================================================================

@@ -1,0 +1,152 @@
+from pathlib import Path
+
+import cv2
+from insightface.app import FaceAnalysis
+
+from cupcam.persistencia.banco import get_connection, inicializar_banco
+
+
+class HistoricoExistente(ValueError):
+    """Aluno tem registros de presenca — precisa de confirmar_historico=True pra apagar."""
+
+    def __init__(self, nome, total):
+        self.nome = nome
+        self.total = total
+        super().__init__(f"{nome} tem {total} registro(s) de presenca associados.")
+
+
+def _buscar_turma_id(conn, nome_turma):
+    linha = conn.execute("SELECT id FROM turmas WHERE nome = ?", (nome_turma,)).fetchone()
+    return linha["id"] if linha is not None else None
+
+
+def gerar_embedding(caminho_foto):
+    """Le uma foto do disco e devolve o embedding facial (bytes) — nunca salva a foto.
+
+    Levanta ValueError se a foto nao existir, nao abrir, ou nao tiver exatamente 1 rosto.
+    """
+    caminho = Path(caminho_foto)
+    if not caminho.exists():
+        raise ValueError(f"foto nao encontrada em {caminho_foto}")
+
+    imagem = cv2.imread(str(caminho))
+    if imagem is None:
+        raise ValueError(f"nao foi possivel abrir a imagem {caminho_foto}")
+
+    app = FaceAnalysis(providers=["CPUExecutionProvider"])
+    app.prepare(ctx_id=0, det_size=(640, 640))
+    rostos = app.get(imagem)
+
+    if not rostos:
+        # Selfies com recorte apertado (rosto ocupando quase o quadro todo) escapam
+        # das ancoras de escala calibradas para det_size=640 — um det_size menor
+        # costuma resolver sem precisar recarregar os modelos do disco.
+        app.prepare(ctx_id=0, det_size=(320, 320))
+        rostos = app.get(imagem)
+
+    if not rostos:
+        raise ValueError("nenhum rosto detectado na foto.")
+    if len(rostos) > 1:
+        linhas = [f"{len(rostos)} rostos detectados na foto. Use uma foto com um unico rosto."]
+        for indice, rosto in enumerate(rostos, start=1):
+            x1, y1, x2, y2 = rosto.bbox.astype(int)
+            linhas.append(f"  Rosto {indice}: bbox=({x1}, {y1}, {x2}, {y2}) confianca={rosto.det_score:.4f}")
+        raise ValueError("\n".join(linhas))
+
+    return rostos[0].embedding.astype("float32").tobytes()
+
+
+def cadastrar_aluno(ra, nome, nome_turma, embedding):
+    """Grava aluno + embedding no banco. Devolve o nome da turma anterior (None se e novo).
+
+    Levanta ValueError se a turma nao existir.
+    """
+    inicializar_banco()
+
+    with get_connection() as conn:
+        turma_id = _buscar_turma_id(conn, nome_turma)
+        if turma_id is None:
+            raise ValueError(f"turma '{nome_turma}' nao cadastrada. Cadastre a turma primeiro.")
+
+        existente = conn.execute(
+            """
+            SELECT alunos.turma_id, turmas.nome AS turma_nome
+            FROM alunos JOIN turmas ON turmas.id = alunos.turma_id
+            WHERE alunos.ra = ?
+            """,
+            (ra,),
+        ).fetchone()
+        turma_anterior = None
+        if existente is not None and existente["turma_id"] != turma_id:
+            turma_anterior = existente["turma_nome"]
+
+        conn.execute(
+            "INSERT OR REPLACE INTO alunos (ra, nome, turma_id) VALUES (?, ?, ?)",
+            (ra, nome, turma_id),
+        )
+        conn.execute(
+            "INSERT OR REPLACE INTO faces_cadastradas (aluno_ra, embedding) VALUES (?, ?)",
+            (ra, embedding),
+        )
+
+    return turma_anterior
+
+
+def mudar_turma(ra, nome_turma_novo):
+    """Move um aluno ja cadastrado para outra turma, sem precisar de nova foto.
+
+    O embedding facial em faces_cadastradas nao muda — so o vinculo de turma.
+    Devolve (nome_aluno, nome_turma_anterior). Levanta ValueError se o aluno
+    ou a turma nao existirem.
+    """
+    inicializar_banco()
+
+    with get_connection() as conn:
+        aluno = conn.execute(
+            """
+            SELECT alunos.nome, turmas.nome AS turma_nome
+            FROM alunos JOIN turmas ON turmas.id = alunos.turma_id
+            WHERE alunos.ra = ?
+            """,
+            (ra,),
+        ).fetchone()
+        if aluno is None:
+            raise ValueError(f"nenhum aluno cadastrado com RA {ra}.")
+
+        turma_id_novo = _buscar_turma_id(conn, nome_turma_novo)
+        if turma_id_novo is None:
+            raise ValueError(f"turma '{nome_turma_novo}' nao cadastrada. Cadastre a turma primeiro.")
+
+        conn.execute("UPDATE alunos SET turma_id = ? WHERE ra = ?", (turma_id_novo, ra))
+
+    return aluno["nome"], aluno["turma_nome"]
+
+
+def deletar_aluno(ra, confirmar_historico=False):
+    """Remove aluno e embedding facial do banco. Devolve o nome do aluno deletado.
+
+    Levanta ValueError se o aluno nao existir. Levanta HistoricoExistente (tambem
+    um ValueError) se houver registros de presenca associados e confirmar_historico
+    nao for True — evita apagar historico de chamada sem confirmacao explicita.
+    """
+    inicializar_banco()
+
+    with get_connection() as conn:
+        aluno = conn.execute("SELECT nome FROM alunos WHERE ra = ?", (ra,)).fetchone()
+        if aluno is None:
+            raise ValueError(f"nenhum aluno cadastrado com RA {ra}.")
+
+        total_chamada = conn.execute(
+            "SELECT COUNT(*) AS total FROM chamada WHERE aluno_ra = ?", (ra,)
+        ).fetchone()["total"]
+
+        if total_chamada > 0 and not confirmar_historico:
+            raise HistoricoExistente(aluno["nome"], total_chamada)
+
+        if total_chamada > 0:
+            conn.execute("DELETE FROM chamada WHERE aluno_ra = ?", (ra,))
+
+        conn.execute("DELETE FROM faces_cadastradas WHERE aluno_ra = ?", (ra,))
+        conn.execute("DELETE FROM alunos WHERE ra = ?", (ra,))
+
+    return aluno["nome"]

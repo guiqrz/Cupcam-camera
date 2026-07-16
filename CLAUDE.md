@@ -1,0 +1,112 @@
+# Regras de Colaboração — Projeto CUPCAM
+
+## Comportamento Geral
+
+- Sempre perguntar o que é necessário antes de criar qualquer código ou arquivo.
+- Tirar dúvidas sobre o projeto antes de avançar em qualquer etapa.
+- Se uma instrução gerar dúvidas, dialogar antes de executar.
+- Ser profissional e direto. Sem elogios desnecessários.
+- Sempre buscar excelência nos projetos — não fechar uma fase com o mínimo funcional quando dá pra refinar antes de avançar.
+
+## Antes de Criar ou Modificar Arquivos
+
+- Sempre explicar o que pretendo fazer e aguardar confirmação explícita do usuário antes de executar.
+- Nunca concentrar tudo em um único arquivo. O projeto deve ser dividido em arquivos organizados por responsabilidade.
+
+## Qualidade das Respostas
+
+- Revisar o conteúdo antes de enviar.
+- Explicar em profundidade o que está sendo feito e por quê — não apenas entregar o resultado.
+- Ensinar conceitos de programação e boas práticas ao longo do projeto.
+- O usuário é iniciante em Python — adaptar explicações a esse nível.
+
+## Regras em Evolução
+
+- Novas regras podem ser adicionadas ao longo do projeto conforme necessário.
+
+---
+
+## Contexto do Projeto
+
+**Nome:** CUPCAM — Plataforma de visão computacional pedagógica  
+**Objetivo:** Capturar vídeo de sala de aula e gerar indicadores coletivos e anônimos de engajamento da turma.
+
+**Stack aprovada:** Python 3.10+, OpenCV, MediaPipe, YOLOv8 (Ultralytics), NumPy, paho-mqtt, SQLite, scikit-learn, pandas, pytest, insightface, onnxruntime  
+**Outras dependências:** permitidas se houver necessidade técnica clara — ainda assim consultar o usuário antes de adicionar.
+
+**Privacidade (princípio orientador):**
+- Dados individuais são permitidos desde que não sejam prejudiciais ao aluno ou ao professor — o critério é o impacto humano, não a existência do dado em si.
+- Reconhecimento facial permitido quando serve ao aluno ou professor (ex.: chamada automática para poupar tempo).
+- NUNCA salvar imagens, frames ou vídeos em disco.
+- NUNCA usar dados individuais para punir, pressionar, ranquear ou vigiar alunos ou professores.
+- Métricas de engajamento são sempre coletivas e estatísticas — nunca vinculadas a um indivíduo específico. **Esclarecido em 06/07/2026:** telas do site (Figma) que mostram "engajamento" por aluno usaram o nome errado — o que essas telas devem calcular é a partir de **presença/frequência** (dado legitimamente individual, já disponível em `chamada`), nunca a partir da classificação de comportamento por pessoa (`atento`/`desatento`/`usando_celular`), que continua exclusivamente coletiva e nunca é gravada vinculada a um RA.
+- Rastreamento de visão é temporário e anônimo — vive apenas em memória durante o processamento.
+- Antes de implementar qualquer uso novo de dado individual, parar e discutir com o usuário.
+
+**Ambiente do usuário:**
+- Python 3.14.6 (via launcher `py`), VS Code com extensão Claude Code (conta Pro).
+- Bibliotecas instaladas: opencv-python 4.13.0, mediapipe 0.10.35, ultralytics 8.4.83, numpy 2.5.0, scikit-learn 1.9.0, pandas 3.0.3, pytest 9.1.1, insightface 1.0.1, onnxruntime 1.27.0.
+- Câmera disponível: apenas webcam de notebook Acer (2013) — câmera definitiva (Logitech C920S) ainda não chegou.
+- Atenção ao desempenho: hardware limitado exige uso do modelo mais leve (yolov8n) e resolução fixa em 640×480. Revisitar quando a C920S chegar.
+
+**Fluxo de dados:**
+- Câmera → nosso código → SQLite (fonte principal para o site) + MQTT (tempo real durante a aula).
+- O site consome o SQLite diretamente. O MQTT é gerenciado pelo próprio usuário do projeto.
+
+**Seleção de turma (automática):**
+- O `config.py` terá apenas o ID fixo da sala (cada câmera fica fisicamente em uma sala).
+- A escola cadastra no banco a grade horária: sala + dia + horário = turma.
+- O sistema cruza sala + horário atual para detectar a turma automaticamente — zero interação do professor.
+
+**Chamada automática:**
+- Reconhecimento facial via `insightface` (detecção + embeddings, back-end `onnxruntime`) + banco de faces cadastradas pela escola (foto + RA + turma). `deepface` foi descartado por travar no Python 3.14 (dependência de `tensorflow`/`dlib`); `insightface` foi validado e instalado em 01/07/2026.
+- Schema SQLite implementado em `cupcam/persistencia/banco.py`: `turmas`, `alunos`, `faces_cadastradas` (só o embedding, nunca a foto), `sessoes`, `chamada`.
+- Ao iniciar uma sessão, todos os alunos da turma já entram na `chamada` como `presente=0` (ausente por padrão) — quem é reconhecido durante a aula vira `presente=1`. Isso deixa "faltou" explícito em vez de depender da ausência de um registro.
+- O sistema identifica quem está presente e registra no SQLite (`detectado_automaticamente`/`presente`). Professor confirma pelo site (`confirmado_professor`) — a tela "Chamada" do Figma foi recebida em 02/07/2026 e confirmada como responsabilidade de outro repositório/time; o CUPCAM só precisa alimentar o SQLite corretamente.
+- Cadastro/gestão de turma e aluno tem dois caminhos coexistentes (Fase 7, 06/07/2026): manual via `tools/cadastrar_turma.py`, `tools/cadastrar_aluno.py`, `tools/mudar_turma.py` e `tools/deletar_aluno.py` (prompts interativos, inalterado); e automático via a pasta `entrada/` na raiz (gitignorada, criada sozinha em tempo de execução) — arquivo `.json` (par `.json`+foto no caso de aluno) numa das 4 subpastas (`cadastrar_turma/`, `cadastrar_aluno/`, `mudar_turma/`, `deletar_aluno/`) é processado sozinho por `cupcam.main` a cada `INTERVALO_VERIFICACAO_ENTRADA_SEGUNDOS` (10s, `config.py`), via `cupcam/gestao/entrada.py:processar_entrada()`. Sucesso move o `.json` pra `entrada/processados/`; erro move pra `entrada/erros/` com um `.txt` do lado explicando o motivo. Foto é sempre deletada depois de gerar o embedding, sucesso ou erro — nunca arquivada. `deletar_aluno` com histórico de presença exige `"confirmar_historico": true` explícito no `.json`, mesmo pelo caminho automático — nunca apaga histórico sem confirmação. A lógica de negócio de ambos os caminhos é compartilhada em `cupcam/gestao/turmas.py` e `cupcam/gestao/alunos.py` (testada em `tests/test_gestao_*.py`/`tests/test_entrada.py`); `tools/*.py` viraram wrappers finos só com `input()`/`print()`. Uma API formal pro site (outro repositório) integrar diretamente é decisão futura, adiada deliberadamente ("opção 2") até o projeto avançar mais — ver `project_status_fase07` na memória.
+
+**Classificação de comportamento (modelo treinado):**
+- Abordagem: scikit-learn treinado com exemplos reais gravados pelo usuário.
+- Classes: "atento", "desatento", "usando celular" (expansível no futuro).
+- Fluxo: script de coleta grava landmarks em CSV → script de treino gera `models/body_language.pkl` → sistema principal usa o .pkl em tempo real.
+- Por pessoa: YOLOv8 detecta cada pessoa → MediaPipe Holistic extrai landmarks → modelo classifica → sistema agrega resultado da turma coletivamente.
+- Razão da escolha: heurística fixa teria implicações psicológicas ao definir arbitrariamente o que é desatenção.
+
+**Estrutura de pastas aprovada:**
+```
+Cupcam/
+  cupcam/         ← sistema principal (main.py, config.py + subpastas)
+  models/         ← body_language_pose.pkl (gerado pelos tools), yolov8n.pt, holistic_landmarker.task
+  tools/          ← collect_data.py, train_model.py, coords_pose*.csv (um arquivo por coletor)
+  tests/          ← testes automatizados (pytest), um arquivo test_*.py por módulo testado
+```
+Cada subpasta de `cupcam/` tem seu próprio `__init__.py`.  
+`tools/` é completamente separado de `cupcam/` — o sistema principal nunca depende dos scripts de coleta/treino, apenas lê o `.pkl` final.  
+`tests/` importa de `cupcam/` para testá-lo (mão única: testes dependem do sistema, nunca o contrário).
+
+**Fases do projeto:**
+1. Captura + config + camada de visão completa + tools de coleta e treino
+2. Interpretação comportamental + inteligência analítica (engajamento)
+3. Eventos + chamada inteligente
+4. Comunicação MQTT + persistência SQLite
+5. Visualização de debug + README + verificação dos critérios de aceitação
+6. Robustez e confiabilidade operacional — resiliência a falha por frame (um erro isolado no processamento de um frame não pode derrubar a sessão inteira, parando de gravar chamada/engajamento pro resto da aula); atualização do roster de reconhecimento facial durante a sessão (hoje `Reconhecedor` carrega uma vez só no início — aluno cadastrado/movido de turma no meio da aula não é reconhecido até reiniciar); log persistente (hoje só `print()` no terminal — sem rastro investigável depois do fato, o que não combina com o objetivo de rodar sem supervisão humana); calibração real do limiar de similaridade facial (`LIMIAR_SIMILARIDADE_ROSTO`) validando tanto reconhecimento correto quanto rejeição de pessoa não cadastrada (precisa de um segundo aluno de teste).
+7. Automação de ponta a ponta (era a Fase 6 até 03/07/2026, renumerada pra abrir espaço pra Fase 6 de robustez) — scripts manuais em `tools/` (`cadastrar_turma.py`, `cadastrar_aluno.py`, `mudar_turma.py`, `deletar_aluno.py`, `collect_data.py`, `train_model.py`) são conveniências de desenvolvimento/teste, não a versão final. Objetivo: um projeto decente, onde a escola/professor nunca precisa rodar script nenhum no dia a dia — cadastro, chamada, coleta e qualquer outra operação de uso real acontecem via o site (fora deste repositório) ou de forma totalmente automática pelo próprio `cupcam/main.py`.
+8. Painel visual + insights (definida em 10/07/2026) — painel OpenCV completo em `cupcam/visualizacao/painel.py` (vídeo + demarcações + contagens + barras de engajamento + chamada N/M + FPS real + modo calibração de similaridade facial via `MODO_CALIBRACAO` em `config.py`), e insights pós-sessão em `cupcam/analytics/insights.py` gravados na tabela `insights` do SQLite pro site (outro repositório) exibir ao professor: `resumo_sessao`, `queda_atencao`, `recomendacao`, `presenca_padrao` (único com RA — só presença), `comparativo_sessoes`. Decisão explícita: NÃO construir dashboard web neste repositório — o site do outro time é quem mostra as coisas pro professor; o CUPCAM entrega o dado pronto no banco.
+
+**Pendências por fase:**
+- Fase 1: ✅ concluída — Mosquitto instalado e funcionando como serviço do Windows; bug de falha silenciosa da câmera (`isOpened()` não verificado) corrigido em 03/07/2026
+- Fase 2: ✅ implementada e validada com câmera real (02/07/2026); revisão de bugs em 03/07/2026 não encontrou problema — falta rodada de coleta de dados mais variada (múltiplas sessões) pra melhorar generalização; não bloqueia avanço
+- Fase 3: ✅ implementada, testada e validada ao vivo com câmera real (03/07/2026 — aluno cadastrado reconhecido e marcado presente); bug de timestamp em UTC corrigido — falta calibrar `LIMIAR_SIMILARIDADE_ROSTO` com um segundo aluno de teste (ver Fase 6)
+- Fase 4: ✅ implementada, testada e validada ao vivo (03/07/2026) — MQTT + persistência de engajamento no SQLite; dois bugs corrigidos (timestamp em UTC, flood de mensagens MQTT do evento de celular)
+- Fase 5: ✅ implementada e testada (03/07/2026) — visualização de debug opcional, avisos de terceiros suprimidos no terminal, README revisado, critérios de aceitação verificados; revisão de bugs não encontrou problema
+- Fase 6: ✅ concluída (11/07/2026) — itens 1 (resiliência a falha por frame), 2 (roster dinâmico, com fix de `marcar_presenca` no caminho) e 3 (log persistente, `cupcam.log`) concluídos em 06/07; item 4 (calibração do limiar facial) fechado em 11/07 com teste presencial: desconhecido ~0.40 (rejeitado), cadastrado entre 0.67 (ao vivo) e 0.85 (foto boa) — `LIMIAR_SIMILARIDADE_ROSTO = 0.55` (meio entre pior genuíno e impostor), `MODO_CALIBRACAO` desligado. Bônus: a resiliência do item 1 foi validada de graça quando dois processos disputaram a câmera — o perdedor encerrou a sessão limpo sozinho
+- Fase 7: 🔲 em andamento (06/07/2026) — opção 1 (automação via pasta `entrada/`, sem API) ✅ concluída, testada e validada ao vivo; opção 2 (API formal pro site integrar diretamente) é decisão futura, deliberadamente adiada até o projeto avançar mais
+- Fase 8: ✅ concluída e validada ao vivo (10-11/07/2026, 152 testes) — painel visual completo + insights no SQLite; dois bugs pré-existentes corrigidos no caminho (`cadastrar_turma` agora valida HH:MM, rejeita turma cruzando a meia-noite e normaliza hora sem zero à esquerda — `9:00` gravado como texto era invisível pra `buscar_turma_atual`, que compara horário como string; visto num banco real). Validação ao vivo em 11/07 (sessão 6): chamada automática com 2 alunos (ambos `presente=1`), engajamento por segundo, insights no encerramento, FPS 8–10 no painel. Travamento de FPS ~1 diagnosticado por profiling e corrigido em `reconhecedor.py`: `FaceAnalysis` carregava os 5 modelos do buffalo_l e rodava 3 inúteis por rosto (landmarks 3D/2D, gênero/idade) = 2.1s por ciclo de reconhecimento; com `allowed_modules=["detection", "recognition"]` + `det_size=(320, 320)` caiu pra ~0.3–0.5s, mesma similaridade. Revisitar `det_size` com a C920S (aluno distante = recorte pequeno, pode exigir 640). Teste multi-pessoa foi superficial (foto na tela é pequena pro YOLO, média ~1.1 pessoa/frame) — validação multi-pessoa real fica pro cenário com a C920S. Versão do scikit-learn alinhada em 10/07/2026 (1.8.0 → 1.9.0, mesma do `.pkl` — suíte sem warnings)
+
+**Condições de parada — PARE e pergunte antes de:**
+- Usar dado individual de forma que possa prejudicar, punir ou pressionar alunos ou professores.
+- Persistir qualquer imagem, frame ou vídeo.
+- Adicionar dependência fora da lista aprovada sem avisar.
+- Iniciar dashboard, app, IoT, nuvem ou qualquer item de escalabilidade futura.
+- Criar arquivos fora de `cupcam/`, `models/` ou `tools/`, apagar arquivos ou mudar estrutura de pastas.

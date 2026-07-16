@@ -1,0 +1,239 @@
+import numpy as np
+import pytest
+
+import cupcam.visualizacao.painel as painel_mod
+from cupcam.visualizacao.painel import Painel
+
+
+class CV2Falso:
+    """Substitui o cv2 usado pelo painel — nunca deve abrir janela de verdade.
+
+    Registra tudo que foi desenhado (retangulos preenchidos ou nao, textos) e a
+    tecla a devolver, no mesmo espirito do CV2Falso de test_main.py.
+    """
+
+    FONT_HERSHEY_SIMPLEX = 0
+
+    def __init__(self):
+        self.retangulos = []  # (pt1, pt2, cor, espessura)
+        self.textos = []      # so' o texto, pra facilitar as asserções
+        self.imshow_chamado = False
+        self.imshow_shape = None  # shape do canvas passado pro imshow
+        self.destroy_chamado = False
+        self.tecla_a_devolver = -1  # -1 = nenhuma tecla, igual ao waitKey real
+
+    def rectangle(self, imagem, pt1, pt2, cor, espessura):
+        self.retangulos.append((pt1, pt2, cor, espessura))
+
+    def putText(self, imagem, texto, pos, fonte, escala, cor, espessura):
+        self.textos.append(texto)
+
+    def imshow(self, nome_janela, canvas):
+        self.imshow_chamado = True
+        self.imshow_shape = canvas.shape
+
+    def waitKey(self, ms):
+        return self.tecla_a_devolver
+
+    def destroyAllWindows(self):
+        self.destroy_chamado = True
+
+
+@pytest.fixture
+def cv2_falso(monkeypatch):
+    falso = CV2Falso()
+    monkeypatch.setattr(painel_mod, "cv2", falso)
+    return falso
+
+
+def _frame():
+    return np.zeros((480, 640, 3), dtype=np.uint8)
+
+
+def _dados(**overrides):
+    """Monta um dict de dados valido com todas as chaves, permitindo sobrescrever."""
+    base = {
+        "boxes": [],
+        "rotulos": [],
+        "boxes_celulares": [],
+        "reconhecimentos": None,
+        "resultado": None,
+        "ras_presentes": set(),
+        "total_esperado": None,
+        "fps": None,
+        "mqtt_conectado": False,
+        "modo_calibracao": False,
+    }
+    base.update(overrides)
+    return base
+
+
+def test_desenha_caixa_rotulo_por_pessoa_e_caixa_de_celular(cv2_falso):
+    painel = Painel("sala_32A", nome_turma="32TB - Biologia", sessao_id=7)
+
+    dados = _dados(
+        boxes=[(0, 0, 10, 10)],
+        rotulos=["atento"],
+        boxes_celulares=[(20, 20, 30, 30)],
+    )
+    painel.desenhar(_frame(), dados)
+
+    # cor magenta (255,0,255) e' exclusiva do celular — serve pra distinguir das
+    # caixas de pessoa nos retangulos com contorno (espessura 2, nao -1).
+    contornos = [r for r in cv2_falso.retangulos if r[3] == 2]
+    cores_contorno = [r[2] for r in contornos]
+    assert (0, 200, 0) in cores_contorno       # caixa da pessoa (verde/atento)
+    assert (255, 0, 255) in cores_contorno      # caixa do celular (magenta)
+    assert "atento" in cv2_falso.textos
+    assert cv2_falso.imshow_chamado is True
+    # Canvas = video (640) + lateral (320) de largura, mesma altura.
+    assert cv2_falso.imshow_shape == (480, 960, 3)
+
+
+def test_barras_de_percentual_aparecem_quando_ha_resultado(cv2_falso):
+    painel = Painel("sala_32A")
+
+    resultado = {
+        "media_pessoas_por_frame": 2.0,
+        "percentuais": {"atento": 0.6, "desatento": 0.3, "usando_celular": 0.1},
+    }
+    painel.desenhar(_frame(), _dados(resultado=resultado))
+
+    assert "atento 60%" in cv2_falso.textos
+    assert "desatento 30%" in cv2_falso.textos
+    assert "Desatencao total: 40%" in cv2_falso.textos  # desatento + usando_celular
+    # Cada classe desenha um trilho de fundo + preenchimento (retangulos -1).
+    preenchidos = [r for r in cv2_falso.retangulos if r[3] == -1]
+    assert len(preenchidos) >= 3
+
+
+def test_aguardando_dados_sem_resultado(cv2_falso):
+    painel = Painel("sala_32A")
+    painel.desenhar(_frame(), _dados(resultado=None))
+
+    assert "aguardando dados..." in cv2_falso.textos
+
+
+def test_chamada_mostra_n_de_m_e_lista_ras(cv2_falso):
+    painel = Painel("sala_32A", nome_turma="32TB - Biologia")
+
+    dados = _dados(
+        ras_presentes={"32TB-01", "32TB-02"},
+        total_esperado=5,
+    )
+    painel.desenhar(_frame(), dados)
+
+    assert "Presentes: 2/5" in cv2_falso.textos
+    assert "  32TB-01" in cv2_falso.textos
+    assert "  32TB-02" in cv2_falso.textos
+
+
+def test_chamada_resume_excedente_de_ras(cv2_falso):
+    painel = Painel("sala_32A")
+
+    ras = {f"32TB-{i:02d}" for i in range(1, 10)}  # 9 alunos, limite de listagem e' 6
+    painel.desenhar(_frame(), _dados(ras_presentes=ras, total_esperado=10))
+
+    assert "Presentes: 9/10" in cv2_falso.textos
+    assert "  +3 outros" in cv2_falso.textos  # 9 - 6 listados
+
+
+def test_secao_de_chamada_ausente_quando_total_esperado_none(cv2_falso):
+    painel = Painel("sala_32A")
+    painel.desenhar(_frame(), _dados(total_esperado=None, ras_presentes=set()))
+
+    assert not any(texto.startswith("Presentes:") for texto in cv2_falso.textos)
+
+
+def test_tecla_q_devolve_true(cv2_falso):
+    cv2_falso.tecla_a_devolver = ord("q")
+    painel = Painel("sala_32A")
+    assert painel.desenhar(_frame(), _dados()) is True
+
+
+def test_outra_tecla_devolve_false(cv2_falso):
+    cv2_falso.tecla_a_devolver = ord("x")
+    painel = Painel("sala_32A")
+    assert painel.desenhar(_frame(), _dados()) is False
+
+
+def test_modo_calibracao_mostra_similaridade_do_reconhecido(cv2_falso):
+    painel = Painel("sala_32A")
+
+    reconhecimentos = [{"ra": "32TB-01", "similaridade": 0.62, "ra_candidato": "32TB-01"}]
+    dados = _dados(
+        boxes=[(0, 0, 10, 10)],
+        rotulos=["atento"],
+        reconhecimentos=reconhecimentos,
+        modo_calibracao=True,
+    )
+    painel.desenhar(_frame(), dados)
+
+    assert "RA 32TB-01 (0.62)" in cv2_falso.textos
+    assert "MODO CALIBRACAO" in cv2_falso.textos
+
+
+def test_modo_calibracao_mostra_candidato_abaixo_do_limiar(cv2_falso):
+    painel = Painel("sala_32A")
+
+    # ra None (abaixo do limiar) mas com candidato comparado — o painel deve mostrar
+    # o "? candidato (nota)" pra o usuario ver a similaridade real na calibracao.
+    reconhecimentos = [{"ra": None, "similaridade": 0.41, "ra_candidato": "32TB-01"}]
+    dados = _dados(
+        boxes=[(0, 0, 10, 10)],
+        rotulos=["indeterminado"],
+        reconhecimentos=reconhecimentos,
+        modo_calibracao=True,
+    )
+    painel.desenhar(_frame(), dados)
+
+    assert "? 32TB-01 (0.41)" in cv2_falso.textos
+
+
+def test_ra_reconhecido_sem_calibracao_nao_mostra_similaridade(cv2_falso):
+    painel = Painel("sala_32A")
+
+    reconhecimentos = [{"ra": "32TB-01", "similaridade": 0.62, "ra_candidato": "32TB-01"}]
+    dados = _dados(
+        boxes=[(0, 0, 10, 10)],
+        rotulos=["atento"],
+        reconhecimentos=reconhecimentos,
+        modo_calibracao=False,
+    )
+    painel.desenhar(_frame(), dados)
+
+    assert "RA 32TB-01" in cv2_falso.textos
+    assert "RA 32TB-01 (0.62)" not in cv2_falso.textos
+
+
+def test_fechar_chama_destroy_all_windows(cv2_falso):
+    painel = Painel("sala_32A")
+    painel.fechar()
+    assert cv2_falso.destroy_chamado is True
+
+
+def test_nao_quebra_com_dados_vazios(cv2_falso):
+    """0 pessoas, reconhecimentos None, fps None, sem turma — o painel ainda desenha."""
+    painel = Painel("sala_32A")
+    resultado = painel.desenhar(_frame(), _dados())
+
+    assert resultado is False
+    assert cv2_falso.imshow_chamado is True
+    assert "FPS: --" in cv2_falso.textos
+    assert "sem turma agendada" in cv2_falso.textos
+
+
+def test_status_mqtt_reflete_conexao(cv2_falso):
+    painel = Painel("sala_32A")
+
+    painel.desenhar(_frame(), _dados(mqtt_conectado=True))
+    assert "MQTT: ok" in cv2_falso.textos
+
+    painel.desenhar(_frame(), _dados(mqtt_conectado=False))
+    assert "MQTT: offline" in cv2_falso.textos
+
+
+def test_fps_formatado_com_uma_casa(cv2_falso):
+    painel = Painel("sala_32A")
+    painel.desenhar(_frame(), _dados(fps=14.37))
+    assert "FPS: 14.4" in cv2_falso.textos

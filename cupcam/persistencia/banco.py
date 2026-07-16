@@ -1,0 +1,213 @@
+import json
+import sqlite3
+
+from cupcam.config import DB_PATH
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS turmas (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    nome        TEXT NOT NULL,
+    sala_id     TEXT NOT NULL,
+    dia_semana  INTEGER NOT NULL,
+    hora_inicio TEXT NOT NULL,
+    hora_fim    TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS alunos (
+    ra          TEXT PRIMARY KEY,
+    nome        TEXT NOT NULL,
+    turma_id    INTEGER NOT NULL REFERENCES turmas(id)
+);
+
+CREATE TABLE IF NOT EXISTS faces_cadastradas (
+    aluno_ra    TEXT PRIMARY KEY REFERENCES alunos(ra),
+    embedding   BLOB NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS sessoes (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    turma_id     INTEGER NOT NULL REFERENCES turmas(id),
+    iniciada_em  TEXT NOT NULL,
+    encerrada_em TEXT
+);
+
+CREATE TABLE IF NOT EXISTS chamada (
+    id                          INTEGER PRIMARY KEY AUTOINCREMENT,
+    sessao_id                   INTEGER NOT NULL REFERENCES sessoes(id),
+    aluno_ra                    TEXT NOT NULL REFERENCES alunos(ra),
+    detectado_automaticamente   INTEGER NOT NULL DEFAULT 0,
+    presente                    INTEGER NOT NULL DEFAULT 0,
+    confirmado_professor        INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS engajamento (
+    id                      INTEGER PRIMARY KEY AUTOINCREMENT,
+    sala_id                 TEXT NOT NULL,
+    registrado_em           TEXT NOT NULL,
+    media_pessoas_por_frame REAL NOT NULL,
+    percentuais_json        TEXT NOT NULL
+);
+
+-- Insights sao os resumos/recomendacoes que o site mostra ao professor depois
+-- da aula (Fase 8). Guardamos o resultado ja calculado como JSON pra o site so
+-- ler e exibir, sem recalcular nada. Cada linha e' um "tipo" de insight de uma
+-- sessao (resumo_sessao, queda_atencao, recomendacao, presenca_padrao, ...).
+--
+-- CREATE TABLE IF NOT EXISTS: o banco que ja existe na maquina do usuario ganha
+-- essa tabela sozinho na proxima inicializar_banco(), sem precisar de migracao
+-- manual — as outras tabelas que ja estao la nao sao tocadas.
+CREATE TABLE IF NOT EXISTS insights (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    sala_id      TEXT NOT NULL,
+    sessao_id    INTEGER REFERENCES sessoes(id),
+    tipo         TEXT NOT NULL,
+    payload_json TEXT NOT NULL,
+    gerado_em    TEXT NOT NULL
+);
+"""
+
+
+def get_connection():
+    conn = sqlite3.connect(DB_PATH)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA foreign_keys = ON")
+    conn.execute("PRAGMA journal_mode = WAL")
+    return conn
+
+
+def inicializar_banco():
+    with get_connection() as conn:
+        conn.executescript(SCHEMA)
+
+
+def buscar_turma_atual(sala_id):
+    """Cruza sala + dia da semana + horario atual pra achar a turma ativa agora."""
+    with get_connection() as conn:
+        return conn.execute(
+            """
+            SELECT * FROM turmas
+            WHERE sala_id = ?
+              AND dia_semana = CAST(strftime('%w', 'now', 'localtime') AS INTEGER)
+              AND hora_inicio <= strftime('%H:%M', 'now', 'localtime')
+              AND hora_fim    >  strftime('%H:%M', 'now', 'localtime')
+            LIMIT 1
+            """,
+            (sala_id,),
+        ).fetchone()
+
+
+def iniciar_sessao(turma_id):
+    """Cria a sessao e ja marca todos os alunos da turma como ausentes por padrao.
+
+    Assim, quem nunca for detectado durante a aula fica com presente=0 explicito
+    (faltou) em vez de simplesmente nao ter linha nenhuma na chamada.
+    """
+    with get_connection() as conn:
+        cursor = conn.execute(
+            "INSERT INTO sessoes (turma_id, iniciada_em) VALUES (?, datetime('now', 'localtime'))",
+            (turma_id,),
+        )
+        sessao_id = cursor.lastrowid
+
+        alunos = conn.execute("SELECT ra FROM alunos WHERE turma_id = ?", (turma_id,)).fetchall()
+        conn.executemany(
+            "INSERT INTO chamada (sessao_id, aluno_ra) VALUES (?, ?)",
+            [(sessao_id, aluno["ra"]) for aluno in alunos],
+        )
+
+        return sessao_id
+
+
+def encerrar_sessao(sessao_id):
+    with get_connection() as conn:
+        conn.execute(
+            "UPDATE sessoes SET encerrada_em = datetime('now', 'localtime') WHERE id = ?",
+            (sessao_id,),
+        )
+
+
+def marcar_presenca(sessao_id, aluno_ra):
+    """Marca presente=1 na linha da chamada, criando-a se ainda nao existir.
+
+    iniciar_sessao ja cria a linha (presente=0) pra todo mundo que estava na
+    turma no inicio da aula. Mas um aluno cadastrado/movido pra turma depois
+    da sessao ja ter comecado (Fase 6 — roster dinamico) nao tem essa linha
+    pre-criada: sem o INSERT abaixo, o UPDATE nao acharia nenhuma linha e o
+    reconhecimento seria descartado em silencio, sem erro nenhum.
+    """
+    with get_connection() as conn:
+        linha = conn.execute(
+            "SELECT id FROM chamada WHERE sessao_id = ? AND aluno_ra = ?",
+            (sessao_id, aluno_ra),
+        ).fetchone()
+
+        if linha is None:
+            conn.execute(
+                """
+                INSERT INTO chamada (sessao_id, aluno_ra, detectado_automaticamente, presente)
+                VALUES (?, ?, 1, 1)
+                """,
+                (sessao_id, aluno_ra),
+            )
+        else:
+            conn.execute(
+                "UPDATE chamada SET detectado_automaticamente = 1, presente = 1 WHERE id = ?",
+                (linha["id"],),
+            )
+
+
+def registrar_engajamento(sala_id, media_pessoas_por_frame, percentuais):
+    """Grava uma leitura coletiva e anonima de engajamento (Fase 2).
+
+    Independente de turma/sessao de chamada — engajamento e' anonimo por
+    principio do projeto e continua sendo registrado mesmo sem turma agendada
+    pra sala/horario atual (o que so desativa a chamada, nao o engajamento).
+    """
+    with get_connection() as conn:
+        conn.execute(
+            """
+            INSERT INTO engajamento (sala_id, registrado_em, media_pessoas_por_frame, percentuais_json)
+            VALUES (?, datetime('now', 'localtime'), ?, ?)
+            """,
+            (sala_id, media_pessoas_por_frame, json.dumps(percentuais)),
+        )
+
+
+def registrar_insight(sala_id, sessao_id, tipo, payload):
+    """Grava um insight ja calculado (Fase 8) pra o site ler depois da aula.
+
+    gerado_em usa datetime('now', 'localtime') como todas as outras funcoes de
+    escrita — o projeto ja teve bug de timestamp em UTC, entao aqui tambem
+    marcamos no horario local pra bater com iniciada_em/encerrada_em das sessoes.
+
+    ensure_ascii=False mantem acentos legiveis no JSON (o payload de recomendacao
+    tem texto em portugues pro professor), em vez de virar \\uXXXX.
+    """
+    with get_connection() as conn:
+        conn.execute(
+            """
+            INSERT INTO insights (sala_id, sessao_id, tipo, payload_json, gerado_em)
+            VALUES (?, ?, ?, ?, datetime('now', 'localtime'))
+            """,
+            (sala_id, sessao_id, tipo, json.dumps(payload, ensure_ascii=False)),
+        )
+
+
+def buscar_engajamento_da_sessao(sala_id, inicio, fim):
+    """Devolve as leituras de engajamento de uma sala num intervalo de tempo.
+
+    inicio e fim sao strings no mesmo formato de registrado_em ("YYYY-MM-DD
+    HH:MM:SS"); o BETWEEN e' inclusivo nas duas pontas. Ordena por registrado_em
+    porque os insights de queda de atencao dependem da ordem cronologica das
+    leituras (janelas consecutivas).
+    """
+    with get_connection() as conn:
+        return conn.execute(
+            """
+            SELECT * FROM engajamento
+            WHERE sala_id = ?
+              AND registrado_em BETWEEN ? AND ?
+            ORDER BY registrado_em
+            """,
+            (sala_id, inicio, fim),
+        ).fetchall()

@@ -1,0 +1,34 @@
+SALA_ID = "sala_32A"
+CAMERA_INDEX = 0
+RESOLUCAO_PROCESSAMENTO = (640, 480)
+FPS_ALVO = 15
+JANELA_AGREGACAO_SEGUNDOS = 5
+ATUALIZACAO_AGREGACAO_SEGUNDOS = 1
+YOLO_CONFIANCA_MINIMA = 0.5
+YOLO_CONFIANCA_MINIMA_CELULAR = 0.65
+YOLO_CLASSE_PESSOA = 0
+YOLO_CLASSE_CELULAR = 67
+MARGEM_CELULAR_PIXELS = 40
+# Joelho, tornozelo, calcanhar e pe (25-32): nunca visiveis numa webcam de notebook
+# com a pessoa sentada perto da tela — o MediaPipe so "chuta" essas posicoes, o que
+# vira ruido em vez de sinal real de comportamento.
+LANDMARKS_POSE_PERNAS = list(range(25, 33))
+DB_PATH = "cupcam.db"
+LOG_PATH = "cupcam.log"  # rotaciona automaticamente (ver _configurar_logging em main.py)
+MQTT_HOST = "localhost"
+MQTT_PORT = 1883
+MQTT_QOS = 1  # "at least once" — duplicata de metrica e inofensiva, perda nao
+MODELO_HOLISTIC_PATH = "models/holistic_landmarker.task"
+MODELO_YOLO_PATH = "models/yolov8n.pt"
+MODELO_CLASSIFICADOR_PATH = "models/body_language_pose.pkl"
+LIMIAR_CONFIANCA_CLASSIFICADOR = 0.5
+# Calibrado em 11/07/2026: desconhecido ~0.40, cadastrado entre 0.67 (ao vivo, luz
+# variavel) e 0.85 (foto boa). 0.55 e' o meio entre o pior caso genuino e o impostor.
+LIMIAR_SIMILARIDADE_ROSTO = 0.55
+MOSTRAR_DEBUG = True  # abre o painel visual completo (video + barra lateral com metricas/chamada) — desligar em producao (custo extra de desenho)
+# Mostra a similaridade facial de cada rosto no painel, inclusive abaixo do limiar,
+# pra escolher LIMIAR_SIMILARIDADE_ROSTO olhando numeros reais (aluno cadastrado x pessoa
+# desconhecida). So tem efeito quando MOSTRAR_DEBUG = True (e' desenhado no painel).
+MODO_CALIBRACAO = False  # calibracao concluida em 11/07/2026 — religar so se precisar recalibrar o limiar
+PASTA_ENTRADA = "entrada"  # fila de cadastro/gestao automatico (Fase 7) — ver cupcam/gestao/entrada.py
+INTERVALO_VERIFICACAO_ENTRADA_SEGUNDOS = 10

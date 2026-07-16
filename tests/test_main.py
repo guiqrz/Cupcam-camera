@@ -1,0 +1,871 @@
+from pathlib import Path
+
+import pytest
+
+import cupcam.main as m
+
+
+def test_formatar_resultado_sem_pessoas():
+    resultado = {
+        "total_amostras": 0,
+        "frames_processados": 5,
+        "media_pessoas_por_frame": 0.0,
+        "percentuais": {},
+    }
+    assert m._formatar_resultado(resultado) == "Turma: nenhuma pessoa detectada nos ultimos 5s"
+
+
+def test_formatar_resultado_inclui_desatencao_total():
+    resultado = {
+        "total_amostras": 10,
+        "frames_processados": 5,
+        "media_pessoas_por_frame": 2.0,
+        "percentuais": {"atento": 0.6, "desatento": 0.3, "usando_celular": 0.1},
+    }
+    texto = m._formatar_resultado(resultado)
+    assert "atento 60%" in texto
+    assert "Desatencao total: 40%" in texto  # desatento + usando_celular
+
+
+class CameraFalsa:
+    def __init__(self, frames=None):
+        self._frames = list(frames) if frames is not None else []
+        self.liberada = False
+
+    def ler_frame(self):
+        if self._frames:
+            return self._frames.pop(0)
+        return None
+
+    def liberar(self):
+        self.liberada = True
+
+
+class ExtratorFalso:
+    def __init__(self):
+        self.liberado = False
+
+    def extrair(self, frame, boxes):
+        return []
+
+    def liberar(self):
+        self.liberado = True
+
+
+class DetectorFalso:
+    def detectar_pessoas_e_celulares(self, frame):
+        return [], []
+
+
+class ClassificadorFalso:
+    def classificar_lote(self, landmarks):
+        return []
+
+
+class AgregadorFalso:
+    def adicionar(self, rotulos):
+        pass
+
+    def calcular_se_pronto(self):
+        return None
+
+
+class MQTTFalso:
+    """Substitui CupcamMQTT nos testes — nunca deve tocar rede de verdade."""
+
+    def __init__(self, conectado=True):
+        self._conectado_ao_chamar_conectar = conectado
+        self.conectou = False
+        self.publicacoes = []  # lista de (tipo, dados, retain)
+        self.desconectou = False
+
+    def conectar(self):
+        self.conectou = True
+        return self._conectado_ao_chamar_conectar
+
+    def publicar(self, tipo, dados, retain=False):
+        self.publicacoes.append((tipo, dados, retain))
+
+    def desconectar(self):
+        self.desconectou = True
+
+
+class PainelFalso:
+    """Substitui o Painel nos testes — registra as chamadas de desenhar (guardando
+    os dicts `dados`) sem abrir janela de verdade. Cada instancia lembra os args do
+    construtor, pra os testes checarem o contexto (turma/sessao) passado."""
+
+    instancias = []  # todas as instancias criadas na sessao de teste corrente
+
+    def __init__(self, sala_id, nome_turma=None, sessao_id=None):
+        self.sala_id = sala_id
+        self.nome_turma = nome_turma
+        self.sessao_id = sessao_id
+        self.chamadas_desenhar = []  # lista dos dicts `dados` recebidos
+        self.fechou = False
+        self.pedir_saida = False  # se True, desenhar() devolve True (simula tecla 'q')
+        PainelFalso.instancias.append(self)
+
+    def desenhar(self, frame, dados):
+        self.chamadas_desenhar.append(dados)
+        return self.pedir_saida
+
+    def fechar(self):
+        self.fechou = True
+
+
+def _mockar_painel(monkeypatch, pedir_saida=False):
+    """Faz m.Painel construir PainelFalsos e devolve a lista de instancias criadas.
+
+    pedir_saida controla se o painel vai pedir pra sair no primeiro desenhar()
+    (simula a tecla 'q')."""
+    PainelFalso.instancias = []
+
+    def construir(sala_id, nome_turma=None, sessao_id=None):
+        painel = PainelFalso(sala_id, nome_turma=nome_turma, sessao_id=sessao_id)
+        painel.pedir_saida = pedir_saida
+        return painel
+
+    monkeypatch.setattr(m, "Painel", construir)
+    return PainelFalso.instancias
+
+
+def _mockar_banco(monkeypatch, turma=None, sessao_id=1):
+    """Por padrao simula 'nenhuma turma agendada' — testes que nao mexem com
+    chamada nao precisam se preocupar com Reconhecedor nem com o banco real."""
+    monkeypatch.setattr(m, "inicializar_banco", lambda: None)
+    monkeypatch.setattr(m, "buscar_turma_atual", lambda sala_id: turma)
+    monkeypatch.setattr(m, "iniciar_sessao", lambda turma_id: sessao_id)
+    monkeypatch.setattr(m, "encerrar_sessao", lambda sessao_id: None)
+    monkeypatch.setattr(m, "marcar_presenca", lambda sessao_id, ra: None)
+    monkeypatch.setattr(m, "registrar_engajamento", lambda sala_id, media, percentuais: None)
+    # Fase 8: sem isso, os testes com turma ativa tentariam gerar insight de
+    # verdade num banco inexistente ao encerrar a sessao. Por padrao devolve
+    # uma lista de tipos vazia — quem quiser inspecionar a chamada troca depois.
+    monkeypatch.setattr(m, "gerar_insights_da_sessao", lambda sessao_id: [])
+
+
+def _mockar_mqtt(monkeypatch, conectado=True):
+    """Substitui CupcamMQTT por um fake e devolve a instancia pra inspecionar publicacoes."""
+    mqtt_falso = MQTTFalso(conectado=conectado)
+    monkeypatch.setattr(m, "CupcamMQTT", lambda: mqtt_falso)
+    return mqtt_falso
+
+
+def test_camera_e_liberada_mesmo_se_detector_falhar_na_inicializacao(monkeypatch):
+    camera = CameraFalsa()
+    monkeypatch.setattr(m, "Camera", lambda: camera)
+
+    def detector_quebrado():
+        raise RuntimeError("modelo YOLO corrompido (simulado)")
+
+    monkeypatch.setattr(m, "Detector", detector_quebrado)
+
+    with pytest.raises(RuntimeError, match="modelo YOLO corrompido"):
+        m.main()
+
+    assert camera.liberada is True
+
+
+def test_encerramento_normal_libera_camera_e_extrator(monkeypatch):
+    camera = CameraFalsa(frames=[])  # ler_frame() ja devolve None na primeira chamada
+    extrator = ExtratorFalso()
+
+    monkeypatch.setattr(m, "Camera", lambda: camera)
+    monkeypatch.setattr(m, "Detector", DetectorFalso)
+    monkeypatch.setattr(m, "ExtractorLandmarks", lambda: extrator)
+    monkeypatch.setattr(m, "Classificador", ClassificadorFalso)
+    monkeypatch.setattr(m, "Agregador", AgregadorFalso)
+    _mockar_banco(monkeypatch)
+    mqtt_falso = _mockar_mqtt(monkeypatch)
+
+    m.main()
+
+    assert camera.liberada is True
+    assert extrator.liberado is True
+    assert mqtt_falso.conectou is True
+    assert mqtt_falso.desconectou is True
+
+
+def test_ctrl_c_e_tratado_de_forma_limpa(monkeypatch, capsys):
+    camera = CameraFalsa(frames=["frame_falso"])  # 1 frame valido, depois simula Ctrl+C
+    extrator = ExtratorFalso()
+
+    def ler_frame_com_interrupcao():
+        if camera._frames:
+            return camera._frames.pop(0)
+        raise KeyboardInterrupt
+
+    camera.ler_frame = ler_frame_com_interrupcao
+
+    monkeypatch.setattr(m, "Camera", lambda: camera)
+    monkeypatch.setattr(m, "Detector", DetectorFalso)
+    monkeypatch.setattr(m, "ExtractorLandmarks", lambda: extrator)
+    monkeypatch.setattr(m, "Classificador", ClassificadorFalso)
+    monkeypatch.setattr(m, "Agregador", AgregadorFalso)
+    _mockar_banco(monkeypatch)
+    _mockar_mqtt(monkeypatch)
+
+    m.main()  # nao deve propagar o KeyboardInterrupt
+
+    assert camera.liberada is True
+    assert extrator.liberado is True
+    assert "Encerrando" in capsys.readouterr().out
+
+
+def test_sem_turma_agendada_nao_ativa_chamada(monkeypatch, capsys):
+    camera = CameraFalsa(frames=[])
+    extrator = ExtratorFalso()
+
+    monkeypatch.setattr(m, "Camera", lambda: camera)
+    monkeypatch.setattr(m, "Detector", DetectorFalso)
+    monkeypatch.setattr(m, "ExtractorLandmarks", lambda: extrator)
+    monkeypatch.setattr(m, "Classificador", ClassificadorFalso)
+    monkeypatch.setattr(m, "Agregador", AgregadorFalso)
+
+    chamadas_reconhecedor = []
+    monkeypatch.setattr(m, "Reconhecedor", lambda turma_id: chamadas_reconhecedor.append(turma_id))
+    _mockar_banco(monkeypatch, turma=None)
+    mqtt_falso = _mockar_mqtt(monkeypatch)
+
+    m.main()
+
+    assert chamadas_reconhecedor == []  # Reconhecedor nunca deveria ser instanciado
+    assert "chamada automatica desativada" in capsys.readouterr().out
+    assert not any(tipo == "sessao" for tipo, _, _ in mqtt_falso.publicacoes)
+
+
+def test_turma_ativa_marca_presenca_uma_vez_por_aluno(monkeypatch, capsys, relogio):
+    camera = CameraFalsa(frames=["frame1", "frame2"])
+    extrator = ExtratorFalso()
+
+    class DetectorComPessoa:
+        def detectar_pessoas_e_celulares(self, frame):
+            return [(0, 0, 10, 10)], []
+
+    class ReconhecedorFalso:
+        def __init__(self, turma_id):
+            self.turma_id = turma_id
+            self.roster = [("32TB-01", None), ("32TB-02", None)]
+
+        def atualizar_roster(self):
+            pass
+
+        def reconhecer_lote_detalhado(self, frame, boxes):
+            # sempre reconhece o mesmo aluno
+            return [{"ra": "32TB-01", "similaridade": 0.9, "ra_candidato": "32TB-01"}]
+
+    presencas_marcadas = []
+
+    # Avanca o relogio 2s a cada frame lido, garantindo que o throttle de
+    # reconhecimento (ATUALIZACAO_AGREGACAO_SEGUNDOS) libere nos dois frames.
+    frames_originais = list(camera._frames)
+
+    def ler_frame_avancando_relogio():
+        if frames_originais:
+            frames_originais.pop(0)
+            relogio["agora"] += 2.0
+            return "frame"
+        return None
+
+    camera.ler_frame = ler_frame_avancando_relogio
+
+    monkeypatch.setattr(m, "Camera", lambda: camera)
+    monkeypatch.setattr(m, "Detector", DetectorComPessoa)
+    monkeypatch.setattr(m, "ExtractorLandmarks", lambda: extrator)
+    monkeypatch.setattr(m, "Classificador", ClassificadorFalso)
+    monkeypatch.setattr(m, "Agregador", AgregadorFalso)
+    monkeypatch.setattr(m, "Reconhecedor", ReconhecedorFalso)
+    monkeypatch.setattr(
+        m, "marcar_presenca", lambda sessao_id, ra: presencas_marcadas.append((sessao_id, ra))
+    )
+    monkeypatch.setattr(m, "inicializar_banco", lambda: None)
+    monkeypatch.setattr(m, "buscar_turma_atual", lambda sala_id: {"id": 1, "nome": "32TB - Biologia"})
+    monkeypatch.setattr(m, "iniciar_sessao", lambda turma_id: 7)
+    monkeypatch.setattr(m, "encerrar_sessao", lambda sessao_id: None)
+    monkeypatch.setattr(m, "gerar_insights_da_sessao", lambda sessao_id: [])
+    mqtt_falso = _mockar_mqtt(monkeypatch)
+
+    m.main()
+
+    assert presencas_marcadas == [(7, "32TB-01")]  # so marcou uma vez, mesmo com 2 frames
+    assert "presenca confirmada: 32TB-01" in capsys.readouterr().out
+
+    publicacoes_chamada = [dados for tipo, dados, _ in mqtt_falso.publicacoes if tipo == "chamada"]
+    assert len(publicacoes_chamada) == 2  # uma por frame, throttle liberou nos dois
+    assert publicacoes_chamada[-1]["total_detectados"] == 1
+    assert publicacoes_chamada[-1]["total_esperado"] == 2  # len(roster)
+
+    eventos_sessao = [dados for tipo, dados, _ in mqtt_falso.publicacoes if tipo == "sessao"]
+    assert eventos_sessao[0]["evento"] == "inicio"
+    assert eventos_sessao[-1]["evento"] == "fim"
+
+
+def test_celular_detectado_publica_evento_mqtt_sem_identificar_pessoa(monkeypatch):
+    camera = CameraFalsa(frames=["frame1"])
+    extrator = ExtratorFalso()
+
+    class DetectorComCelular:
+        def detectar_pessoas_e_celulares(self, frame):
+            return [(0, 0, 10, 10)], [(20, 20, 40, 40)]
+
+    monkeypatch.setattr(m, "Camera", lambda: camera)
+    monkeypatch.setattr(m, "Detector", DetectorComCelular)
+    monkeypatch.setattr(m, "ExtractorLandmarks", lambda: extrator)
+    monkeypatch.setattr(m, "Classificador", ClassificadorFalso)
+    monkeypatch.setattr(m, "Agregador", AgregadorFalso)
+    _mockar_banco(monkeypatch)
+    mqtt_falso = _mockar_mqtt(monkeypatch)
+
+    m.main()
+
+    eventos = [dados for tipo, dados, _ in mqtt_falso.publicacoes if tipo == "eventos"]
+    assert len(eventos) == 1
+    assert eventos[0]["tipo"] == "celular_detectado"
+    assert eventos[0]["quantidade"] == 1
+    assert "ra" not in eventos[0] and "aluno" not in eventos[0]  # nunca identifica ninguem
+
+
+def test_celular_continuo_publica_so_na_transicao_nao_a_cada_frame(monkeypatch):
+    camera = CameraFalsa(frames=["frame1", "frame2", "frame3", "frame4"])
+    extrator = ExtratorFalso()
+
+    class DetectorCelularApareceEDesaparece:
+        def __init__(self):
+            self._chamadas = 0
+
+        def detectar_pessoas_e_celulares(self, frame):
+            self._chamadas += 1
+            if self._chamadas <= 3:  # celular presente nos 3 primeiros frames
+                return [], [(20, 20, 40, 40)]
+            return [], []  # some no 4o frame
+
+    monkeypatch.setattr(m, "Camera", lambda: camera)
+    monkeypatch.setattr(m, "Detector", DetectorCelularApareceEDesaparece)
+    monkeypatch.setattr(m, "ExtractorLandmarks", lambda: extrator)
+    monkeypatch.setattr(m, "Classificador", ClassificadorFalso)
+    monkeypatch.setattr(m, "Agregador", AgregadorFalso)
+    _mockar_banco(monkeypatch)
+    mqtt_falso = _mockar_mqtt(monkeypatch)
+
+    m.main()
+
+    eventos = [dados for tipo, dados, _ in mqtt_falso.publicacoes if tipo == "eventos"]
+    assert len(eventos) == 2  # so na aparicao (frame 1) e no sumico (frame 4), nao 3x
+    assert eventos[0]["tipo"] == "celular_detectado"
+    assert eventos[1]["tipo"] == "celular_removido"
+
+
+def test_resultado_pronto_grava_engajamento_e_publica_mqtt(monkeypatch):
+    camera = CameraFalsa(frames=["frame1"])
+    extrator = ExtratorFalso()
+
+    resultado_fixo = {
+        "total_amostras": 4,
+        "frames_processados": 2,
+        "media_pessoas_por_frame": 2.0,
+        "percentuais": {"atento": 0.75, "desatento": 0.25},
+    }
+
+    class AgregadorComResultado:
+        def adicionar(self, rotulos):
+            pass
+
+        def calcular_se_pronto(self):
+            return resultado_fixo
+
+    registros_engajamento = []
+
+    monkeypatch.setattr(m, "Camera", lambda: camera)
+    monkeypatch.setattr(m, "Detector", DetectorFalso)
+    monkeypatch.setattr(m, "ExtractorLandmarks", lambda: extrator)
+    monkeypatch.setattr(m, "Classificador", ClassificadorFalso)
+    monkeypatch.setattr(m, "Agregador", AgregadorComResultado)
+    _mockar_banco(monkeypatch)
+    monkeypatch.setattr(
+        m,
+        "registrar_engajamento",
+        lambda sala_id, media, percentuais: registros_engajamento.append((sala_id, media, percentuais)),
+    )
+    mqtt_falso = _mockar_mqtt(monkeypatch)
+
+    m.main()
+
+    assert registros_engajamento == [("sala_32A", 2.0, {"atento": 0.75, "desatento": 0.25})]
+
+    publicacoes_engajamento = [dados for tipo, dados, _ in mqtt_falso.publicacoes if tipo == "engajamento"]
+    assert len(publicacoes_engajamento) == 1
+    assert publicacoes_engajamento[0]["media_pessoas_por_frame"] == 2.0
+    assert publicacoes_engajamento[0]["percentuais"] == {"atento": 0.75, "desatento": 0.25}
+
+
+def test_mqtt_indisponivel_nao_impede_funcionamento(monkeypatch, capsys):
+    """Broker ausente: main() roda normalmente, so avisa no terminal."""
+    camera = CameraFalsa(frames=[])
+    extrator = ExtratorFalso()
+
+    monkeypatch.setattr(m, "Camera", lambda: camera)
+    monkeypatch.setattr(m, "Detector", DetectorFalso)
+    monkeypatch.setattr(m, "ExtractorLandmarks", lambda: extrator)
+    monkeypatch.setattr(m, "Classificador", ClassificadorFalso)
+    monkeypatch.setattr(m, "Agregador", AgregadorFalso)
+    _mockar_banco(monkeypatch)
+    _mockar_mqtt(monkeypatch, conectado=False)
+
+    m.main()  # nao deve lancar excecao
+
+    assert "MQTT indisponivel" in capsys.readouterr().out
+    assert camera.liberada is True
+
+
+def test_falha_isolada_em_um_frame_nao_derruba_a_sessao(monkeypatch, capsys):
+    """Erro nao previsto processando 1 frame nao pode parar a sessao inteira (Fase 6)."""
+    camera = CameraFalsa(frames=["frame1", "frame2"])
+    extrator = ExtratorFalso()
+
+    class DetectorFalhaNoPrimeiroFrame:
+        def __init__(self):
+            self._chamadas = 0
+
+        def detectar_pessoas_e_celulares(self, frame):
+            self._chamadas += 1
+            if self._chamadas == 1:
+                raise RuntimeError("falha simulada no YOLO")
+            return [], []
+
+    resultado_fixo = {
+        "total_amostras": 1,
+        "frames_processados": 1,
+        "media_pessoas_por_frame": 1.0,
+        "percentuais": {"atento": 1.0},
+    }
+
+    class AgregadorComResultado:
+        def adicionar(self, rotulos):
+            pass
+
+        def calcular_se_pronto(self):
+            return resultado_fixo
+
+    registros_engajamento = []
+
+    monkeypatch.setattr(m, "Camera", lambda: camera)
+    monkeypatch.setattr(m, "Detector", DetectorFalhaNoPrimeiroFrame)
+    monkeypatch.setattr(m, "ExtractorLandmarks", lambda: extrator)
+    monkeypatch.setattr(m, "Classificador", ClassificadorFalso)
+    monkeypatch.setattr(m, "Agregador", AgregadorComResultado)
+    _mockar_banco(monkeypatch)
+    monkeypatch.setattr(
+        m,
+        "registrar_engajamento",
+        lambda sala_id, media, percentuais: registros_engajamento.append((sala_id, media, percentuais)),
+    )
+    _mockar_mqtt(monkeypatch)
+
+    m.main()  # nao deve propagar o RuntimeError do primeiro frame
+
+    saida = capsys.readouterr().out
+    assert "[erro] falha ao processar frame" in saida
+    assert "falha simulada no YOLO" in saida
+
+    # frame 2 processou normalmente, apesar do frame 1 ter falhado
+    assert registros_engajamento == [("sala_32A", 1.0, {"atento": 1.0})]
+    assert camera.liberada is True
+    assert extrator.liberado is True
+
+
+def test_debug_desativado_nao_instancia_painel(monkeypatch):
+    camera = CameraFalsa(frames=["frame1"])
+    extrator = ExtratorFalso()
+
+    class DetectorComPessoa:
+        def detectar_pessoas_e_celulares(self, frame):
+            return [(0, 0, 10, 10)], []
+
+    instancias = _mockar_painel(monkeypatch)
+    monkeypatch.setattr(m, "MOSTRAR_DEBUG", False)
+    monkeypatch.setattr(m, "Camera", lambda: camera)
+    monkeypatch.setattr(m, "Detector", DetectorComPessoa)
+    monkeypatch.setattr(m, "ExtractorLandmarks", lambda: extrator)
+    monkeypatch.setattr(m, "Classificador", ClassificadorFalso)
+    monkeypatch.setattr(m, "Agregador", AgregadorFalso)
+    _mockar_banco(monkeypatch)
+    _mockar_mqtt(monkeypatch)
+
+    m.main()
+
+    assert instancias == []  # sem debug, o Painel nunca e' criado
+
+
+def test_debug_ativado_desenha_com_dados_de_pessoa_celular_e_rotulo(monkeypatch):
+    camera = CameraFalsa(frames=["frame1"])
+    extrator = ExtratorFalso()
+
+    class DetectorComPessoaECelular:
+        def detectar_pessoas_e_celulares(self, frame):
+            return [(0, 0, 10, 10)], [(20, 20, 30, 30)]
+
+    class ClassificadorAtento:
+        def classificar_lote(self, landmarks):
+            return ["atento"]
+
+    instancias = _mockar_painel(monkeypatch)
+    monkeypatch.setattr(m, "MOSTRAR_DEBUG", True)
+    monkeypatch.setattr(m, "Camera", lambda: camera)
+    monkeypatch.setattr(m, "Detector", DetectorComPessoaECelular)
+    monkeypatch.setattr(m, "ExtractorLandmarks", lambda: extrator)
+    monkeypatch.setattr(m, "Classificador", ClassificadorAtento)
+    monkeypatch.setattr(m, "Agregador", AgregadorFalso)
+    _mockar_banco(monkeypatch)
+    _mockar_mqtt(monkeypatch)
+
+    m.main()
+
+    assert len(instancias) == 1
+    painel = instancias[0]
+    assert painel.fechou is True
+
+    # main() deve passar boxes/rotulos/celulares corretos pro painel desenhar.
+    dados = painel.chamadas_desenhar[0]
+    assert dados["boxes"] == [(0, 0, 10, 10)]
+    assert dados["rotulos"] == ["atento"]
+    assert dados["boxes_celulares"] == [(20, 20, 30, 30)]
+    assert dados["modo_calibracao"] == m.MODO_CALIBRACAO
+
+
+def test_debug_tecla_q_encerra_o_loop_antes_da_camera_esgotar(monkeypatch):
+    camera = CameraFalsa(frames=["frame1", "frame2", "frame3"])
+    extrator = ExtratorFalso()
+
+    instancias = _mockar_painel(monkeypatch, pedir_saida=True)
+    monkeypatch.setattr(m, "MOSTRAR_DEBUG", True)
+    monkeypatch.setattr(m, "Camera", lambda: camera)
+    monkeypatch.setattr(m, "Detector", DetectorFalso)
+    monkeypatch.setattr(m, "ExtractorLandmarks", lambda: extrator)
+    monkeypatch.setattr(m, "Classificador", ClassificadorFalso)
+    monkeypatch.setattr(m, "Agregador", AgregadorFalso)
+    _mockar_banco(monkeypatch)
+    _mockar_mqtt(monkeypatch)
+
+    m.main()
+
+    assert len(camera._frames) == 2  # so consumiu 1 frame antes de sair pela tecla 'q'
+    assert camera.liberada is True
+    assert instancias[0].fechou is True
+
+
+def test_debug_identidade_so_aparece_no_frame_em_que_reconhecimento_rodou(monkeypatch, relogio):
+    camera = CameraFalsa(frames=["frame1", "frame2"])
+    extrator = ExtratorFalso()
+
+    class DetectorComPessoa:
+        def detectar_pessoas_e_celulares(self, frame):
+            return [(0, 0, 10, 10)], []
+
+    class ReconhecedorFalso:
+        def __init__(self, turma_id):
+            self.roster = [("32TB-01", None)]
+            self._chamadas = 0
+
+        def atualizar_roster(self):
+            pass
+
+        def reconhecer_lote_detalhado(self, frame, boxes):
+            self._chamadas += 1
+            return [{"ra": "32TB-01", "similaridade": 0.9, "ra_candidato": "32TB-01"}]
+
+    # 1o frame: relogio nao avancou o suficiente pro throttle (fica em 0), reconhecimento
+    # nao roda -> reconhecimentos None. 2o frame: relogio avanca 2s, throttle libera.
+    frames = ["frame1", "frame2"]
+
+    def ler_frame_avancando_relogio():
+        if not frames:
+            return None
+        frames.pop(0)
+        # so' avanca a partir do 2o frame, pra o 1o cair no None (throttle nao liberou)
+        if len(frames) == 0:
+            relogio["agora"] += 2.0
+        return "frame"
+
+    camera.ler_frame = ler_frame_avancando_relogio
+
+    instancias = _mockar_painel(monkeypatch)
+    monkeypatch.setattr(m, "MOSTRAR_DEBUG", True)
+    monkeypatch.setattr(m, "Camera", lambda: camera)
+    monkeypatch.setattr(m, "Detector", DetectorComPessoa)
+    monkeypatch.setattr(m, "ExtractorLandmarks", lambda: extrator)
+    monkeypatch.setattr(m, "Classificador", ClassificadorFalso)
+    monkeypatch.setattr(m, "Agregador", AgregadorFalso)
+    monkeypatch.setattr(m, "Reconhecedor", ReconhecedorFalso)
+    monkeypatch.setattr(m, "inicializar_banco", lambda: None)
+    monkeypatch.setattr(m, "buscar_turma_atual", lambda sala_id: {"id": 1, "nome": "32TB - Biologia"})
+    monkeypatch.setattr(m, "iniciar_sessao", lambda turma_id: 7)
+    monkeypatch.setattr(m, "encerrar_sessao", lambda sessao_id: None)
+    monkeypatch.setattr(m, "marcar_presenca", lambda sessao_id, ra: None)
+    monkeypatch.setattr(m, "registrar_engajamento", lambda sala_id, media, percentuais: None)
+    monkeypatch.setattr(m, "gerar_insights_da_sessao", lambda sessao_id: [])
+    _mockar_mqtt(monkeypatch)
+
+    m.main()
+
+    chamadas = instancias[0].chamadas_desenhar
+    assert len(chamadas) == 2
+    # 1o frame: throttle nao liberou (relogio ainda em 0) -> reconhecimentos None
+    assert chamadas[0]["reconhecimentos"] is None
+    # 2o frame: throttle liberou -> lista detalhada com o RA reconhecido
+    assert chamadas[1]["reconhecimentos"] == [
+        {"ra": "32TB-01", "similaridade": 0.9, "ra_candidato": "32TB-01"}
+    ]
+
+
+def test_roster_e_atualizado_a_cada_ciclo_de_reconhecimento(monkeypatch, relogio):
+    """Fase 6: o loop chama atualizar_roster() antes de cada reconhecimento, pra
+    pegar aluno cadastrado/movido pra turma no meio da aula sem reiniciar o main."""
+    camera = CameraFalsa(frames=["frame1", "frame2"])
+    extrator = ExtratorFalso()
+
+    class DetectorComPessoa:
+        def detectar_pessoas_e_celulares(self, frame):
+            return [(0, 0, 10, 10)], []
+
+    class ReconhecedorFalso:
+        def __init__(self, turma_id):
+            self.roster = [("32TB-01", None)]
+            self.atualizacoes = 0
+
+        def atualizar_roster(self):
+            self.atualizacoes += 1
+
+        def reconhecer_lote_detalhado(self, frame, boxes):
+            return [{"ra": None, "similaridade": None, "ra_candidato": None}]
+
+    instancias = []
+
+    def construir_reconhecedor(turma_id):
+        instancia = ReconhecedorFalso(turma_id)
+        instancias.append(instancia)
+        return instancia
+
+    def ler_frame_avancando_relogio():
+        if camera._frames:
+            relogio["agora"] += 2.0  # garante que o throttle libera nos dois frames
+            return camera._frames.pop(0)
+        return None
+
+    camera.ler_frame = ler_frame_avancando_relogio
+
+    monkeypatch.setattr(m, "Camera", lambda: camera)
+    monkeypatch.setattr(m, "Detector", DetectorComPessoa)
+    monkeypatch.setattr(m, "ExtractorLandmarks", lambda: extrator)
+    monkeypatch.setattr(m, "Classificador", ClassificadorFalso)
+    monkeypatch.setattr(m, "Agregador", AgregadorFalso)
+    monkeypatch.setattr(m, "Reconhecedor", construir_reconhecedor)
+    _mockar_banco(monkeypatch, turma={"id": 1, "nome": "32TB - Biologia"})
+    _mockar_mqtt(monkeypatch)
+
+    m.main()
+
+    assert instancias[0].atualizacoes == 2  # uma vez por frame processado
+
+
+def test_log_persistente_grava_mensagens_no_arquivo(monkeypatch):
+    """Fase 6: alem do terminal, as mensagens tambem vao pro arquivo de log persistente
+    (cupcam.log em producao — aqui, o caminho temporario da fixture log_isolado)."""
+    camera = CameraFalsa(frames=[])
+    extrator = ExtratorFalso()
+
+    monkeypatch.setattr(m, "Camera", lambda: camera)
+    monkeypatch.setattr(m, "Detector", DetectorFalso)
+    monkeypatch.setattr(m, "ExtractorLandmarks", lambda: extrator)
+    monkeypatch.setattr(m, "Classificador", ClassificadorFalso)
+    monkeypatch.setattr(m, "Agregador", AgregadorFalso)
+    _mockar_banco(monkeypatch, turma=None)
+    _mockar_mqtt(monkeypatch, conectado=False)
+
+    m.main()
+
+    conteudo_log = Path(m.LOG_PATH).read_text(encoding="utf-8")
+    assert "MQTT indisponivel" in conteudo_log
+    assert "chamada automatica desativada" in conteudo_log
+
+
+def test_debug_celular_nao_polui_o_log_persistente(monkeypatch):
+    """[debug celular] roda em nivel DEBUG — nao deve aparecer no arquivo (nivel INFO),
+    senao um celular parado na mesa enche o log rapido (ate 15 linhas/segundo)."""
+    camera = CameraFalsa(frames=["frame1"])
+    extrator = ExtratorFalso()
+
+    class DetectorComCelular:
+        def detectar_pessoas_e_celulares(self, frame):
+            return [], [(20, 20, 40, 40)]
+
+    monkeypatch.setattr(m, "Camera", lambda: camera)
+    monkeypatch.setattr(m, "Detector", DetectorComCelular)
+    monkeypatch.setattr(m, "ExtractorLandmarks", lambda: extrator)
+    monkeypatch.setattr(m, "Classificador", ClassificadorFalso)
+    monkeypatch.setattr(m, "Agregador", AgregadorFalso)
+    _mockar_banco(monkeypatch)
+    _mockar_mqtt(monkeypatch)
+
+    m.main()
+
+    conteudo_log = Path(m.LOG_PATH).read_text(encoding="utf-8")
+    assert "[debug celular]" not in conteudo_log
+
+
+def test_quatro_alunos_sao_classificados_marcados_e_exibidos(monkeypatch, relogio):
+    """Fase 8: cenario-alvo do projeto — 4 alunos no mesmo frame. O loop precisa
+    classificar os 4, marcar presenca de todos os reconhecidos (aqui 3 de 4 — um
+    rosto nao detectado, cenario realista) e entregar as 4 caixas pro painel; a
+    chamada via MQTT reporta a contagem agregada certa, nunca RA individual."""
+    camera = CameraFalsa(frames=["frame1"])
+    extrator = ExtratorFalso()
+
+    quatro_boxes = [(0, 0, 10, 10), (20, 0, 30, 10), (40, 0, 50, 10), (60, 0, 70, 10)]
+
+    class DetectorComQuatroPessoas:
+        def detectar_pessoas_e_celulares(self, frame):
+            return list(quatro_boxes), []
+
+    class ClassificadorQuatro:
+        def classificar_lote(self, landmarks):
+            return ["atento", "desatento", "usando_celular", "atento"]
+
+    class ReconhecedorQuatro:
+        def __init__(self, turma_id):
+            self.roster = [("32TB-01", None), ("32TB-02", None), ("32TB-03", None), ("32TB-04", None)]
+
+        def atualizar_roster(self):
+            pass
+
+        def reconhecer_lote_detalhado(self, frame, boxes):
+            return [
+                {"ra": "32TB-01", "similaridade": 0.8, "ra_candidato": "32TB-01"},
+                {"ra": "32TB-02", "similaridade": 0.7, "ra_candidato": "32TB-02"},
+                {"ra": None, "similaridade": None, "ra_candidato": None},
+                {"ra": "32TB-04", "similaridade": 0.9, "ra_candidato": "32TB-04"},
+            ]
+
+    def ler_frame_avancando_relogio():
+        if camera._frames:
+            relogio["agora"] += 2.0  # libera o throttle do reconhecimento
+            return camera._frames.pop(0)
+        return None
+
+    camera.ler_frame = ler_frame_avancando_relogio
+
+    presencas = []
+    monkeypatch.setattr(m, "MOSTRAR_DEBUG", True)
+    paineis = _mockar_painel(monkeypatch)
+    monkeypatch.setattr(m, "Camera", lambda: camera)
+    monkeypatch.setattr(m, "Detector", DetectorComQuatroPessoas)
+    monkeypatch.setattr(m, "ExtractorLandmarks", lambda: extrator)
+    monkeypatch.setattr(m, "Classificador", ClassificadorQuatro)
+    monkeypatch.setattr(m, "Agregador", AgregadorFalso)
+    monkeypatch.setattr(m, "Reconhecedor", ReconhecedorQuatro)
+    _mockar_banco(monkeypatch, turma={"id": 1, "nome": "32TB - Biologia"})
+    monkeypatch.setattr(m, "marcar_presenca", lambda sessao_id, ra: presencas.append(ra))
+    mqtt_falso = _mockar_mqtt(monkeypatch)
+
+    m.main()
+
+    assert sorted(presencas) == ["32TB-01", "32TB-02", "32TB-04"]
+
+    publicacoes_chamada = [dados for tipo, dados, _ in mqtt_falso.publicacoes if tipo == "chamada"]
+    assert publicacoes_chamada[-1]["total_detectados"] == 3
+    assert publicacoes_chamada[-1]["total_esperado"] == 4
+    assert all("ra" not in dados for dados in publicacoes_chamada)  # MQTT nunca leva RA
+
+    dados_painel = paineis[0].chamadas_desenhar[0]
+    assert len(dados_painel["boxes"]) == 4
+    assert dados_painel["rotulos"] == ["atento", "desatento", "usando_celular", "atento"]
+    assert dados_painel["ras_presentes"] == {"32TB-01", "32TB-02", "32TB-04"}
+    assert dados_painel["total_esperado"] == 4
+
+
+def test_entrada_e_verificada_no_ritmo_configurado(monkeypatch, relogio):
+    """Fase 7: processar_entrada() roda no loop, no ritmo de
+    INTERVALO_VERIFICACAO_ENTRADA_SEGUNDOS — nao a cada frame."""
+    camera = CameraFalsa(frames=["frame1", "frame2", "frame3"])
+    extrator = ExtratorFalso()
+
+    chamadas = []
+
+    def ler_frame_avancando_relogio():
+        if camera._frames:
+            relogio["agora"] += 5.0  # 3 frames = 15s, cruza o intervalo de 10s uma vez
+            return camera._frames.pop(0)
+        return None
+
+    camera.ler_frame = ler_frame_avancando_relogio
+
+    monkeypatch.setattr(m, "Camera", lambda: camera)
+    monkeypatch.setattr(m, "Detector", DetectorFalso)
+    monkeypatch.setattr(m, "ExtractorLandmarks", lambda: extrator)
+    monkeypatch.setattr(m, "Classificador", ClassificadorFalso)
+    monkeypatch.setattr(m, "Agregador", AgregadorFalso)
+    monkeypatch.setattr(m, "processar_entrada", lambda: chamadas.append(True))
+    monkeypatch.setattr(m, "INTERVALO_VERIFICACAO_ENTRADA_SEGUNDOS", 10)
+    _mockar_banco(monkeypatch)
+    _mockar_mqtt(monkeypatch)
+
+    m.main()
+
+    assert len(chamadas) == 1  # so' liberou uma vez em 15s de "tempo" passado (limiar 10s)
+
+
+def test_encerrar_sessao_gera_insights(monkeypatch):
+    """Fase 8: ao encerrar uma sessao ativa, main() chama gerar_insights_da_sessao."""
+    camera = CameraFalsa(frames=[])
+    extrator = ExtratorFalso()
+
+    monkeypatch.setattr(m, "Camera", lambda: camera)
+    monkeypatch.setattr(m, "Detector", DetectorFalso)
+    monkeypatch.setattr(m, "ExtractorLandmarks", lambda: extrator)
+    monkeypatch.setattr(m, "Classificador", ClassificadorFalso)
+    monkeypatch.setattr(m, "Agregador", AgregadorFalso)
+    monkeypatch.setattr(m, "Reconhecedor", lambda turma_id: None)
+
+    insights_chamados = []
+    # Turma ativa -> sessao_id 7 -> encerra e deve gerar insight.
+    _mockar_banco(monkeypatch, turma={"id": 1, "nome": "32TB - Biologia"}, sessao_id=7)
+    monkeypatch.setattr(
+        m,
+        "gerar_insights_da_sessao",
+        lambda sessao_id: insights_chamados.append(sessao_id) or ["resumo_sessao"],
+    )
+    _mockar_mqtt(monkeypatch)
+
+    m.main()
+
+    assert insights_chamados == [7]
+
+
+def test_falha_ao_gerar_insights_nao_impede_liberar_recursos(monkeypatch, capsys):
+    """Fase 8: se gerar_insights_da_sessao levantar, a camera/extrator/MQTT ainda
+    precisam ser liberados — insight quebrado nunca derruba o encerramento limpo."""
+    camera = CameraFalsa(frames=[])
+    extrator = ExtratorFalso()
+
+    monkeypatch.setattr(m, "Camera", lambda: camera)
+    monkeypatch.setattr(m, "Detector", DetectorFalso)
+    monkeypatch.setattr(m, "ExtractorLandmarks", lambda: extrator)
+    monkeypatch.setattr(m, "Classificador", ClassificadorFalso)
+    monkeypatch.setattr(m, "Agregador", AgregadorFalso)
+    monkeypatch.setattr(m, "Reconhecedor", lambda turma_id: None)
+
+    _mockar_banco(monkeypatch, turma={"id": 1, "nome": "32TB - Biologia"}, sessao_id=7)
+
+    def insight_quebrado(sessao_id):
+        raise RuntimeError("falha simulada ao gerar insight")
+
+    monkeypatch.setattr(m, "gerar_insights_da_sessao", insight_quebrado)
+    mqtt_falso = _mockar_mqtt(monkeypatch)
+
+    m.main()  # nao deve propagar o RuntimeError
+
+    saida = capsys.readouterr().out
+    assert "[insights] falha ao gerar insights" in saida
+    assert camera.liberada is True
+    assert extrator.liberado is True
+    assert mqtt_falso.desconectou is True
