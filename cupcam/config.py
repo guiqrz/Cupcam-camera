@@ -1,3 +1,12 @@
+from pathlib import Path
+
+# Raiz do projeto = pasta que contem o pacote cupcam/. Este arquivo esta em
+# cupcam/config.py, entao .parent.parent sobe de cupcam/ pra raiz. Ancorar os
+# caminhos aqui faz o sistema funcionar rodado de QUALQUER diretorio de trabalho
+# (cwd): antes, DB_PATH/LOG_PATH etc. eram relativos e o SQLite abria um cupcam.db
+# vazio quando o processo rodava de outra pasta — os dados pareciam "sumir".
+RAIZ_PROJETO = Path(__file__).resolve().parent.parent
+
 SALA_ID = "sala_32A"
 CAMERA_INDEX = 0
 RESOLUCAO_PROCESSAMENTO = (640, 480)
@@ -13,14 +22,14 @@ MARGEM_CELULAR_PIXELS = 40
 # com a pessoa sentada perto da tela — o MediaPipe so "chuta" essas posicoes, o que
 # vira ruido em vez de sinal real de comportamento.
 LANDMARKS_POSE_PERNAS = list(range(25, 33))
-DB_PATH = "cupcam.db"
-LOG_PATH = "cupcam.log"  # rotaciona automaticamente (ver _configurar_logging em main.py)
+DB_PATH = str(RAIZ_PROJETO / "cupcam.db")
+LOG_PATH = str(RAIZ_PROJETO / "cupcam.log")  # rotaciona automaticamente (ver _configurar_logging em main.py)
 MQTT_HOST = "localhost"
 MQTT_PORT = 1883
 MQTT_QOS = 1  # "at least once" — duplicata de metrica e inofensiva, perda nao
-MODELO_HOLISTIC_PATH = "models/holistic_landmarker.task"
-MODELO_YOLO_PATH = "models/yolov8n.pt"
-MODELO_CLASSIFICADOR_PATH = "models/body_language_pose.pkl"
+MODELO_HOLISTIC_PATH = str(RAIZ_PROJETO / "models" / "holistic_landmarker.task")
+MODELO_YOLO_PATH = str(RAIZ_PROJETO / "models" / "yolov8n.pt")
+MODELO_CLASSIFICADOR_PATH = str(RAIZ_PROJETO / "models" / "body_language_pose.pkl")
 LIMIAR_CONFIANCA_CLASSIFICADOR = 0.5
 # Calibrado em 11/07/2026: desconhecido ~0.40, cadastrado entre 0.67 (ao vivo, luz
 # variavel) e 0.85 (foto boa). 0.55 e' o meio entre o pior caso genuino e o impostor.
@@ -30,5 +39,5 @@ MOSTRAR_DEBUG = True  # abre o painel visual completo (video + barra lateral com
 # pra escolher LIMIAR_SIMILARIDADE_ROSTO olhando numeros reais (aluno cadastrado x pessoa
 # desconhecida). So tem efeito quando MOSTRAR_DEBUG = True (e' desenhado no painel).
 MODO_CALIBRACAO = False  # calibracao concluida em 11/07/2026 — religar so se precisar recalibrar o limiar
-PASTA_ENTRADA = "entrada"  # fila de cadastro/gestao automatico (Fase 7) — ver cupcam/gestao/entrada.py
+PASTA_ENTRADA = str(RAIZ_PROJETO / "entrada")  # fila de cadastro/gestao automatico (Fase 7) — ver cupcam/gestao/entrada.py
 INTERVALO_VERIFICACAO_ENTRADA_SEGUNDOS = 10

@@ -432,6 +432,83 @@ O usuário recebeu 4 páginas do Figma (feitas com auxílio de IA, já com fluxo
 
 **Outras dúvidas menores, ainda sem resposta:** as telas de administração mostram uma foto por aluno na tabela e um campo de período (Manhã/Tarde/Noite) por turma — o CUPCAM nunca guarda foto (só o embedding, que não permite reconstruir a foto) nem tem uma coluna de período em `turmas` (só `dia_semana`/`hora_inicio`/`hora_fim`). Se essas duas coisas forem reais (não só placeholder do mockup), precisam de armazenamento/campo à parte, do lado do site.
 
+### Como o site lê os dados (contrato de leitura)
+
+O CUPCAM **enche** o `cupcam.db`; quem **mostra** os dados pro professor é o site (outro repositório). O site nunca escreve nesse banco pela via de leitura — só faz `SELECT`. O `journal_mode=WAL` (ligado em `cupcam/persistencia/banco.py`) permite o site ler enquanto o CUPCAM grava, sem travar um ao outro.
+
+Há dois caminhos pra ler, e o site escolhe conforme a linguagem em que for feito:
+
+**Caminho 1 — camada de leitura em Python (recomendado se o site rodar Python).** O módulo `cupcam/persistencia/consultas.py` tem funções de leitura pura que já devolvem `dict`/`list` prontos pra virar JSON — sem escrever SQL nem conhecer o schema por dentro:
+
+```python
+from cupcam.persistencia import consultas
+
+turmas = consultas.listar_turmas()                       # [{id, nome, sala_id, dia_semana, hora_inicio, hora_fim}, ...]
+alunos = consultas.listar_alunos_da_turma(turma_id)      # [{ra, nome}, ...]
+sessoes = consultas.listar_sessoes_da_turma(turma_id)    # [{id, iniciada_em, encerrada_em}, ...] — mais recente primeiro; encerrada_em=None = aula em curso
+chamada = consultas.buscar_chamada_da_sessao(sessao_id)  # [{ra, nome, presente, detectado_automaticamente, confirmado_professor}, ...]
+insights = consultas.buscar_insights_da_sessao(sessao_id)  # {tipo: payload, ...} — payload já desserializado
+ultima = consultas.buscar_ultimo_insight(sala_id, "presenca_padrao")  # payload do insight mais recente, ou None
+```
+
+Nenhuma dessas funções recalcula nada — os insights já foram calculados no encerramento da sessão e ficam prontos no banco (ver seção "Insights no SQLite"). Testadas em `tests/test_consultas.py`.
+
+**Caminho 2 — SQL direto (pra site em qualquer outra linguagem).** Basta abrir o mesmo arquivo `cupcam.db` e consultar. Exemplos:
+
+```sql
+-- Sessões de uma turma, mais recente primeiro (encerrada_em NULL = aula acontecendo agora)
+SELECT id, iniciada_em, encerrada_em FROM sessoes WHERE turma_id = ? ORDER BY iniciada_em DESC;
+
+-- Presença de uma sessão, com o nome do aluno
+SELECT a.ra, a.nome, c.presente, c.detectado_automaticamente, c.confirmado_professor
+FROM chamada c JOIN alunos a ON a.ra = c.aluno_ra
+WHERE c.sessao_id = ? ORDER BY a.nome;
+
+-- Todos os insights de uma sessão (payload_json é texto JSON — o site desserializa)
+SELECT tipo, payload_json FROM insights WHERE sessao_id = ?;
+
+-- Último "presenca_padrao" de uma sala
+SELECT payload_json FROM insights
+WHERE sala_id = ? AND tipo = 'presenca_padrao'
+ORDER BY gerado_em DESC, id DESC LIMIT 1;
+```
+
+**Formato do `payload_json` de cada tipo de insight** (exemplos reais de uma sessão de teste). O site desenha em cima disso, sem recalcular:
+
+```jsonc
+// tipo = "resumo_sessao" (coletivo) — visão geral da aula
+{
+  "percentuais_medios": { "atento": 0.2634, "indeterminado": 0.2471, "desatento": 0.416, "usando_celular": 0.0735 },
+  "desatencao_media": 0.4895,          // desatento + usando_celular, média da aula
+  "media_pessoas_por_frame": 1.13,
+  "minuto_pico_desatencao": 0,          // minuto da aula com maior desatenção
+  "pico_desatencao": 1.0,
+  "total_leituras": 77,
+  "baseado_em": "dados coletivos e anônimos da turma"
+}
+
+// tipo = "queda_atencao" (coletivo) — trechos de desatenção sustentada
+{ "janelas": [ { "minuto_inicio": 12, "minuto_fim": 14, "pico": 0.83 } ], "baseado_em": "..." }
+// janelas = [] é válido: aula sem queda relevante
+
+// tipo = "recomendacao" (coletivo) — texto pronto pro professor
+{ "recomendacoes": ["A desatenção média da turma ficou alta ... Considere variar o formato ..."], "baseado_em": "..." }
+
+// tipo = "presenca_padrao" (ÚNICO com RA — presença é dado individual permitido)
+{
+  "turma": "32TB - Teste",
+  "alunos": [
+    { "ra": "202601", "nome": "Guilherme", "total_aulas": 7, "presencas": 6, "frequencia_pct": 85.7, "faltas_por_dia_semana": { "sabado": 1 } }
+  ]
+}
+
+// tipo = "comparativo_sessoes" (coletivo) — esta aula vs. histórico da turma
+{ "desatencao_media_sessao": 0.4895, "desatencao_media_historica": 0.2646, "tendencia": "piorou", "baseado_em": "..." }
+// tendencia: "melhorou" | "piorou" | "estavel" | "primeira_sessao" (menos desatenção = melhorou)
+```
+
+**Privacidade no consumo (inegociável):** o único lugar em que um RA aparece é `chamada`/`buscar_chamada_da_sessao` e o payload de `presenca_padrao` — sempre **presença**, nunca comportamento. Métricas de comportamento (atento/desatento/usando_celular) são coletivas e anônimas por construção: nunca são gravadas vinculadas a um aluno, então não há como o site cruzar comportamento com RA a partir do banco.
+
 ## Critérios de aceitação
 
 Checklist verificado em 03/07/2026 e revisado em 06/07/2026, com base no escopo descrito neste README e nas regras de privacidade do projeto.
