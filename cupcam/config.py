@@ -1,3 +1,4 @@
+import os
 from pathlib import Path
 
 # Raiz do projeto = pasta que contem o pacote cupcam/. Este arquivo esta em
@@ -41,3 +42,20 @@ MOSTRAR_DEBUG = True  # abre o painel visual completo (video + barra lateral com
 MODO_CALIBRACAO = False  # calibracao concluida em 11/07/2026 — religar so se precisar recalibrar o limiar
 PASTA_ENTRADA = str(RAIZ_PROJETO / "entrada")  # fila de cadastro/gestao automatico (Fase 7) — ver cupcam/gestao/entrada.py
 INTERVALO_VERIFICACAO_ENTRADA_SEGUNDOS = 10
+
+# --- API HTTP pro site (Fase 7 opcao 2) — ver cupcam/web/api.py -------------
+# Chave exigida em toda requisicao (header X-API-Key). O tunel (cloudflared)
+# expoe a API na internet publica, e ela serve nome + RA de alunos — sem chave,
+# qualquer pessoa com a URL leria dado pessoal. O valor real NUNCA vai pro git:
+# no dia da apresentacao, definir a variavel de ambiente CUPCAM_API_KEY com um
+# valor secreto; o default abaixo so' serve pra desenvolvimento local.
+API_KEY = os.environ.get("CUPCAM_API_KEY", "cupcam-dev-trocar-no-dia")
+
+# Faixas de cor dos cards de aula no site (engajamento_pct em 0-100).
+# Valores iniciais razoaveis — ajustar quando houver dados reais de sala.
+LIMIAR_STATUS_AULA_ALTO = 70      # >= 70 -> "alto" (verde)
+LIMIAR_STATUS_AULA_MODERADO = 40  # >= 40 -> "moderado" (amarelo); abaixo -> "atencao" (vermelho)
+
+# Um minuto da aula conta como "de foco" se a atencao media da turma naquele
+# minuto ficou >= este valor (fracao 0-1). Alimenta o card "tempo de foco".
+LIMIAR_FOCO_ATENCAO = 0.7

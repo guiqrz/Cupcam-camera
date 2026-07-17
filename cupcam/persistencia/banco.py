@@ -156,6 +156,41 @@ def marcar_presenca(sessao_id, aluno_ra):
             )
 
 
+def confirmar_presenca_professor(sessao_id, aluno_ra, presente):
+    """Grava a decisao do professor sobre a presenca de um aluno (via site/API).
+
+    Marca confirmado_professor=1 e define presente conforme o professor decidiu
+    (True/False — ele pode tanto confirmar quanto corrigir a deteccao automatica,
+    inclusive marcar falta). detectado_automaticamente NAO e' tocado: a linha
+    guarda as duas fontes lado a lado (o que a camera viu x o que o professor
+    disse), como o schema da chamada foi desenhado pra permitir.
+
+    Se a linha da chamada nao existe (aluno cadastrado na turma depois do inicio
+    da sessao — mesmo caso do roster dinamico em marcar_presenca), cria a linha.
+    sessao_id/aluno_ra inexistentes estouram sqlite3.IntegrityError (FK ligada em
+    get_connection) — quem chama (a API) traduz isso pra 404.
+    """
+    with get_connection() as conn:
+        linha = conn.execute(
+            "SELECT id FROM chamada WHERE sessao_id = ? AND aluno_ra = ?",
+            (sessao_id, aluno_ra),
+        ).fetchone()
+
+        if linha is None:
+            conn.execute(
+                """
+                INSERT INTO chamada (sessao_id, aluno_ra, presente, confirmado_professor)
+                VALUES (?, ?, ?, 1)
+                """,
+                (sessao_id, aluno_ra, 1 if presente else 0),
+            )
+        else:
+            conn.execute(
+                "UPDATE chamada SET presente = ?, confirmado_professor = 1 WHERE id = ?",
+                (1 if presente else 0, linha["id"]),
+            )
+
+
 def registrar_engajamento(sala_id, media_pessoas_por_frame, percentuais):
     """Grava uma leitura coletiva e anonima de engajamento (Fase 2).
 

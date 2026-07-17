@@ -236,3 +236,267 @@ def test_buscar_ultimo_insight_filtra_por_sala(banco_temporario):
     _gravar_insight("sala_outra", sessao_id, "resumo_sessao", {"onde": "outra"})
 
     assert consultas.buscar_ultimo_insight("sala_32A", "resumo_sessao") is None
+
+
+# --- Helpers extras pros montadores da API (17/07/2026) -----------------------
+
+def _gravar_engajamento(sala_id, registrado_em, percentuais, media_pessoas=1.0):
+    with banco.get_connection() as conn:
+        conn.execute(
+            "INSERT INTO engajamento (sala_id, registrado_em, media_pessoas_por_frame, percentuais_json) VALUES (?, ?, ?, ?)",
+            (sala_id, registrado_em, media_pessoas, json.dumps(percentuais)),
+        )
+
+
+# --- Funcoes puras de calculo ------------------------------------------------
+
+def test_agrupar_atencao_por_minuto_vazio_devolve_lista_vazia():
+    assert consultas.agrupar_atencao_por_minuto([], "2026-07-10 08:00:00") == []
+
+
+def test_agrupar_atencao_por_minuto_faz_media_por_minuto():
+    leituras = [
+        {"registrado_em": "2026-07-10 08:00:10", "percentuais_json": json.dumps({"atento": 0.9})},
+        {"registrado_em": "2026-07-10 08:00:40", "percentuais_json": json.dumps({"atento": 0.7})},
+        {"registrado_em": "2026-07-10 08:01:10", "percentuais_json": json.dumps({"atento": 0.4})},
+    ]
+
+    pontos = consultas.agrupar_atencao_por_minuto(leituras, "2026-07-10 08:00:00")
+
+    assert pontos == [
+        {"minuto": 0, "horario": "08:00", "atencao_pct": 80},
+        {"minuto": 1, "horario": "08:01", "atencao_pct": 40},
+    ]
+
+
+def test_agrupar_atencao_por_minuto_leitura_sem_classe_atento_conta_zero():
+    # Turma 100% desatenta nem tem a chave "atento" no dict de percentuais.
+    leituras = [
+        {"registrado_em": "2026-07-10 08:00:05", "percentuais_json": json.dumps({"desatento": 1.0})},
+    ]
+
+    pontos = consultas.agrupar_atencao_por_minuto(leituras, "2026-07-10 08:00:00")
+
+    assert pontos == [{"minuto": 0, "horario": "08:00", "atencao_pct": 0}]
+
+
+def test_pico_e_queda_de_atencao_vazio_devolve_none_none():
+    assert consultas.pico_e_queda_de_atencao([]) == (None, None)
+
+
+def test_pico_e_queda_de_atencao_acha_maior_e_menor():
+    pontos = [
+        {"minuto": 0, "horario": "08:00", "atencao_pct": 80},
+        {"minuto": 1, "horario": "08:01", "atencao_pct": 95},
+        {"minuto": 2, "horario": "08:02", "atencao_pct": 40},
+    ]
+
+    pico, queda = consultas.pico_e_queda_de_atencao(pontos)
+
+    assert pico == {"minuto": 1, "horario": "08:01", "atencao_pct": 95}
+    assert queda == {"minuto": 2, "horario": "08:02", "atencao_pct": 40}
+
+
+def test_tempo_de_foco_conta_minutos_no_limiar_ou_acima():
+    pontos = [
+        {"minuto": 0, "horario": "08:00", "atencao_pct": 70},  # exatamente no limiar: conta
+        {"minuto": 1, "horario": "08:01", "atencao_pct": 95},
+        {"minuto": 2, "horario": "08:02", "atencao_pct": 69},  # abaixo: nao conta
+    ]
+
+    assert consultas.tempo_de_foco_minutos(pontos, limiar=0.7) == 2
+
+
+# --- montar_aulas_da_turma ---------------------------------------------------
+
+def test_montar_aulas_turma_inexistente_devolve_none(banco_temporario):
+    assert consultas.montar_aulas_da_turma(999) is None
+
+
+def test_montar_aulas_com_insights_preenche_card(banco_temporario):
+    turma_id = _criar_turma()
+    sessao_id = _criar_sessao(turma_id)  # 2026-07-10 e' uma sexta
+    _gravar_insight("sala_32A", sessao_id, "resumo_sessao",
+                    {"percentuais_medios": {"atento": 0.81, "desatento": 0.19}})
+    _gravar_insight("sala_32A", sessao_id, "recomendacao",
+                    {"recomendacoes": ["Engajamento estável ao longo da aula."]})
+
+    resultado = consultas.montar_aulas_da_turma(turma_id)
+
+    assert resultado["turma"]["nome"] == "32TB - Biologia"
+    card = resultado["aulas"][0]
+    assert card["sessao_id"] == sessao_id
+    assert card["data"] == "2026-07-10"
+    assert card["dia_semana"] == "sexta"
+    assert card["hora_inicio"] == "08:00"
+    assert card["engajamento_pct"] == 81
+    assert card["status"] == "alto"
+    assert card["resumo"] == "Engajamento estável ao longo da aula."
+    assert card["em_andamento"] is False
+
+
+def test_montar_aulas_sessao_sem_insight_vem_com_nones(banco_temporario):
+    turma_id = _criar_turma()
+    _criar_sessao(turma_id, "2026-07-10 08:00:00", None)  # em andamento
+
+    card = consultas.montar_aulas_da_turma(turma_id)["aulas"][0]
+
+    assert card["engajamento_pct"] is None
+    assert card["status"] is None
+    assert card["resumo"] is None
+    assert card["em_andamento"] is True
+
+
+def test_montar_aulas_faixas_de_status(banco_temporario):
+    turma_id = _criar_turma()
+    for atento in (0.85, 0.5, 0.2):
+        sessao_id = _criar_sessao(turma_id)
+        _gravar_insight("sala_32A", sessao_id, "resumo_sessao",
+                        {"percentuais_medios": {"atento": atento}})
+
+    aulas = consultas.montar_aulas_da_turma(turma_id)["aulas"]
+
+    assert sorted(a["status"] for a in aulas) == ["alto", "atencao", "moderado"]
+
+
+# --- montar_chamada_da_sessao ------------------------------------------------
+
+def test_montar_chamada_sessao_inexistente_devolve_none(banco_temporario):
+    assert consultas.montar_chamada_da_sessao(999) is None
+
+
+def test_montar_chamada_resumo_e_alunos(banco_temporario):
+    turma_id = _criar_turma()
+    _criar_aluno("RA1", "Ana", turma_id)
+    _criar_aluno("RA2", "Bruno", turma_id)
+    sessao_id = _criar_sessao(turma_id)
+    _marcar_chamada(sessao_id, "RA1", presente=1, detectado=1)
+    _marcar_chamada(sessao_id, "RA2", presente=0)
+
+    resultado = consultas.montar_chamada_da_sessao(sessao_id)
+
+    assert resultado["resumo"] == {
+        "total": 2,
+        "presentes": 1,
+        "ausentes": 1,
+        "detectados_automaticamente": 1,
+        "presenca_pct": 50.0,
+    }
+    ana = resultado["alunos"][0]
+    assert ana["nome"] == "Ana"
+    assert ana["presente"] == 1
+    # Unica sessao encerrada = o proprio historico dela (presente): 100%.
+    assert ana["frequencia_pct"] == 100.0
+
+
+def test_montar_chamada_frequencia_sem_historico_devolve_none(banco_temporario):
+    turma_id = _criar_turma()
+    _criar_aluno("RA1", "Ana", turma_id)
+    sessao_id = _criar_sessao(turma_id, "2026-07-10 08:00:00", None)  # nao encerrada
+    _marcar_chamada(sessao_id, "RA1", presente=1)
+
+    aluno = consultas.montar_chamada_da_sessao(sessao_id)["alunos"][0]
+
+    # Sem sessao encerrada nao ha historico — None ("—" no site), nunca 0%.
+    assert aluno["frequencia_pct"] is None
+
+
+def test_montar_chamada_comparativo_exclui_a_propria_sessao(banco_temporario):
+    turma_id = _criar_turma()
+    _criar_aluno("RA1", "Ana", turma_id)
+    anterior = _criar_sessao(turma_id, "2026-07-03 08:00:00", "2026-07-03 09:40:00")
+    _marcar_chamada(anterior, "RA1", presente=1)  # 100% na aula anterior
+    atual = _criar_sessao(turma_id)
+    _marcar_chamada(atual, "RA1", presente=0)  # 0% hoje
+
+    comparativo = consultas.montar_chamada_da_sessao(atual)["comparativo"]
+
+    assert comparativo["hoje_pct"] == 0.0
+    assert comparativo["media_historica_pct"] == 100.0
+
+
+# --- montar_relatorio_da_sessao ----------------------------------------------
+
+def test_montar_relatorio_sessao_inexistente_devolve_none(banco_temporario):
+    assert consultas.montar_relatorio_da_sessao(999) is None
+
+
+def test_montar_relatorio_sem_leituras_vem_com_nones(banco_temporario):
+    turma_id = _criar_turma()
+    sessao_id = _criar_sessao(turma_id)
+
+    relatorio = consultas.montar_relatorio_da_sessao(sessao_id)
+
+    assert relatorio["engajamento_medio_pct"] is None
+    assert relatorio["pico_atencao"] is None
+    assert relatorio["queda_atencao"] is None
+    assert relatorio["tempo_foco_minutos"] is None
+    assert relatorio["linha_do_tempo"] == []
+    assert relatorio["recomendacoes"] == []
+    assert relatorio["feed_insights"] == []
+
+
+def test_montar_relatorio_calcula_campos_das_leituras(banco_temporario):
+    turma_id = _criar_turma()
+    _criar_aluno("RA1", "Ana", turma_id)
+    sessao_id = _criar_sessao(turma_id)
+    _marcar_chamada(sessao_id, "RA1", presente=1, detectado=1)
+    _gravar_engajamento("sala_32A", "2026-07-10 08:00:10", {"atento": 0.9, "desatento": 0.1})
+    _gravar_engajamento("sala_32A", "2026-07-10 08:00:40", {"atento": 0.7, "desatento": 0.3})
+    _gravar_engajamento("sala_32A", "2026-07-10 08:01:10", {"atento": 0.4, "desatento": 0.6})
+
+    relatorio = consultas.montar_relatorio_da_sessao(sessao_id)
+
+    # media de atento = (0.9+0.7+0.4)/3 = 0.6667 -> 67
+    assert relatorio["engajamento_medio_pct"] == 67
+    assert relatorio["pico_atencao"] == {"minuto": 0, "horario": "08:00", "atencao_pct": 80}
+    assert relatorio["queda_atencao"] == {"minuto": 1, "horario": "08:01", "atencao_pct": 40}
+    assert relatorio["tempo_foco_minutos"] == 1  # so' o minuto 0 (80 >= 70)
+    assert len(relatorio["linha_do_tempo"]) == 2
+    assert relatorio["presenca"]["presentes"] == 1
+    assert relatorio["presenca"]["total"] == 1
+
+
+def test_montar_relatorio_traduz_insights_gravados(banco_temporario):
+    turma_id = _criar_turma()
+    sessao_id = _criar_sessao(turma_id)
+    _gravar_insight("sala_32A", sessao_id, "recomendacao", {"recomendacoes": ["Faça uma pausa"]})
+    _gravar_insight("sala_32A", sessao_id, "queda_atencao",
+                    {"janelas": [{"minuto_inicio": 25, "minuto_fim": 30, "pico": 0.65}]})
+    _gravar_insight("sala_32A", sessao_id, "comparativo_sessoes",
+                    {"desatencao_media_sessao": 0.2, "desatencao_media_historica": 0.3,
+                     "tendencia": "melhorou"})
+
+    relatorio = consultas.montar_relatorio_da_sessao(sessao_id)
+
+    assert relatorio["recomendacoes"] == ["Faça uma pausa"]
+    assert relatorio["feed_insights"] == [{
+        "tipo": "queda_atencao",
+        "titulo": "Dispersão detectada",
+        "minuto_inicio": 25,
+        "minuto_fim": 30,
+        "pico_desatencao_pct": 65,
+    }]
+    # menos desatencao que o historico (0.2 < 0.3) = engajamento melhorou +10
+    assert relatorio["variacao_vs_historico_pct"] == 10
+
+
+# --- montar_estatisticas_da_turma --------------------------------------------
+
+def test_montar_estatisticas_turma_inexistente_devolve_none(banco_temporario):
+    assert consultas.montar_estatisticas_da_turma(999) is None
+
+
+def test_montar_estatisticas_conta_aulas_e_alunos(banco_temporario):
+    turma_id = _criar_turma()
+    _criar_aluno("RA1", "Ana", turma_id)
+    _criar_aluno("RA2", "Bruno", turma_id)
+    _criar_sessao(turma_id, "2026-07-03 08:00:00", "2026-07-03 09:40:00")
+    _criar_sessao(turma_id, "2026-07-10 08:00:00", "2026-07-10 09:40:00")
+
+    estatisticas = consultas.montar_estatisticas_da_turma(turma_id)
+
+    assert estatisticas["aulas_monitoradas"] == 2
+    assert estatisticas["alunos_analisados"] == 2
+    assert estatisticas["primeira_sessao"] == "2026-07-03 08:00:00"
+    assert estatisticas["ultima_sessao"] == "2026-07-10 08:00:00"

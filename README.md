@@ -509,6 +509,46 @@ ORDER BY gerado_em DESC, id DESC LIMIT 1;
 
 **Privacidade no consumo (inegociável):** o único lugar em que um RA aparece é `chamada`/`buscar_chamada_da_sessao` e o payload de `presenca_padrao` — sempre **presença**, nunca comportamento. Métricas de comportamento (atento/desatento/usando_celular) são coletivas e anônimas por construção: nunca são gravadas vinculadas a um aluno, então não há como o site cruzar comportamento com RA a partir do banco.
 
+### API HTTP pro site na Vercel 🌐
+
+Os dois caminhos acima assumem o site rodando **na mesma máquina** que o `cupcam.db`. Como o site vai pra **Vercel** (nuvem), ele não alcança o arquivo — a ponte é a API HTTP em `cupcam/web/api.py` (FastAPI): sobe no mesmo notebook que processa a câmera, lê o banco via `consultas.py` e responde JSON pela rede.
+
+**Subir a API:**
+
+```bash
+py -m uvicorn cupcam.web.api:app --port 8000
+```
+
+**Expor pra internet no dia da apresentação** (o notebook não tem IP público — o túnel dá uma URL temporária):
+
+```bash
+cloudflared tunnel --url http://localhost:8000
+```
+
+O site aponta o `fetch()` pra URL que o cloudflared imprimir. Fechou o túnel, acabou o acesso.
+
+**Segurança 🔑:** toda requisição exige o header `X-API-Key` (a API serve nome + RA de alunos — sem chave, qualquer pessoa com a URL leria dado pessoal). No dia, definir um valor secreto na variável de ambiente `CUPCAM_API_KEY` **antes** de subir a API; o default em `config.py` é só pra desenvolvimento. Sem chave ou com chave errada → `401`.
+
+**Rotas** (desenho "rota gorda": uma por tela do site, tudo que a tela precisa numa requisição só):
+
+| Rota | Tela do site | Devolve |
+|---|---|---|
+| `GET /turmas` | dropdown de turmas | lista de turmas |
+| `GET /turmas/{id}/aulas` | Minhas Aulas | cards com `engajamento_pct`, `status` (alto/moderado/atencao), resumo, `em_andamento` |
+| `GET /sessoes/{id}/relatorio` | Relatórios | engajamento médio, pico/queda de atenção, tempo de foco, linha do tempo por minuto, presença, recomendações, feed de insights, chamada |
+| `GET /sessoes/{id}/chamada` | Fazer Chamada | resumo (presentes/ausentes/detectados), comparativo com histórico, alunos com **frequência** |
+| `GET /turmas/{id}/estatisticas` | I.A. (painel "Fontes de dados") | contagens agregadas |
+| `POST /sessoes/{id}/chamada/{ra}/confirmar` | Fazer Chamada (✓/✗ do professor) | grava `confirmado_professor=1` + `presente` do corpo `{"presente": true/false}` |
+
+**Convenções que o site precisa saber:**
+- Campo sem dado vem `null` (ex.: sessão sem leitura de engajamento) — nunca inventamos zero. `frequencia_pct: null` = aluno sem histórico ("—" na tela), diferente de `0.0` (faltou em todas).
+- Turma/sessão/aluno inexistente → `404` com `{"detail": "..."}`; corpo inválido no POST → `422` (validação automática do FastAPI).
+- A coluna por aluno da tela de chamada é **frequência** (presença histórica), nunca "engajamento por aluno" — o banco não tem esse dado por construção (ver Privacidade acima). Decidido em 17/07/2026.
+- Linha do tempo agrupada **por minuto** (média de `atento`), pico/queda são o melhor/pior minuto pontual; o feed de insights usa as janelas *sustentadas* do insight `queda_atencao` — são coisas diferentes de propósito.
+- Faixas de cor e limiar de foco em `config.py` (`LIMIAR_STATUS_AULA_*`, `LIMIAR_FOCO_ATENCAO`) — valores iniciais, ajustar com dado real.
+
+Testada em `tests/test_api.py` (TestClient, sem servidor) e ao vivo com o banco real. Dependências: `fastapi`, `uvicorn` (+ `httpx2` pros testes), aprovadas em 17/07/2026.
+
 ## Critérios de aceitação
 
 Checklist verificado em 03/07/2026 e revisado em 06/07/2026, com base no escopo descrito neste README e nas regras de privacidade do projeto.

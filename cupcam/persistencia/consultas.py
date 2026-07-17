@@ -6,9 +6,14 @@ funcoes de LEITURA PURA (so' SELECT, nunca escreve) que devolvem dados ja em
 dict/list — prontos pra serializar como JSON, sem o site precisar escrever SQL na
 mao nem conhecer o schema por dentro.
 
-Principio (igual ao resto do projeto): NAO recalcula nada. Os insights ja vem
-prontos de cupcam/analytics/insights.py, gravados em insights.payload_json — aqui
-so' lemos e desserializamos. O que muda de forma no banco, muda so' aqui.
+Principio original (leituras simples): NAO recalcular nada — os insights ja vem
+prontos de cupcam/analytics/insights.py, gravados em insights.payload_json.
+Excecao deliberada (decidida em 17/07/2026 pra API do site): os campos que as
+telas pedem e que NAO existem como insight gravado (linha do tempo por minuto,
+pico/queda de atencao pontuais, tempo de foco) sao calculados AQUI, em funcoes
+puras, a partir das leituras cruas de engajamento. A alternativa seria gravar
+mais tipos de insight no encerramento, mas ai sessao em andamento (a tela
+"aula de hoje") ficaria sem dado — calcular na leitura serve os dois casos.
 
 Privacidade (inegociavel): nenhuma consulta COLETIVA devolve RA. RA de aluno so'
 aparece em buscar_chamada_da_sessao (presenca — dado individual permitido) e dentro
@@ -16,9 +21,21 @@ do payload de "presenca_padrao" (que ja e' assim por design em insights.py). Met
 de comportamento (atento/desatento/usando_celular) sao sempre coletivas e anonimas.
 """
 
+import datetime
 import json
 
-from cupcam.persistencia.banco import get_connection
+from cupcam.config import (
+    LIMIAR_FOCO_ATENCAO,
+    LIMIAR_STATUS_AULA_ALTO,
+    LIMIAR_STATUS_AULA_MODERADO,
+)
+from cupcam.gestao.turmas import DIAS_SEMANA
+from cupcam.persistencia.banco import buscar_engajamento_da_sessao, get_connection
+
+# Formato dos timestamps gravados no banco ("YYYY-MM-DD HH:MM:SS"). Mesmo valor
+# usado em analytics/insights.py — duplicado de proposito: persistencia nao deve
+# importar de analytics (a dependencia entre camadas e' analytics -> persistencia).
+_FORMATO_TIMESTAMP = "%Y-%m-%d %H:%M:%S"
 
 
 def listar_turmas():
@@ -133,3 +150,381 @@ def buscar_ultimo_insight(sala_id, tipo):
             (sala_id, tipo),
         ).fetchone()
     return json.loads(linha["payload_json"]) if linha is not None else None
+
+
+# --- Funcoes puras de calculo (testaveis sem banco) --------------------------
+# Recebem leituras/pontos como estruturas simples e devolvem numeros — nenhuma
+# toca o banco. Alimentam os campos das telas que nao existem como insight
+# gravado (ver docstring do modulo).
+
+def _para_datetime(texto):
+    return datetime.datetime.strptime(texto, _FORMATO_TIMESTAMP)
+
+
+def agrupar_atencao_por_minuto(leituras, iniciada_em):
+    """Agrupa leituras de engajamento (~1/s) em media de atencao por minuto.
+
+    leituras: linhas da tabela engajamento (precisam de registrado_em e
+    percentuais_json). iniciada_em: timestamp de inicio da sessao ("YYYY-MM-DD
+    HH:MM:SS"). Devolve lista ordenada de dicts {"minuto", "horario",
+    "atencao_pct"} — minuto contado do inicio da aula, horario absoluto "HH:MM",
+    atencao_pct inteiro 0-100. Lista vazia se nao ha leitura (resultado valido).
+
+    Agrupar por minuto deixa o grafico do site leve: ~90 pontos numa aula de
+    90min em vez de ~5400 leituras cruas.
+    """
+    inicio = _para_datetime(iniciada_em)
+
+    # minuto -> lista de fracoes de atencao (0-1) daquele minuto
+    por_minuto = {}
+    for leitura in leituras:
+        delta = _para_datetime(leitura["registrado_em"]) - inicio
+        minuto = int(delta.total_seconds() // 60)
+        atencao = json.loads(leitura["percentuais_json"]).get("atento", 0.0)
+        por_minuto.setdefault(minuto, []).append(atencao)
+
+    pontos = []
+    for minuto in sorted(por_minuto):
+        valores = por_minuto[minuto]
+        horario = (inicio + datetime.timedelta(minutes=minuto)).strftime("%H:%M")
+        pontos.append(
+            {
+                "minuto": minuto,
+                "horario": horario,
+                "atencao_pct": round(100.0 * sum(valores) / len(valores)),
+            }
+        )
+    return pontos
+
+
+def pico_e_queda_de_atencao(pontos):
+    """Minuto de MAIOR e de MENOR atencao media da aula.
+
+    pontos: saida de agrupar_atencao_por_minuto. Devolve (pico, queda), cada um
+    {"minuto", "horario", "atencao_pct"} — ou (None, None) se nao ha ponto.
+
+    Diferente do insight "queda_atencao" (janelas SUSTENTADAS de desatencao,
+    pro feed): aqui e' o momento pontual, pros cards "pico/queda de atencao".
+    """
+    if not pontos:
+        return None, None
+    pico = max(pontos, key=lambda p: p["atencao_pct"])
+    queda = min(pontos, key=lambda p: p["atencao_pct"])
+    return dict(pico), dict(queda)
+
+
+def tempo_de_foco_minutos(pontos, limiar=LIMIAR_FOCO_ATENCAO):
+    """Quantos minutos da aula tiveram atencao media >= limiar (fracao 0-1).
+
+    Alimenta o card "tempo de foco". Conta minutos totais, nao exige que sejam
+    consecutivos — "42 min de foco" numa aula de 90 e' a soma dos bons minutos.
+    """
+    corte = round(limiar * 100)
+    return sum(1 for p in pontos if p["atencao_pct"] >= corte)
+
+
+def _status_engajamento(engajamento_pct):
+    """Faixa de cor do card de aula: "alto" | "moderado" | "atencao" | None."""
+    if engajamento_pct is None:
+        return None
+    if engajamento_pct >= LIMIAR_STATUS_AULA_ALTO:
+        return "alto"
+    if engajamento_pct >= LIMIAR_STATUS_AULA_MODERADO:
+        return "moderado"
+    return "atencao"
+
+
+# --- Buscas de apoio dos montadores ------------------------------------------
+
+def _buscar_turma(turma_id):
+    with get_connection() as conn:
+        return conn.execute(
+            "SELECT * FROM turmas WHERE id = ?", (turma_id,)
+        ).fetchone()
+
+
+def _buscar_sessao_com_turma(sessao_id):
+    """Sessao + contexto da turma (nome, sala, horarios). None se nao existir."""
+    with get_connection() as conn:
+        return conn.execute(
+            """
+            SELECT s.id, s.turma_id, s.iniciada_em, s.encerrada_em,
+                   t.nome AS turma_nome, t.sala_id AS sala_id,
+                   t.hora_inicio AS hora_inicio, t.hora_fim AS hora_fim
+            FROM sessoes s
+            JOIN turmas t ON t.id = s.turma_id
+            WHERE s.id = ?
+            """,
+            (sessao_id,),
+        ).fetchone()
+
+
+def _fim_da_sessao(sessao):
+    """encerrada_em da sessao, ou "agora" (local) se a aula ainda esta em curso.
+
+    Serve pra buscar as leituras de engajamento de uma sessao em andamento — a
+    tela "aula de hoje" mostra dados ao vivo, antes de existir encerrada_em.
+    """
+    if sessao["encerrada_em"] is not None:
+        return sessao["encerrada_em"]
+    return datetime.datetime.now().strftime(_FORMATO_TIMESTAMP)
+
+
+def _frequencia_historica_do_aluno(ra):
+    """Frequencia (%) do aluno sobre TODAS as sessoes encerradas em que teve chamada.
+
+    Mesmo calculo do insight presenca_padrao, disponivel a qualquer momento (a
+    tela de chamada mostra a coluna Frequencia tambem durante a aula). Devolve
+    None se o aluno ainda nao tem nenhuma aula encerrada no historico — "sem
+    historico" e' diferente de "0% de presenca", e o site mostra um traco.
+    """
+    with get_connection() as conn:
+        linha = conn.execute(
+            """
+            SELECT COUNT(*) AS total, SUM(c.presente) AS presencas
+            FROM chamada c
+            JOIN sessoes s ON s.id = c.sessao_id
+            WHERE c.aluno_ra = ? AND s.encerrada_em IS NOT NULL
+            """,
+            (ra,),
+        ).fetchone()
+    if not linha["total"]:
+        return None
+    return round(100.0 * linha["presencas"] / linha["total"], 1)
+
+
+def _media_presenca_historica_da_turma(turma_id, excluir_sessao_id):
+    """Media do % de presenca das sessoes encerradas anteriores da turma.
+
+    Alimenta o "Comparativo da Turma" (hoje vs media das ultimas aulas). Exclui
+    a propria sessao consultada pra nao comparar a aula com ela mesma. None se
+    nao ha historico.
+    """
+    with get_connection() as conn:
+        linhas = conn.execute(
+            """
+            SELECT AVG(c.presente) * 100.0 AS pct
+            FROM chamada c
+            JOIN sessoes s ON s.id = c.sessao_id
+            WHERE s.turma_id = ? AND s.encerrada_em IS NOT NULL AND s.id != ?
+            GROUP BY c.sessao_id
+            """,
+            (turma_id, excluir_sessao_id),
+        ).fetchall()
+    if not linhas:
+        return None
+    return round(sum(l["pct"] for l in linhas) / len(linhas), 1)
+
+
+# --- Montadores por tela do site ----------------------------------------------
+# Um por tela (decisao "rota gorda", 17/07/2026): cada funcao devolve TUDO que a
+# tela precisa numa estrutura so', pro site preencher com uma unica requisicao.
+# Devolvem None quando a turma/sessao nao existe (a API traduz pra 404).
+
+def montar_aulas_da_turma(turma_id):
+    """Tela "Minhas Aulas": cards das sessoes da turma, da mais recente pra antiga.
+
+    Cada card traz engajamento_pct (media de "atento" da aula, 0-100, do insight
+    resumo_sessao), status (faixa de cor), resumo (1a recomendacao gravada) e
+    em_andamento. Sessao sem insight (em curso, ou sem leitura de engajamento)
+    vem com engajamento_pct/status/resumo em None — o site mostra "sem dados";
+    nao inventamos zero (zero significaria "turma 100% desatenta").
+    """
+    turma = _buscar_turma(turma_id)
+    if turma is None:
+        return None
+
+    aulas = []
+    for sessao in listar_sessoes_da_turma(turma_id):
+        insights = buscar_insights_da_sessao(sessao["id"])
+        resumo_sessao = insights.get("resumo_sessao")
+        recomendacao = insights.get("recomendacao")
+
+        engajamento_pct = None
+        if resumo_sessao is not None:
+            engajamento_pct = round(
+                100.0 * resumo_sessao["percentuais_medios"].get("atento", 0.0)
+            )
+
+        inicio = _para_datetime(sessao["iniciada_em"])
+        aulas.append(
+            {
+                "sessao_id": sessao["id"],
+                "data": inicio.strftime("%Y-%m-%d"),
+                "dia_semana": DIAS_SEMANA[int(inicio.strftime("%w"))],
+                "hora_inicio": turma["hora_inicio"],
+                "hora_fim": turma["hora_fim"],
+                "engajamento_pct": engajamento_pct,
+                "status": _status_engajamento(engajamento_pct),
+                "resumo": recomendacao["recomendacoes"][0] if recomendacao else None,
+                "em_andamento": sessao["encerrada_em"] is None,
+            }
+        )
+
+    return {
+        "turma": {"id": turma["id"], "nome": turma["nome"]},
+        "aulas": aulas,
+    }
+
+
+def montar_chamada_da_sessao(sessao_id):
+    """Tela "Fazer Chamada": resumo + comparativo + lista de alunos com frequencia.
+
+    A coluna por aluno e' FREQUENCIA (presenca historica, dado individual
+    permitido) — nunca engajamento por aluno, que o projeto proibe vincular a
+    uma pessoa (as telas do Figma usaram o nome errado; decidido em 17/07/2026
+    que a coluna vira Frequencia).
+    """
+    sessao = _buscar_sessao_com_turma(sessao_id)
+    if sessao is None:
+        return None
+
+    linhas = buscar_chamada_da_sessao(sessao_id)
+    total = len(linhas)
+    presentes = sum(1 for l in linhas if l["presente"] == 1)
+    detectados = sum(1 for l in linhas if l["detectado_automaticamente"] == 1)
+    presenca_pct = round(100.0 * presentes / total, 1) if total else None
+
+    alunos = []
+    for linha in linhas:
+        aluno = dict(linha)
+        aluno["frequencia_pct"] = _frequencia_historica_do_aluno(linha["ra"])
+        alunos.append(aluno)
+
+    return {
+        "sessao": {
+            "id": sessao["id"],
+            "turma": sessao["turma_nome"],
+            "iniciada_em": sessao["iniciada_em"],
+            "encerrada_em": sessao["encerrada_em"],
+        },
+        "resumo": {
+            "total": total,
+            "presentes": presentes,
+            "ausentes": total - presentes,
+            "detectados_automaticamente": detectados,
+            "presenca_pct": presenca_pct,
+        },
+        "comparativo": {
+            "hoje_pct": presenca_pct,
+            "media_historica_pct": _media_presenca_historica_da_turma(
+                sessao["turma_id"], sessao_id
+            ),
+        },
+        "alunos": alunos,
+    }
+
+
+def montar_relatorio_da_sessao(sessao_id):
+    """Tela "Relatorios": visao geral completa de uma aula (encerrada ou em curso).
+
+    Junta os insights gravados (recomendacoes, janelas de queda, comparativo)
+    com os calculos feitos na hora a partir das leituras cruas (linha do tempo,
+    pico/queda pontuais, tempo de foco, engajamento medio) — assim a tela
+    funciona tambem durante a aula, quando os insights ainda nao existem.
+    Campos sem dado vem None/lista vazia; o site decide como exibir.
+    """
+    sessao = _buscar_sessao_com_turma(sessao_id)
+    if sessao is None:
+        return None
+
+    leituras = buscar_engajamento_da_sessao(
+        sessao["sala_id"], sessao["iniciada_em"], _fim_da_sessao(sessao)
+    )
+    pontos = agrupar_atencao_por_minuto(leituras, sessao["iniciada_em"])
+    pico, queda = pico_e_queda_de_atencao(pontos)
+
+    engajamento_medio_pct = None
+    if leituras:
+        soma_atencao = sum(
+            json.loads(l["percentuais_json"]).get("atento", 0.0) for l in leituras
+        )
+        engajamento_medio_pct = round(100.0 * soma_atencao / len(leituras))
+
+    insights = buscar_insights_da_sessao(sessao_id)
+
+    # Variacao vs historico em pontos percentuais de ATENCAO: o comparativo
+    # gravado mede desatencao, entao o sinal inverte (menos desatencao que o
+    # historico = variacao positiva de engajamento).
+    variacao_pct = None
+    comparativo = insights.get("comparativo_sessoes")
+    if comparativo is not None and comparativo["desatencao_media_historica"] is not None:
+        variacao_pct = round(
+            100.0
+            * (
+                comparativo["desatencao_media_historica"]
+                - comparativo["desatencao_media_sessao"]
+            )
+        )
+
+    recomendacao = insights.get("recomendacao")
+    queda_gravada = insights.get("queda_atencao")
+    feed = []
+    if queda_gravada is not None:
+        for janela in queda_gravada["janelas"]:
+            feed.append(
+                {
+                    "tipo": "queda_atencao",
+                    "titulo": "Dispersão detectada",
+                    "minuto_inicio": janela["minuto_inicio"],
+                    "minuto_fim": janela["minuto_fim"],
+                    "pico_desatencao_pct": round(100.0 * janela["pico"]),
+                }
+            )
+
+    chamada = montar_chamada_da_sessao(sessao_id)
+
+    return {
+        "sessao": {
+            "id": sessao["id"],
+            "turma": sessao["turma_nome"],
+            "iniciada_em": sessao["iniciada_em"],
+            "encerrada_em": sessao["encerrada_em"],
+            "em_andamento": sessao["encerrada_em"] is None,
+        },
+        "engajamento_medio_pct": engajamento_medio_pct,
+        "variacao_vs_historico_pct": variacao_pct,
+        "pico_atencao": pico,
+        "queda_atencao": queda,
+        "tempo_foco_minutos": tempo_de_foco_minutos(pontos) if pontos else None,
+        "presenca": {
+            "detectados": chamada["resumo"]["detectados_automaticamente"],
+            "presentes": chamada["resumo"]["presentes"],
+            "total": chamada["resumo"]["total"],
+            "pct": chamada["resumo"]["presenca_pct"],
+            "ausentes": chamada["resumo"]["ausentes"],
+        },
+        "linha_do_tempo": pontos,
+        "recomendacoes": recomendacao["recomendacoes"] if recomendacao else [],
+        "feed_insights": feed,
+        "chamada": chamada["alunos"],
+    }
+
+
+def montar_estatisticas_da_turma(turma_id):
+    """Tela "Inteligencia Artificial" (painel "Fontes de dados"): contagens.
+
+    So' os numeros agregados que o CUPCAM realmente tem — o chat de I.A. em si
+    e' de outro servico, fora deste repositorio.
+    """
+    turma = _buscar_turma(turma_id)
+    if turma is None:
+        return None
+
+    with get_connection() as conn:
+        aulas = conn.execute(
+            "SELECT COUNT(*) AS n, MIN(iniciada_em) AS primeira, MAX(iniciada_em) AS ultima "
+            "FROM sessoes WHERE turma_id = ?",
+            (turma_id,),
+        ).fetchone()
+        alunos = conn.execute(
+            "SELECT COUNT(*) AS n FROM alunos WHERE turma_id = ?", (turma_id,)
+        ).fetchone()
+
+    return {
+        "turma": {"id": turma["id"], "nome": turma["nome"]},
+        "aulas_monitoradas": aulas["n"],
+        "alunos_analisados": alunos["n"],
+        "primeira_sessao": aulas["primeira"],
+        "ultima_sessao": aulas["ultima"],
+    }
