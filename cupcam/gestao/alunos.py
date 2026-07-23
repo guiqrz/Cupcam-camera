@@ -98,6 +98,37 @@ def gerar_embedding_de_bytes(dados):
     return _embedding_da_imagem(imagem)
 
 
+LADO_MAXIMO_THUMBNAIL = 128
+QUALIDADE_JPEG_THUMBNAIL = 60
+
+
+def gerar_thumbnail_de_bytes(dados):
+    """Gera uma miniatura JPEG reduzida a partir dos bytes da foto — em memoria, nunca no disco.
+
+    Reduz o maior lado pra no maximo 128px preservando a proporcao (nunca amplia),
+    recomprime como JPEG de baixa qualidade e devolve os bytes. E' isso, e so' isso,
+    que pode ser persistido em alunos.foto_thumb (ver CLAUDE.md, Privacidade) — a
+    foto original em tamanho cheio nunca e' guardada.
+
+    Levanta ValueError se os bytes nao formarem uma imagem legivel.
+    """
+    imagem = cv2.imdecode(np.frombuffer(dados, dtype=np.uint8), cv2.IMREAD_COLOR)
+    if imagem is None:
+        raise ValueError("nao foi possivel ler a imagem enviada.")
+
+    altura, largura = imagem.shape[:2]
+    maior = max(altura, largura)
+    if maior > LADO_MAXIMO_THUMBNAIL:
+        escala = LADO_MAXIMO_THUMBNAIL / maior
+        nova = (max(1, round(largura * escala)), max(1, round(altura * escala)))
+        imagem = cv2.resize(imagem, nova, interpolation=cv2.INTER_AREA)
+
+    ok, buffer = cv2.imencode(".jpg", imagem, [cv2.IMWRITE_JPEG_QUALITY, QUALIDADE_JPEG_THUMBNAIL])
+    if not ok:
+        raise ValueError("nao foi possivel gerar a miniatura da foto.")
+    return buffer.tobytes()
+
+
 def _cadastrar_aluno_com_turma_id(conn, ra, nome, turma_id, embedding):
     """Miolo comum de cadastro — assume que turma_id ja foi validado pelo chamador.
 

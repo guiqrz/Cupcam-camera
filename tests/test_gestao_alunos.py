@@ -311,3 +311,33 @@ def test_deletar_aluno_com_historico_exige_confirmacao(banco_temporario):
     with banco.get_connection() as conn:
         assert conn.execute("SELECT * FROM alunos WHERE ra = ?", ("32TB-01",)).fetchone() is None
         assert conn.execute("SELECT * FROM chamada WHERE aluno_ra = ?", ("32TB-01",)).fetchone() is None
+
+
+def _png_bytes(largura, altura):
+    imagem = np.full((altura, largura, 3), 127, dtype=np.uint8)
+    ok, buffer = cv2.imencode(".png", imagem)
+    assert ok
+    return buffer.tobytes()
+
+
+def test_thumbnail_reduz_maior_lado_para_128():
+    from cupcam.gestao.alunos import gerar_thumbnail_de_bytes
+    dados = _png_bytes(640, 480)
+    thumb = gerar_thumbnail_de_bytes(dados)
+    imagem = cv2.imdecode(np.frombuffer(thumb, np.uint8), cv2.IMREAD_COLOR)
+    assert max(imagem.shape[0], imagem.shape[1]) == 128
+    assert imagem.shape[1] == 128 and imagem.shape[0] == 96
+
+
+def test_thumbnail_imagem_menor_que_128_nao_amplia():
+    from cupcam.gestao.alunos import gerar_thumbnail_de_bytes
+    dados = _png_bytes(64, 48)
+    thumb = gerar_thumbnail_de_bytes(dados)
+    imagem = cv2.imdecode(np.frombuffer(thumb, np.uint8), cv2.IMREAD_COLOR)
+    assert imagem.shape[1] == 64 and imagem.shape[0] == 48
+
+
+def test_thumbnail_bytes_ilegiveis_levanta_valueerror():
+    from cupcam.gestao.alunos import gerar_thumbnail_de_bytes
+    with pytest.raises(ValueError):
+        gerar_thumbnail_de_bytes(b"isto nao e uma imagem")
