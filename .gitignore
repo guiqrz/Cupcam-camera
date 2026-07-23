@@ -1,7 +1,7 @@
 __pycache__/
 *.pyc
 .pytest_cache/
-cupcam.db
+cupcam.db*
 cupcam.log*
 reinicios_automaticos.log
 
@@ -22,3 +22,7 @@ desktop.ini
 # nao e parte do projeto CUPCAM em si.
 .claude/skills/
 skills-lock.json
+
+# Planos/specs de trabalho do assistente (superpowers) — doc de processo local,
+# nao faz parte do codigo entregue.
+docs/

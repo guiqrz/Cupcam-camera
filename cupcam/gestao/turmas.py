@@ -8,6 +8,67 @@ DIAS_SEMANA = {
 }
 
 
+class ConflitoDeHorario(ValueError):
+    """Sala + dia com horario sobreposto a outra turma."""
+
+    def __init__(self, nome_conflitante):
+        self.nome_conflitante = nome_conflitante
+        super().__init__(
+            f"conflito de horario: a sala/dia ja tem a turma '{nome_conflitante}' nesse intervalo."
+        )
+
+
+class TurmaComAlunos(ValueError):
+    """Turma tem alunos matriculados — nao pode ser excluida assim."""
+
+    def __init__(self, nome, total):
+        self.nome = nome
+        self.total = total
+        super().__init__(f"a turma '{nome}' tem {total} aluno(s) matriculado(s).")
+
+
+def _conflito_de_horario(conn, sala_id, dia_semana, hora_inicio, hora_fim, ignorar_id=None):
+    """Devolve o nome de uma turma que ocupa a mesma sala+dia com horario sobreposto,
+    ou None se nao ha conflito.
+
+    Sobreposicao: inicio_a < fim_b AND fim_a > inicio_b — fim exclusivo, entao duas
+    turmas que so' se encostam (uma termina onde a outra comeca) NAO conflitam.
+    Horarios ja vem normalizados HH:MM, entao a comparacao textual do SQLite bate
+    com a ordem cronologica. ignorar_id exclui a propria turma na edicao.
+    """
+    consulta = """
+        SELECT nome FROM turmas
+        WHERE sala_id = ? AND dia_semana = ?
+          AND hora_inicio < ? AND hora_fim > ?
+    """
+    parametros = [sala_id, dia_semana, hora_fim, hora_inicio]
+    if ignorar_id is not None:
+        consulta += " AND id != ?"
+        parametros.append(ignorar_id)
+    linha = conn.execute(consulta, parametros).fetchone()
+    return linha["nome"] if linha is not None else None
+
+
+def _validar_campos_turma(dia_semana, hora_inicio, hora_fim):
+    """Valida dia e horarios, NORMALIZA os horarios pra HH:MM e devolve (inicio, fim).
+
+    Regra compartilhada por cadastrar e editar — a validacao mora aqui pra os dois
+    caminhos nunca divergirem. Levanta ValueError em dia invalido, horario fora do
+    formato, ou fim <= inicio (turma cruzando a meia-noite).
+    """
+    if dia_semana not in DIAS_SEMANA:
+        raise ValueError("dia da semana deve ser um numero de 0 (domingo) a 6 (sabado)")
+
+    hora_inicio = _validar_hora(hora_inicio, "hora_inicio")
+    hora_fim = _validar_hora(hora_fim, "hora_fim")
+    if hora_fim <= hora_inicio:
+        raise ValueError(
+            f"hora_fim ({hora_fim}) deve ser depois de hora_inicio ({hora_inicio}) "
+            "— turmas nao podem cruzar a meia-noite"
+        )
+    return hora_inicio, hora_fim
+
+
 def _validar_hora(valor, campo):
     """Valida e NORMALIZA o horario pra HH:MM com zero a esquerda. Devolve o valor normalizado.
 
@@ -38,23 +99,65 @@ def cadastrar_turma(nome, sala_id, dia_semana, hora_inicio, hora_fim):
     existe no contexto escolar — barrar aqui evita uma turma silenciosamente
     impossivel de ser encontrada pelo cruzamento sala + horario.
     """
-    if dia_semana not in DIAS_SEMANA:
-        raise ValueError("dia da semana deve ser um numero de 0 (domingo) a 6 (sabado)")
-
     # Usa os valores normalizados ("9:00" vira "09:00") tanto na comparacao
     # quanto na gravacao — o banco so' guarda horario que a busca textual acha.
-    hora_inicio = _validar_hora(hora_inicio, "hora_inicio")
-    hora_fim = _validar_hora(hora_fim, "hora_fim")
-    if hora_fim <= hora_inicio:
-        raise ValueError(
-            f"hora_fim ({hora_fim}) deve ser depois de hora_inicio ({hora_inicio}) "
-            "— turmas nao podem cruzar a meia-noite"
-        )
+    hora_inicio, hora_fim = _validar_campos_turma(dia_semana, hora_inicio, hora_fim)
 
     inicializar_banco()
     with get_connection() as conn:
+        conflito = _conflito_de_horario(conn, sala_id, dia_semana, hora_inicio, hora_fim)
+        if conflito is not None:
+            raise ConflitoDeHorario(conflito)
         cursor = conn.execute(
             "INSERT INTO turmas (nome, sala_id, dia_semana, hora_inicio, hora_fim) VALUES (?, ?, ?, ?, ?)",
             (nome, sala_id, dia_semana, hora_inicio, hora_fim),
         )
         return cursor.lastrowid
+
+
+def editar_turma(id_turma, nome, sala_id, dia_semana, hora_inicio, hora_fim):
+    """Edita todos os campos de uma turma existente. Devolve o nome novo.
+
+    Mesma validacao do cadastro (dia, horarios normalizados, sem cruzar a
+    meia-noite) mais a checagem de conflito de horario ignorando a propria turma.
+    Levanta ValueError se a turma nao existir, ConflitoDeHorario se o novo horario
+    sobrepor outra turma na mesma sala/dia.
+    """
+    hora_inicio, hora_fim = _validar_campos_turma(dia_semana, hora_inicio, hora_fim)
+
+    inicializar_banco()
+    with get_connection() as conn:
+        existe = conn.execute("SELECT 1 FROM turmas WHERE id = ?", (id_turma,)).fetchone()
+        if existe is None:
+            raise ValueError(f"turma id {id_turma} nao cadastrada.")
+        conflito = _conflito_de_horario(
+            conn, sala_id, dia_semana, hora_inicio, hora_fim, ignorar_id=id_turma
+        )
+        if conflito is not None:
+            raise ConflitoDeHorario(conflito)
+        conn.execute(
+            "UPDATE turmas SET nome = ?, sala_id = ?, dia_semana = ?, hora_inicio = ?, hora_fim = ? WHERE id = ?",
+            (nome, sala_id, dia_semana, hora_inicio, hora_fim, id_turma),
+        )
+    return nome
+
+
+def deletar_turma(id_turma):
+    """Exclui uma turma SE ela estiver vazia. Devolve o nome da turma excluida.
+
+    Levanta ValueError se a turma nao existir; TurmaComAlunos se houver alunos
+    matriculados — deletar uma turma com alunos deixaria os alunos orfaos apontando
+    pra uma turma que sumiu, entao a exclusao exige esvaziar a turma antes.
+    """
+    inicializar_banco()
+    with get_connection() as conn:
+        turma = conn.execute("SELECT nome FROM turmas WHERE id = ?", (id_turma,)).fetchone()
+        if turma is None:
+            raise ValueError(f"turma id {id_turma} nao cadastrada.")
+        total = conn.execute(
+            "SELECT COUNT(*) AS total FROM alunos WHERE turma_id = ?", (id_turma,)
+        ).fetchone()["total"]
+        if total > 0:
+            raise TurmaComAlunos(turma["nome"], total)
+        conn.execute("DELETE FROM turmas WHERE id = ?", (id_turma,))
+    return turma["nome"]
