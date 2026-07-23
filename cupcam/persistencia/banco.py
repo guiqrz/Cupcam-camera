@@ -75,9 +75,23 @@ def get_connection():
     return conn
 
 
+def _migrar_coluna_foto_thumb(conn):
+    """Adiciona alunos.foto_thumb se um banco antigo ainda nao a tiver.
+
+    SQLite nao tem 'ADD COLUMN IF NOT EXISTS', entao checamos o PRAGMA antes.
+    Idempotente: rodar varias vezes nao estoura 'duplicate column'.
+    A coluna guarda uma miniatura reduzida (JPEG) do rosto do aluno, ou NULL
+    quando o aluno foi cadastrado sem foto (ver CLAUDE.md, secao Privacidade).
+    """
+    colunas = {linha["name"] for linha in conn.execute("PRAGMA table_info(alunos)").fetchall()}
+    if "foto_thumb" not in colunas:
+        conn.execute("ALTER TABLE alunos ADD COLUMN foto_thumb BLOB")
+
+
 def inicializar_banco():
     with get_connection() as conn:
         conn.executescript(SCHEMA)
+        _migrar_coluna_foto_thumb(conn)
 
 
 def buscar_turma_atual(sala_id):

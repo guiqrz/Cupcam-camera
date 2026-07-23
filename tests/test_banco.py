@@ -240,3 +240,26 @@ def test_buscar_engajamento_da_sessao_filtra_por_sala_periodo_e_ordena(banco_tem
     # Ordenado por registrado_em crescente: 08:00 antes de 08:05.
     assert leituras[0]["registrado_em"] == "2026-07-10 08:00:00"
     assert leituras[1]["registrado_em"] == "2026-07-10 08:05:00"
+
+
+def test_inicializar_banco_adiciona_coluna_foto_thumb(banco_temporario):
+    """A fixture ja rodou inicializar_banco (com a coluna). Simula banco legado:
+    dropa alunos e recria SEM foto_thumb."""
+    with banco.get_connection() as conn:
+        conn.execute("DROP TABLE alunos")
+        conn.execute("CREATE TABLE alunos (ra TEXT PRIMARY KEY, nome TEXT, turma_id INTEGER)")
+
+    banco.inicializar_banco()
+
+    with banco.get_connection() as conn:
+        colunas = {linha["name"] for linha in conn.execute("PRAGMA table_info(alunos)").fetchall()}
+    assert "foto_thumb" in colunas
+
+
+def test_inicializar_banco_e_idempotente_com_coluna_existente(banco_temporario):
+    """Coluna ja existe (fixture). Rodar de novo nao pode estourar 'duplicate column'."""
+    banco.inicializar_banco()
+    banco.inicializar_banco()
+    with banco.get_connection() as conn:
+        colunas = {linha["name"] for linha in conn.execute("PRAGMA table_info(alunos)").fetchall()}
+    assert "foto_thumb" in colunas
