@@ -10,6 +10,7 @@ ambiente na maquina).
 """
 
 import json
+import tempfile
 
 import pytest
 from fastapi.testclient import TestClient
@@ -457,17 +458,47 @@ def test_cadastrar_aluno_embedding_invalido_devolve_422_com_mensagem(cliente, mo
     assert resposta.json()["detail"] == "nao foi possivel ler a imagem enviada."
 
 
-def test_cadastrar_aluno_nunca_grava_arquivo_em_disco(cliente, monkeypatch, tmp_path):
-    """Teste guardiao de privacidade: roda a rota inteira com cwd num diretorio vazio
-    e afirma que nenhum arquivo novo apareceu — a foto so pode existir em memoria."""
+def test_cadastrar_aluno_nunca_grava_arquivo_em_disco(cliente, monkeypatch):
+    """Teste guardiao de privacidade: roda a rota inteira e afirma que o
+    SpooledTemporaryFile do parser multipart nunca faz rollover pra disco.
+
+    Por que espionar o rollover em vez de so' vasculhar o diretorio depois do
+    fato: o FastAPI fecha o UploadFile (e portanto o SpooledTemporaryFile
+    subjacente) antes de devolver a resposta ao cliente — ver
+    file_stack.push_async_callback(body.close) em
+    fastapi/dependencies/utils.py. No Windows, tempfile.TemporaryFile() usa
+    delete-on-close, entao o arquivo que o rollover cria some do disco assim
+    que o handler termina, ANTES do assert rodar. Um teste que so' faz
+    list(diretorio).iterdir() apos cliente.post() retornar passa mesmo com o
+    bug presente (confirmado manualmente durante a escrita deste teste) —
+    checar o disco depois do fato e' cego ao mesmo jeito que monkeypatch.chdir
+    sozinho e' cego ao tempdir. A prova real e' interceptar
+    SpooledTemporaryFile.rollover, o unico metodo que materializa bytes da
+    foto num arquivo de verdade.
+
+    O payload de ~3 MB fica na faixa critica (1-8 MB): grande o suficiente pra
+    estourar o spool padrao do Starlette (1 MB) se o fix de cupcam/web/api.py
+    (MultiPartParser.spool_max_size elevado) nao estivesse em vigor, mas
+    dentro do limite de 8 MB aceito pela rota.
+    """
     turma_id = _criar_turma()
     monkeypatch.setattr(api, "gerar_embedding_de_bytes", lambda dados: EMBEDDING_FAKE)
 
-    diretorio_vigiado = tmp_path / "cwd_vazio"
-    diretorio_vigiado.mkdir()
-    monkeypatch.chdir(diretorio_vigiado)
+    rollovers_detectados = []
+    rollover_original = tempfile.SpooledTemporaryFile.rollover
 
-    resposta = _postar_aluno(cliente, turma_id=turma_id)
+    def rollover_espiao(self):
+        rollovers_detectados.append(True)
+        return rollover_original(self)
+
+    monkeypatch.setattr(tempfile.SpooledTemporaryFile, "rollover", rollover_espiao)
+
+    foto_grande = b"\xff\xd8" + b"x" * (3 * 1024 * 1024)  # ~3 MB, faixa critica do rollover
+
+    resposta = _postar_aluno(cliente, turma_id=turma_id, conteudo=foto_grande)
 
     assert resposta.status_code == 201
-    assert list(diretorio_vigiado.iterdir()) == []
+    assert rollovers_detectados == [], (
+        "SpooledTemporaryFile fez rollover pra disco durante o upload da foto — "
+        "a garantia de 'nunca toca o disco' foi violada."
+    )

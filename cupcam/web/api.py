@@ -23,6 +23,7 @@ import sqlite3
 from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
+from starlette.formparsers import MultiPartParser
 
 from cupcam.config import API_KEY
 from cupcam.gestao import turmas as gestao_turmas
@@ -32,6 +33,13 @@ from cupcam.persistencia import banco, consultas
 # Limite de tamanho da foto enviada por upload — protege memoria/tempo de resposta
 # contra arquivos absurdamente grandes (a foto nunca toca o disco, so' fica em RAM).
 TAMANHO_MAXIMO_FOTO_BYTES = 8 * 1024 * 1024  # 8 MB
+
+# O parser multipart do Starlette derrama uploads acima de 1 MB num arquivo
+# temporario REAL em disco (SpooledTemporaryFile) antes do nosso codigo rodar.
+# Isso violaria a regra inegociavel do projeto: nenhuma imagem toca o disco.
+# Elevar o limite do spool acima do maior upload aceito pela rota de alunos
+# garante que a foto viva inteira em memoria do parse ao descarte.
+MultiPartParser.spool_max_size = TAMANHO_MAXIMO_FOTO_BYTES + 1024 * 1024
 
 CONTENT_TYPES_FOTO_PERMITIDOS = {"image/jpeg", "image/png"}
 
@@ -173,15 +181,18 @@ async def cadastrar_aluno(
     """Cadastra um aluno novo com foto pela tela Administracao (rota mais sensivel do
     projeto em termos de privacidade).
 
-    A foto NUNCA toca o disco: chega como UploadFile (buffer do FastAPI, que pode
-    ser memoria ou um arquivo temporario interno do Starlette dependendo do
-    tamanho), e o unico jeito que este codigo interage com ela e' `await foto.read()`
-    — le os bytes pra um objeto Python em memoria uma unica vez. Esses bytes vao
-    direto pro decoder (cv2.imdecode, dentro de gerar_embedding_de_bytes) que gera
-    o embedding facial; o buffer de bytes e' descartado (garbage collected) ao fim
-    da funcao. Em nenhum momento este arquivo chama open(), write() ou qualquer
-    coisa parecida com tempfile — so' leitura em memoria, geracao do embedding, e
-    descarte.
+    A foto NUNCA toca o disco. Duas camadas garantem isso: (1) o parser multipart
+    do Starlette normalmente derramaria uploads acima de 1 MB num arquivo
+    temporario real (SpooledTemporaryFile com rollover) antes mesmo deste handler
+    rodar — por isso MultiPartParser.spool_max_size e' elevado no topo deste
+    modulo pra cobrir o maior upload aceito aqui, mantendo o spool inteiro em
+    memoria do parse ao descarte; (2) o unico jeito que este codigo interage com
+    a foto e' `await foto.read()` — le os bytes pra um objeto Python em memoria
+    uma unica vez. Esses bytes vao direto pro decoder (cv2.imdecode, dentro de
+    gerar_embedding_de_bytes) que gera o embedding facial; o buffer de bytes e'
+    descartado (garbage collected) ao fim da funcao. Em nenhum momento este
+    codigo chama open(), write() ou qualquer coisa parecida com tempfile — so'
+    leitura em memoria, geracao do embedding, e descarte.
 
     Ordem de validacao: content-type (jpeg/png) -> tamanho (<= 8 MB) -> geracao do
     embedding (ValueError = foto ilegivel, sem rosto ou com 2+ rostos) -> cadastro
