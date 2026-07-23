@@ -1,9 +1,16 @@
 from pathlib import Path
 
 import cv2
+import numpy as np
 from insightface.app import FaceAnalysis
 
 from cupcam.persistencia.banco import get_connection, inicializar_banco
+
+# Cache de FaceAnalysis por det_size — carregar os modelos do buffalo_l do disco
+# custa segundos; um processo de API que recriasse o FaceAnalysis a cada upload
+# pagaria esse custo em toda requisicao. Uma entrada por det_size porque
+# gerar_embedding tenta 640x640 e cai pra 320x320 quando nao acha rosto.
+_FACE_ANALYSIS: dict[tuple, FaceAnalysis] = {}
 
 
 class HistoricoExistente(ValueError):
@@ -20,6 +27,47 @@ def _buscar_turma_id(conn, nome_turma):
     return linha["id"] if linha is not None else None
 
 
+def _obter_face_analysis(det_size):
+    """Devolve um FaceAnalysis pronto para o det_size pedido, reaproveitando do cache.
+
+    So cria (e chama app.prepare, que carrega os modelos do buffalo_l do disco) na
+    primeira vez que esse det_size e' pedido no processo — chamadas seguintes, mesmo
+    de requisicoes HTTP diferentes, reusam a mesma instancia.
+    """
+    if det_size not in _FACE_ANALYSIS:
+        app = FaceAnalysis(providers=["CPUExecutionProvider"])
+        app.prepare(ctx_id=0, det_size=det_size)
+        _FACE_ANALYSIS[det_size] = app
+    return _FACE_ANALYSIS[det_size]
+
+
+def _embedding_da_imagem(imagem):
+    """Recebe uma imagem BGR (numpy array) ja decodificada e devolve o embedding facial.
+
+    Levanta ValueError se a imagem nao tiver exatamente 1 rosto.
+    """
+    app = _obter_face_analysis((640, 640))
+    rostos = app.get(imagem)
+
+    if not rostos:
+        # Selfies com recorte apertado (rosto ocupando quase o quadro todo) escapam
+        # das ancoras de escala calibradas para det_size=640 — um det_size menor
+        # costuma resolver sem precisar recarregar os modelos do disco.
+        app_menor = _obter_face_analysis((320, 320))
+        rostos = app_menor.get(imagem)
+
+    if not rostos:
+        raise ValueError("nenhum rosto detectado na foto.")
+    if len(rostos) > 1:
+        linhas = [f"{len(rostos)} rostos detectados na foto. Use uma foto com um unico rosto."]
+        for indice, rosto in enumerate(rostos, start=1):
+            x1, y1, x2, y2 = rosto.bbox.astype(int)
+            linhas.append(f"  Rosto {indice}: bbox=({x1}, {y1}, {x2}, {y2}) confianca={rosto.det_score:.4f}")
+        raise ValueError("\n".join(linhas))
+
+    return rostos[0].embedding.astype("float32").tobytes()
+
+
 def gerar_embedding(caminho_foto):
     """Le uma foto do disco e devolve o embedding facial (bytes) — nunca salva a foto.
 
@@ -33,27 +81,21 @@ def gerar_embedding(caminho_foto):
     if imagem is None:
         raise ValueError(f"nao foi possivel abrir a imagem {caminho_foto}")
 
-    app = FaceAnalysis(providers=["CPUExecutionProvider"])
-    app.prepare(ctx_id=0, det_size=(640, 640))
-    rostos = app.get(imagem)
+    return _embedding_da_imagem(imagem)
 
-    if not rostos:
-        # Selfies com recorte apertado (rosto ocupando quase o quadro todo) escapam
-        # das ancoras de escala calibradas para det_size=640 — um det_size menor
-        # costuma resolver sem precisar recarregar os modelos do disco.
-        app.prepare(ctx_id=0, det_size=(320, 320))
-        rostos = app.get(imagem)
 
-    if not rostos:
-        raise ValueError("nenhum rosto detectado na foto.")
-    if len(rostos) > 1:
-        linhas = [f"{len(rostos)} rostos detectados na foto. Use uma foto com um unico rosto."]
-        for indice, rosto in enumerate(rostos, start=1):
-            x1, y1, x2, y2 = rosto.bbox.astype(int)
-            linhas.append(f"  Rosto {indice}: bbox=({x1}, {y1}, {x2}, {y2}) confianca={rosto.det_score:.4f}")
-        raise ValueError("\n".join(linhas))
+def gerar_embedding_de_bytes(dados):
+    """Decodifica uma foto recebida como bytes (ex.: upload HTTP) e devolve o embedding
+    facial (bytes) — a imagem existe so em memoria, nunca toca o disco.
 
-    return rostos[0].embedding.astype("float32").tobytes()
+    Levanta ValueError se os bytes nao formarem uma imagem legivel, ou se a imagem
+    nao tiver exatamente 1 rosto.
+    """
+    imagem = cv2.imdecode(np.frombuffer(dados, dtype=np.uint8), cv2.IMREAD_COLOR)
+    if imagem is None:
+        raise ValueError("nao foi possivel ler a imagem enviada.")
+
+    return _embedding_da_imagem(imagem)
 
 
 def cadastrar_aluno(ra, nome, nome_turma, embedding):

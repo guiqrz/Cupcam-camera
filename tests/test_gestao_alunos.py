@@ -9,6 +9,7 @@ from cupcam.gestao.alunos import (
     cadastrar_aluno,
     deletar_aluno,
     gerar_embedding,
+    gerar_embedding_de_bytes,
     mudar_turma,
 )
 
@@ -38,6 +39,22 @@ def _foto_valida(tmp_path):
     caminho = tmp_path / "foto.jpg"
     cv2.imwrite(str(caminho), np.zeros((100, 100, 3), dtype="uint8"))
     return caminho
+
+
+def _bytes_de_imagem_valida():
+    ok, buffer = cv2.imencode(".jpg", np.zeros((100, 100, 3), dtype="uint8"))
+    assert ok
+    return buffer.tobytes()
+
+
+@pytest.fixture(autouse=True)
+def cache_face_analysis_isolado(monkeypatch):
+    """Cada teste comeca com o cache de FaceAnalysis vazio.
+
+    Sem isso, a instancia falsa (_AppFalso) de um teste ficaria presa no cache do
+    modulo e vazaria pro proximo teste, que espera suas proprias respostas mockadas.
+    """
+    monkeypatch.setattr(alunos_mod, "_FACE_ANALYSIS", {})
 
 
 def test_gerar_embedding_foto_inexistente():
@@ -86,6 +103,60 @@ def test_gerar_embedding_multiplos_rostos(tmp_path, monkeypatch):
 
     with pytest.raises(ValueError, match="2 rostos detectados"):
         gerar_embedding(str(caminho))
+
+
+def test_gerar_embedding_de_bytes_sucesso(monkeypatch):
+    dados = _bytes_de_imagem_valida()
+    embedding_esperado = np.array([1.0, 0.0, 0.0], dtype="float32")
+    app_falso = _AppFalso(respostas=[[_RostoFalso(embedding_esperado, (0, 0, 10, 10))]])
+    monkeypatch.setattr(alunos_mod, "FaceAnalysis", lambda providers: app_falso)
+
+    resultado = gerar_embedding_de_bytes(dados)
+
+    assert resultado == embedding_esperado.tobytes()
+
+
+def test_gerar_embedding_de_bytes_ilegivel():
+    with pytest.raises(ValueError, match="nao foi possivel ler a imagem"):
+        gerar_embedding_de_bytes(b"nao sou imagem")
+
+
+def test_gerar_embedding_de_bytes_sem_rosto(monkeypatch):
+    app_falso = _AppFalso(respostas=[[], []])
+    monkeypatch.setattr(alunos_mod, "FaceAnalysis", lambda providers: app_falso)
+
+    with pytest.raises(ValueError, match="nenhum rosto"):
+        gerar_embedding_de_bytes(_bytes_de_imagem_valida())
+
+
+def test_gerar_embedding_de_bytes_multiplos_rostos(monkeypatch):
+    rosto1 = _RostoFalso(np.zeros(3, dtype="float32"), (0, 0, 10, 10))
+    rosto2 = _RostoFalso(np.zeros(3, dtype="float32"), (20, 20, 30, 30))
+    app_falso = _AppFalso(respostas=[[rosto1, rosto2]])
+    monkeypatch.setattr(alunos_mod, "FaceAnalysis", lambda providers: app_falso)
+
+    with pytest.raises(ValueError, match="2 rostos detectados"):
+        gerar_embedding_de_bytes(_bytes_de_imagem_valida())
+
+
+def test_face_analysis_e_cacheado_por_det_size(monkeypatch):
+    """FaceAnalysis so deve ser criado uma vez por det_size — recriar a cada chamada
+    custaria segundos recarregando modelos do disco a cada requisicao da API."""
+    instancias_criadas = []
+
+    def _fabrica(providers):
+        app_falso = _AppFalso(respostas=[[_RostoFalso(np.zeros(3, dtype="float32"), (0, 0, 10, 10))]])
+        instancias_criadas.append(app_falso)
+        return app_falso
+
+    monkeypatch.setattr(alunos_mod, "FaceAnalysis", _fabrica)
+
+    gerar_embedding_de_bytes(_bytes_de_imagem_valida())
+    # segunda chamada precisa de nova resposta na MESMA instancia (prova que reusou o cache)
+    instancias_criadas[0]._respostas.append([_RostoFalso(np.zeros(3, dtype="float32"), (0, 0, 10, 10))])
+    gerar_embedding_de_bytes(_bytes_de_imagem_valida())
+
+    assert len(instancias_criadas) == 1
 
 
 def _criar_turma(conn, nome, sala_id="sala_32A"):
