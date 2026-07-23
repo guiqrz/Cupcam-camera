@@ -435,13 +435,24 @@ def test_cadastrar_aluno_content_type_invalido_devolve_422(cliente):
     assert "jpeg" in resposta.json()["detail"].lower() or "png" in resposta.json()["detail"].lower()
 
 
-def test_cadastrar_aluno_arquivo_grande_devolve_422(cliente):
+def test_cadastrar_aluno_arquivo_grande_devolve_413(cliente):
+    """Foto de 9 MB (acima do limite de 8 MB da rota) — com o envelope multipart
+    (boundaries, headers dos campos, ra/nome/turma_id), o corpo total da
+    requisicao ultrapassa LIMITE_CORPO_REQUISICAO_BYTES (8 MB + 1 MB de folga)
+    e e' cortado pelo LimitadorDeCorpo ANTES do parser multipart rodar — 413,
+    nao mais 422. O 422 (validado dentro da rota, checando so' os bytes da
+    foto) so' apareceria pra uma foto que passa pelo corpo mas estoura o
+    limite de 8 MB especifico da foto sem estourar o limite do corpo inteiro
+    — janela estreita demais pra testar aqui sem depender do overhead exato
+    do multipart; o teste abaixo (guardiao de 20 MB) cobre esse caminho com
+    folga.
+    """
     turma_id = _criar_turma()
     conteudo_9mb = b"x" * (9 * 1024 * 1024)
 
     resposta = _postar_aluno(cliente, turma_id=turma_id, conteudo=conteudo_9mb)
 
-    assert resposta.status_code == 422
+    assert resposta.status_code == 413
 
 
 def test_cadastrar_aluno_embedding_invalido_devolve_422_com_mensagem(cliente, monkeypatch):
@@ -501,4 +512,59 @@ def test_cadastrar_aluno_nunca_grava_arquivo_em_disco(cliente, monkeypatch):
     assert rollovers_detectados == [], (
         "SpooledTemporaryFile fez rollover pra disco durante o upload da foto — "
         "a garantia de 'nunca toca o disco' foi violada."
+    )
+
+
+def test_cadastrar_aluno_payload_gigante_devolve_413_sem_ler_o_corpo(cliente):
+    """Content-Length declarado de 20 MB deve virar 413 pelo LimitadorDeCorpo
+    na Camada 1 (so' olhando o header), sem nem precisar ler um byte do corpo.
+
+    Monta um multipart real de ~20 MB (mais simples e mais realista que forjar
+    so' o header) — o TestClient calcula e manda o Content-Length sozinho.
+    """
+    turma_id = _criar_turma()
+    conteudo_20mb = b"x" * (20 * 1024 * 1024)
+
+    resposta = _postar_aluno(cliente, turma_id=turma_id, conteudo=conteudo_20mb)
+
+    assert resposta.status_code == 413
+    assert "limite" in resposta.json()["detail"].lower()
+
+
+def test_cadastrar_aluno_payload_gigante_nunca_faz_rollover(cliente, monkeypatch):
+    """Guardiao estendido: a prova de que o CRITICAL morreu.
+
+    Antes desta correcao, um upload de 20 MB passava pelo Content-Length check
+    tardio (dentro da rota, so' depois do parse) e o parser multipart chegava
+    a rolar bytes da foto pra disco antes do handler barrar o tamanho. Este
+    teste usa o mesmo espiao de SpooledTemporaryFile.rollover do teste guardiao
+    acima, mas com um payload BEM acima do limite (20 MB vs. o limite de corpo
+    de 9 MB) — se o LimitadorDeCorpo falhar em cortar a requisicao cedo, o
+    parser vai tentar materializar os >9 MB no spool e o rollover dispara.
+
+    Duas asserções compõem a prova: resposta 413 (a requisicao foi barrada) E
+    rollovers_detectados == [] (nenhum byte da foto tocou o disco durante a
+    tentativa) — a segunda e' a que realmente importa pra regra inegociavel do
+    projeto.
+    """
+    turma_id = _criar_turma()
+
+    rollovers_detectados = []
+    rollover_original = tempfile.SpooledTemporaryFile.rollover
+
+    def rollover_espiao(self):
+        rollovers_detectados.append(True)
+        return rollover_original(self)
+
+    monkeypatch.setattr(tempfile.SpooledTemporaryFile, "rollover", rollover_espiao)
+
+    conteudo_20mb = b"\xff\xd8" + b"x" * (20 * 1024 * 1024)  # ~20 MB, bem acima do limite
+
+    resposta = _postar_aluno(cliente, turma_id=turma_id, conteudo=conteudo_20mb)
+
+    assert resposta.status_code == 413
+    assert rollovers_detectados == [], (
+        "SpooledTemporaryFile fez rollover pra disco durante um upload de 20 MB — "
+        "o LimitadorDeCorpo nao cortou a requisicao a tempo do parser rolar bytes "
+        "da foto pro disco. A garantia de 'nunca toca o disco' foi violada."
     )

@@ -34,14 +34,103 @@ from cupcam.persistencia import banco, consultas
 # contra arquivos absurdamente grandes (a foto nunca toca o disco, so' fica em RAM).
 TAMANHO_MAXIMO_FOTO_BYTES = 8 * 1024 * 1024  # 8 MB
 
-# O parser multipart do Starlette derrama uploads acima de 1 MB num arquivo
-# temporario REAL em disco (SpooledTemporaryFile) antes do nosso codigo rodar.
-# Isso violaria a regra inegociavel do projeto: nenhuma imagem toca o disco.
-# Elevar o limite do spool acima do maior upload aceito pela rota de alunos
-# garante que a foto viva inteira em memoria do parse ao descarte.
-MultiPartParser.spool_max_size = TAMANHO_MAXIMO_FOTO_BYTES + 1024 * 1024
+# Limite de tamanho do CORPO INTEIRO da requisicao (foto + resto do envelope
+# multipart: boundaries, headers de cada campo, campos de texto ra/nome/turma_id).
+# Usado pelo LimitadorDeCorpo (middleware ASGI abaixo) pra cortar requisicoes
+# grandes ANTES do parser multipart ver um unico byte do corpo.
+LIMITE_CORPO_REQUISICAO_BYTES = TAMANHO_MAXIMO_FOTO_BYTES + 1024 * 1024  # foto + folga do envelope multipart
+
+# O parser multipart do Starlette derrama uploads acima do spool_max_size num
+# arquivo temporario REAL em disco (SpooledTemporaryFile) DURANTE o parse —
+# antes do nosso codigo (e ate' antes do LimitadorDeCorpo poder validar o
+# tamanho pela contagem real de bytes) rodar. Isso violaria a regra inegociavel
+# do projeto: nenhuma imagem toca o disco. Cinto e suspensório: o
+# LimitadorDeCorpo ja' garante que o parser nunca recebe bytes alem do limite
+# do corpo, e mesmo assim o spool fica com folga extra acima desse limite —
+# ele nunca rolaria pro disco mesmo se o middleware falhasse.
+MultiPartParser.spool_max_size = LIMITE_CORPO_REQUISICAO_BYTES + 1024 * 1024
 
 CONTENT_TYPES_FOTO_PERMITIDOS = {"image/jpeg", "image/png"}
+
+
+class _CorpoGrandeDemais(Exception):
+    """Sinal interno do LimitadorDeCorpo — nunca vaza pra fora do middleware."""
+
+
+class LimitadorDeCorpo:
+    """Barra requisicoes com corpo maior que o limite ANTES de qualquer parse.
+
+    O parser multipart do Starlette derrama uploads acima de spool_max_size num
+    arquivo temporario em disco DURANTE o parse — antes da rota rodar. Checar o
+    tamanho so' dentro da rota chegaria tarde: a foto ja teria tocado o disco.
+    Este middleware corta em duas camadas: (1) Content-Length declarado acima do
+    limite vira 413 imediato, sem ler o corpo; (2) mesmo sem Content-Length
+    honesto (cliente malicioso/chunked), conta os bytes recebidos e aborta assim
+    que o total passa do limite — o parser nunca ve bytes suficientes pra rolar
+    pro disco.
+
+    Middleware ASGI puro (nao BaseHTTPMiddleware): BaseHTTPMiddleware buferiza
+    o corpo inteiro em memoria pra repassar adiante, o que reintroduziria o
+    mesmo tipo de risco que este middleware existe pra evitar. Aqui o corpo
+    passa direto pelo app, so' contado no caminho.
+    """
+
+    def __init__(self, app, limite):
+        self.app = app
+        self.limite = limite
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        # Camada 1: Content-Length declarado ja estoura o limite.
+        for nome, valor in scope["headers"]:
+            if nome == b"content-length":
+                try:
+                    if int(valor) > self.limite:
+                        await self._responder_413(send)
+                        return
+                except ValueError:
+                    pass  # header invalido: cai na contagem real da camada 2
+
+        # Camada 2: contagem real dos bytes conforme chegam.
+        recebidos = 0
+
+        async def receber_limitado():
+            nonlocal recebidos
+            mensagem = await receive()
+            if mensagem["type"] == "http.request":
+                recebidos += len(mensagem.get("body", b""))
+                if recebidos > self.limite:
+                    raise _CorpoGrandeDemais()
+            return mensagem
+
+        # Marca se a resposta ja comecou a ser enviada — se a excecao estourar
+        # depois disso (a rota ja mandou http.response.start), reenviar outro
+        # http.response.start duplicaria o inicio da resposta ASGI. Nesse caso
+        # so' propagamos a excecao em vez de tentar responder de novo.
+        resposta_iniciada = False
+
+        async def enviar_rastreado(mensagem):
+            nonlocal resposta_iniciada
+            if mensagem["type"] == "http.response.start":
+                resposta_iniciada = True
+            await send(mensagem)
+
+        try:
+            await self.app(scope, receber_limitado, enviar_rastreado)
+        except _CorpoGrandeDemais:
+            if resposta_iniciada:
+                raise
+            await self._responder_413(send)
+
+    async def _responder_413(self, send):
+        corpo = b'{"detail":"corpo da requisicao acima do limite permitido"}'
+        await send({"type": "http.response.start", "status": 413,
+                    "headers": [(b"content-type", b"application/json"),
+                                (b"content-length", str(len(corpo)).encode())]})
+        await send({"type": "http.response.body", "body": corpo})
 
 
 def exigir_chave(x_api_key: str = Header(default="")):
@@ -72,6 +161,13 @@ app.add_middleware(
     allow_methods=["GET", "POST"],
     allow_headers=["X-API-Key", "Content-Type"],
 )
+
+# Registrado DEPOIS do CORSMiddleware no codigo: a ordem de execucao do
+# add_middleware e' LIFO (o ultimo registrado roda primeiro), entao este
+# middleware roda ANTES do CORS e antes de qualquer parse do corpo — barra
+# corpo grande demais o mais cedo possivel, sem deixar nem o parser multipart
+# ver os bytes da foto.
+app.add_middleware(LimitadorDeCorpo, limite=LIMITE_CORPO_REQUISICAO_BYTES)
 
 
 class ConfirmacaoPresenca(BaseModel):
