@@ -250,3 +250,123 @@ def test_confirmar_presenca_corpo_invalido_devolve_422(cliente):
     )
 
     assert resposta.status_code == 422
+
+
+# --- GET /admin/visao ---------------------------------------------------------
+
+def test_visao_admin_sem_chave_devolve_401(cliente):
+    resposta = cliente.get("/admin/visao")
+    assert resposta.status_code == 401
+
+
+def test_visao_admin_banco_vazio(cliente):
+    resposta = cliente.get("/admin/visao", headers=HEADERS)
+
+    assert resposta.status_code == 200
+    corpo = resposta.json()
+    assert corpo["turmas"] == []
+    assert corpo["alunos"] == []
+    assert corpo["totais"] == {"turmas": 0, "alunos": 0}
+
+
+def test_visao_admin_com_dados(cliente):
+    turma_id = _criar_turma()
+    _criar_aluno("RA1", "Ana", turma_id)
+
+    resposta = cliente.get("/admin/visao", headers=HEADERS)
+
+    assert resposta.status_code == 200
+    corpo = resposta.json()
+    assert corpo["totais"] == {"turmas": 1, "alunos": 1}
+    assert corpo["turmas"][0]["id"] == turma_id
+    assert corpo["turmas"][0]["total_alunos"] == 1
+    assert corpo["alunos"][0]["ra"] == "RA1"
+
+
+# --- POST /admin/turmas --------------------------------------------------------
+
+def test_criar_turma_sem_chave_devolve_401(cliente):
+    resposta = cliente.post(
+        "/admin/turmas",
+        json={
+            "nome": "32TB - Biologia",
+            "sala_id": "sala_32A",
+            "dia_semana": 1,
+            "hora_inicio": "08:00",
+            "hora_fim": "09:40",
+        },
+    )
+    assert resposta.status_code == 401
+
+
+def test_criar_turma_ok(cliente):
+    resposta = cliente.post(
+        "/admin/turmas",
+        headers=HEADERS,
+        json={
+            "nome": "32TB - Biologia",
+            "sala_id": "sala_32A",
+            "dia_semana": 1,
+            "hora_inicio": "08:00",
+            "hora_fim": "09:40",
+        },
+    )
+
+    assert resposta.status_code == 201
+    corpo = resposta.json()
+    assert "id" in corpo
+
+    with banco.get_connection() as conn:
+        linha = conn.execute(
+            "SELECT * FROM turmas WHERE id = ?", (corpo["id"],)
+        ).fetchone()
+    assert linha["nome"] == "32TB - Biologia"
+    assert linha["sala_id"] == "sala_32A"
+
+
+def test_criar_turma_dia_invalido_devolve_422(cliente):
+    resposta = cliente.post(
+        "/admin/turmas",
+        headers=HEADERS,
+        json={
+            "nome": "32TB - Biologia",
+            "sala_id": "sala_32A",
+            "dia_semana": 9,
+            "hora_inicio": "08:00",
+            "hora_fim": "09:40",
+        },
+    )
+
+    assert resposta.status_code == 422
+
+
+def test_criar_turma_hora_invalida_devolve_422(cliente):
+    resposta = cliente.post(
+        "/admin/turmas",
+        headers=HEADERS,
+        json={
+            "nome": "32TB - Biologia",
+            "sala_id": "sala_32A",
+            "dia_semana": 1,
+            "hora_inicio": "25:00",
+            "hora_fim": "09:40",
+        },
+    )
+
+    assert resposta.status_code == 422
+
+
+def test_criar_turma_fim_antes_do_inicio_devolve_422(cliente):
+    resposta = cliente.post(
+        "/admin/turmas",
+        headers=HEADERS,
+        json={
+            "nome": "32TB - Biologia",
+            "sala_id": "sala_32A",
+            "dia_semana": 1,
+            "hora_inicio": "09:40",
+            "hora_fim": "08:00",
+        },
+    )
+
+    assert resposta.status_code == 422

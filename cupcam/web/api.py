@@ -25,6 +25,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 
 from cupcam.config import API_KEY
+from cupcam.gestao import turmas as gestao_turmas
 from cupcam.persistencia import banco, consultas
 
 
@@ -62,6 +63,16 @@ class ConfirmacaoPresenca(BaseModel):
     """Corpo do POST de chamada: a decisao do professor (presente ou falta)."""
 
     presente: bool
+
+
+class NovaTurma(BaseModel):
+    """Corpo do POST de criacao de turma pela tela Administracao."""
+
+    nome: str
+    sala_id: str
+    dia_semana: int
+    hora_inicio: str
+    hora_fim: str
 
 
 @app.get("/turmas")
@@ -120,3 +131,26 @@ def confirmar_presenca(sessao_id: int, ra: str, corpo: ConfirmacaoPresenca):
             status_code=404, detail=f"sessao {sessao_id} ou aluno {ra} nao encontrado"
         )
     return {"sessao_id": sessao_id, "ra": ra, "presente": corpo.presente, "confirmado": True}
+
+
+@app.get("/admin/visao")
+def visao_admin():
+    """Tela 'Administracao': todas as turmas + todos os alunos numa requisicao so'."""
+    return consultas.montar_visao_admin()
+
+
+@app.post("/admin/turmas", status_code=201)
+def criar_turma(corpo: NovaTurma):
+    """Cadastra uma turma nova pela tela Administracao.
+
+    Erro de validacao de negocio (dia da semana, formato de hora, fim antes do
+    inicio) vira 422 com o motivo no detail — corpo malformado o FastAPI ja
+    barra sozinho antes de chegar aqui.
+    """
+    try:
+        turma_id = gestao_turmas.cadastrar_turma(
+            corpo.nome, corpo.sala_id, corpo.dia_semana, corpo.hora_inicio, corpo.hora_fim
+        )
+    except ValueError as erro:
+        raise HTTPException(status_code=422, detail=str(erro))
+    return {"id": turma_id}
