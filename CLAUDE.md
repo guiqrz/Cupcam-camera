@@ -37,7 +37,7 @@
 **Privacidade (princípio orientador):**
 - Dados individuais são permitidos desde que não sejam prejudiciais ao aluno ou ao professor — o critério é o impacto humano, não a existência do dado em si.
 - Reconhecimento facial permitido quando serve ao aluno ou professor (ex.: chamada automática para poupar tempo).
-- NUNCA salvar imagens, frames ou vídeos em disco.
+- A foto original enviada nunca é guardada em tamanho cheio — vira embedding facial + uma miniatura reduzida, ambos em memória, e a original é descartada. Apenas a miniatura (rosto do aluno cadastrado, ~96–128px no maior lado, JPEG de baixa qualidade, coluna `alunos.foto_thumb`) pode ser persistida, com base pedagógica de identificação visual na tela de Administração — decisão consciente do usuário (23/07/2026). NUNCA salvar frames de vídeo, ou a foto original em tamanho cheio, em disco ou banco.
 - NUNCA usar dados individuais para punir, pressionar, ranquear ou vigiar alunos ou professores.
 - Métricas de engajamento são sempre coletivas e estatísticas — nunca vinculadas a um indivíduo específico. **Esclarecido em 06/07/2026:** telas do site (Figma) que mostram "engajamento" por aluno usaram o nome errado — o que essas telas devem calcular é a partir de **presença/frequência** (dado legitimamente individual, já disponível em `chamada`), nunca a partir da classificação de comportamento por pessoa (`atento`/`desatento`/`usando_celular`), que continua exclusivamente coletiva e nunca é gravada vinculada a um RA.
 - Rastreamento de visão é temporário e anônimo — vive apenas em memória durante o processamento.
@@ -106,7 +106,7 @@ Cada subpasta de `cupcam/` tem seu próprio `__init__.py`.
 
 **Condições de parada — PARE e pergunte antes de:**
 - Usar dado individual de forma que possa prejudicar, punir ou pressionar alunos ou professores.
-- Persistir qualquer imagem, frame ou vídeo.
+- Persistir qualquer imagem além da miniatura de identificação do aluno já autorizada (ver Privacidade) — frames de vídeo e foto original em tamanho cheio continuam proibidos.
 - Adicionar dependência fora da lista aprovada sem avisar.
 - Iniciar dashboard, app, IoT, nuvem ou qualquer item de escalabilidade futura.
 - Criar arquivos fora de `cupcam/`, `models/` ou `tools/`, apagar arquivos ou mudar estrutura de pastas.
