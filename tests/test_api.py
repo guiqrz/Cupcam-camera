@@ -9,6 +9,7 @@ nao dependem do valor real de config.API_KEY (que pode vir de variavel de
 ambiente na maquina).
 """
 
+import asyncio
 import json
 import tempfile
 
@@ -17,6 +18,7 @@ from fastapi.testclient import TestClient
 
 import cupcam.persistencia.banco as banco
 import cupcam.web.api as api
+from cupcam.web.api import LimitadorDeCorpo
 
 CHAVE_TESTE = "chave-de-teste"
 HEADERS = {"X-API-Key": CHAVE_TESTE}
@@ -568,6 +570,128 @@ def test_cadastrar_aluno_payload_gigante_nunca_faz_rollover(cliente, monkeypatch
         "o LimitadorDeCorpo nao cortou a requisicao a tempo do parser rolar bytes "
         "da foto pro disco. A garantia de 'nunca toca o disco' foi violada."
     )
+
+
+# --- LimitadorDeCorpo, Camada 2 (contagem real de bytes) ----------------------
+#
+# TestClient sempre manda Content-Length honesto — nunca exercita a Camada 2
+# (contagem real dos bytes conforme chegam), a unica defesa contra corpo sem
+# Content-Length ou com o header mentiroso (menor que o corpo de verdade).
+# Aqui o middleware e' chamado direto como app ASGI puro: montamos um scope
+# http minimo e alimentamos `receive()` manualmente com mensagens http.request
+# em pedacos (chunks), sem passar pelo TestClient/Starlette.
+#
+# O "app interno" (o que o LimitadorDeCorpo envolve) e' um espiao que so' fica
+# chamando receive() e somando os bytes que recebe — serve pra provar que ele
+# NUNCA viu o corpo inteiro antes do middleware cortar com _CorpoGrandeDemais.
+
+LIMITE_TESTE_BYTES = 100
+
+
+def _scope_http(headers=None):
+    """Scope ASGI http minimo — so' os campos que LimitadorDeCorpo le."""
+    return {
+        "type": "http",
+        "method": "POST",
+        "path": "/admin/alunos",
+        "headers": headers or [],
+    }
+
+
+def _fabrica_receive_em_chunks(chunks):
+    """Devolve um receive() que entrega cada chunk como uma mensagem
+    http.request separada (more_body=True ate' o ultimo), simulando o corpo
+    chegando aos poucos pela rede."""
+    restantes = list(chunks)
+
+    async def receive():
+        corpo = restantes.pop(0)
+        return {
+            "type": "http.request",
+            "body": corpo,
+            "more_body": bool(restantes),
+        }
+
+    return receive
+
+
+class _AppInternoEspiao:
+    """App ASGI interno falso: so' consome receive() em loop ate' more_body
+    acabar, somando bytes recebidos — nunca gera resposta sozinho (o
+    LimitadorDeCorpo e' quem responde 413 quando a excecao estoura)."""
+
+    def __init__(self):
+        self.bytes_recebidos = 0
+        self.mensagens_recebidas = 0
+
+    async def __call__(self, scope, receive, send):
+        while True:
+            mensagem = await receive()
+            self.mensagens_recebidas += 1
+            self.bytes_recebidos += len(mensagem.get("body", b""))
+            if not mensagem.get("more_body", False):
+                break
+
+
+async def _rodar_middleware(chunks, headers=None):
+    """Roda o LimitadorDeCorpo com um app interno espiao e devolve
+    (app_interno, respostas_enviadas)."""
+    app_interno = _AppInternoEspiao()
+    middleware = LimitadorDeCorpo(app_interno, limite=LIMITE_TESTE_BYTES)
+
+    respostas = []
+
+    async def send(mensagem):
+        respostas.append(mensagem)
+
+    receive = _fabrica_receive_em_chunks(chunks)
+    await middleware(_scope_http(headers), receive, send)
+
+    return app_interno, respostas
+
+
+def test_limitador_corpo_camada2_sem_content_length_corta_413():
+    """Sem header Content-Length (cai direto na Camada 2): corpo em chunks
+    que somados passam do limite deve virar 413 ANTES do app interno receber
+    tudo — prova que a contagem real de bytes barra a requisicao no meio do
+    caminho, nao so' depois de o corpo inteiro ja ter chegado."""
+    chunks = [b"x" * 40, b"x" * 40, b"x" * 40]  # soma 120 bytes > limite de 100
+
+    app_interno, respostas = asyncio.run(_rodar_middleware(chunks, headers=[]))
+
+    assert respostas[0]["type"] == "http.response.start"
+    assert respostas[0]["status"] == 413
+    # o app interno parou de receber bytes assim que o total estourou o
+    # limite (no terceiro chunk, com 80 + 40 = 120) — nunca viu os 120 bytes
+    # completos nem o more_body=False final.
+    assert app_interno.bytes_recebidos < sum(len(c) for c in chunks)
+    assert app_interno.mensagens_recebidas < len(chunks)
+
+
+def test_limitador_corpo_camada2_content_length_mentiroso_corta_413():
+    """Content-Length declarado pequeno (passa a Camada 1) mas corpo real
+    grande: a Camada 2 pega pela contagem de bytes de verdade, nao confia no
+    header."""
+    headers = [(b"content-length", b"10")]  # mentira: declara so' 10 bytes
+    chunks = [b"x" * 60, b"x" * 60]  # corpo real: 120 bytes > limite de 100
+
+    app_interno, respostas = asyncio.run(_rodar_middleware(chunks, headers=headers))
+
+    assert respostas[0]["type"] == "http.response.start"
+    assert respostas[0]["status"] == 413
+    assert app_interno.bytes_recebidos < sum(len(c) for c in chunks)
+
+
+def test_limitador_corpo_camada2_corpo_dentro_do_limite_passa():
+    """Controle: corpo real dentro do limite (sem Content-Length) deve
+    passar inteiro pro app interno, sem 413."""
+    chunks = [b"x" * 30, b"x" * 30]  # soma 60 bytes <= limite de 100
+
+    app_interno, respostas = asyncio.run(_rodar_middleware(chunks, headers=[]))
+
+    assert respostas == []  # LimitadorDeCorpo nao gerou resposta nenhuma
+    assert app_interno.bytes_recebidos == 60
+    assert app_interno.mensagens_recebidas == len(chunks)
 
 
 # --- POST /admin/alunos/{ra}/turma --------------------------------------------

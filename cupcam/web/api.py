@@ -18,6 +18,7 @@ config.API_KEY (definir CUPCAM_API_KEY no ambiente no dia — ver config.py).
 Rodar localmente:  py -m uvicorn cupcam.web.api:app --port 8000
 """
 
+import secrets
 import sqlite3
 
 from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, UploadFile
@@ -54,6 +55,11 @@ LIMITE_CORPO_REQUISICAO_BYTES = TAMANHO_MAXIMO_FOTO_BYTES + 1024 * 1024  # foto 
 # LimitadorDeCorpo ja' garante que o parser nunca recebe bytes alem do limite
 # do corpo, e mesmo assim o spool fica com folga extra acima desse limite —
 # ele nunca rolaria pro disco mesmo se o middleware falhasse.
+# Muta atributo de CLASSE do Starlette (efeito colateral global, nao so' desta
+# instancia de app): se essa linha for removida ou o valor reduzido, quem
+# pega a regressao e' o teste-guardiao de rollover em tests/test_api.py
+# (test_cadastrar_aluno_nunca_grava_arquivo_em_disco) — ele falha assim que
+# o SpooledTemporaryFile volta a rolar pro disco.
 MultiPartParser.spool_max_size = LIMITE_CORPO_REQUISICAO_BYTES + 1024 * 1024
 
 CONTENT_TYPES_FOTO_PERMITIDOS = {"image/jpeg", "image/png"}
@@ -145,8 +151,13 @@ def exigir_chave(x_api_key: str = Header(default="")):
     O FastAPI mapeia o parametro x_api_key pro header X-API-Key sozinho.
     Comparacao com o API_KEY importado no topo do modulo — os testes trocam
     cupcam.web.api.API_KEY por monkeypatch.
+
+    secrets.compare_digest em vez de != : comparacao constant-time, evita
+    vazar por timing quantos caracteres do inicio da chave estao corretos.
+    Header ausente vira "" (default do Header acima), entao x_api_key nunca
+    e' None aqui — compare_digest exige os dois lados str (ou os dois bytes).
     """
-    if x_api_key != API_KEY:
+    if not secrets.compare_digest(x_api_key, API_KEY):
         raise HTTPException(status_code=401, detail="chave de API ausente ou invalida")
 
 
