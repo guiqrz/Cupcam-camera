@@ -9,11 +9,14 @@ from cupcam.gestao.alunos import (
     cadastrar_aluno,
     cadastrar_aluno_por_id,
     deletar_aluno,
+    editar_aluno,
     gerar_embedding,
     gerar_embedding_de_bytes,
     mudar_turma,
     mudar_turma_por_id,
 )
+from cupcam.gestao.turmas import cadastrar_turma
+from cupcam.persistencia.banco import get_connection, inicializar_banco
 
 
 class _RostoFalso:
@@ -341,3 +344,66 @@ def test_thumbnail_bytes_ilegiveis_levanta_valueerror():
     from cupcam.gestao.alunos import gerar_thumbnail_de_bytes
     with pytest.raises(ValueError):
         gerar_thumbnail_de_bytes(b"isto nao e uma imagem")
+
+
+def _tem_face(ra):
+    with get_connection() as conn:
+        return conn.execute("SELECT 1 FROM faces_cadastradas WHERE aluno_ra = ?", (ra,)).fetchone() is not None
+
+
+def _thumb(ra):
+    with get_connection() as conn:
+        linha = conn.execute("SELECT foto_thumb FROM alunos WHERE ra = ?", (ra,)).fetchone()
+        return linha["foto_thumb"] if linha else None
+
+
+def test_cadastrar_aluno_sem_foto_nao_cria_face(banco_temporario):
+    inicializar_banco()
+    tid = cadastrar_turma("T1", "SALA-1", 1, "08:00", "09:00")
+    cadastrar_aluno_por_id("111", "Ana", tid, embedding=None, thumb=None)
+    assert not _tem_face("111")
+    assert _thumb("111") is None
+
+
+def test_cadastrar_aluno_com_foto_cria_face_e_thumb(banco_temporario):
+    inicializar_banco()
+    tid = cadastrar_turma("T1", "SALA-1", 1, "08:00", "09:00")
+    cadastrar_aluno_por_id("222", "Bia", tid, embedding=b"emb", thumb=b"thumbjpeg")
+    assert _tem_face("222")
+    assert _thumb("222") == b"thumbjpeg"
+
+
+def test_editar_aluno_manter_foto_muda_so_nome_e_turma(banco_temporario):
+    inicializar_banco()
+    t1 = cadastrar_turma("T1", "SALA-1", 1, "08:00", "09:00")
+    t2 = cadastrar_turma("T2", "SALA-2", 2, "08:00", "09:00")
+    cadastrar_aluno_por_id("333", "Carla", t1, embedding=b"emb", thumb=b"thumb1")
+    editar_aluno("333", "Carla Nova", t2, acao_foto="manter")
+    with get_connection() as conn:
+        linha = conn.execute("SELECT nome, turma_id FROM alunos WHERE ra = ?", ("333",)).fetchone()
+    assert linha["nome"] == "Carla Nova" and linha["turma_id"] == t2
+    assert _tem_face("333") and _thumb("333") == b"thumb1"
+
+
+def test_editar_aluno_remover_foto_apaga_face_e_thumb(banco_temporario):
+    inicializar_banco()
+    t1 = cadastrar_turma("T1", "SALA-1", 1, "08:00", "09:00")
+    cadastrar_aluno_por_id("444", "Duda", t1, embedding=b"emb", thumb=b"thumb1")
+    editar_aluno("444", "Duda", t1, acao_foto="remover")
+    assert not _tem_face("444") and _thumb("444") is None
+
+
+def test_editar_aluno_nova_foto_troca_embedding_e_thumb(banco_temporario):
+    inicializar_banco()
+    t1 = cadastrar_turma("T1", "SALA-1", 1, "08:00", "09:00")
+    cadastrar_aluno_por_id("555", "Edu", t1, embedding=b"velho", thumb=b"thumbvelho")
+    editar_aluno("555", "Edu", t1, embedding=b"novo", thumb=b"thumbnovo", acao_foto="nova")
+    with get_connection() as conn:
+        emb = conn.execute("SELECT embedding FROM faces_cadastradas WHERE aluno_ra = ?", ("555",)).fetchone()["embedding"]
+    assert emb == b"novo" and _thumb("555") == b"thumbnovo"
+
+
+def test_editar_aluno_inexistente_levanta_valueerror(banco_temporario):
+    inicializar_banco()
+    with pytest.raises(ValueError):
+        editar_aluno("999", "X", 1, acao_foto="manter")

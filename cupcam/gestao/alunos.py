@@ -129,8 +129,8 @@ def gerar_thumbnail_de_bytes(dados):
     return buffer.tobytes()
 
 
-def _cadastrar_aluno_com_turma_id(conn, ra, nome, turma_id, embedding):
-    """Miolo comum de cadastro — assume que turma_id ja foi validado pelo chamador.
+def _cadastrar_aluno_com_turma_id(conn, ra, nome, turma_id, embedding, thumb):
+    """Miolo comum de cadastro. embedding e thumb podem ser None (aluno sem foto).
 
     Devolve o nome da turma anterior (None se o aluno e' novo ou ja estava nessa turma).
     """
@@ -147,13 +147,16 @@ def _cadastrar_aluno_com_turma_id(conn, ra, nome, turma_id, embedding):
         turma_anterior = existente["turma_nome"]
 
     conn.execute(
-        "INSERT OR REPLACE INTO alunos (ra, nome, turma_id) VALUES (?, ?, ?)",
-        (ra, nome, turma_id),
+        "INSERT OR REPLACE INTO alunos (ra, nome, turma_id, foto_thumb) VALUES (?, ?, ?, ?)",
+        (ra, nome, turma_id, thumb),
     )
-    conn.execute(
-        "INSERT OR REPLACE INTO faces_cadastradas (aluno_ra, embedding) VALUES (?, ?)",
-        (ra, embedding),
-    )
+    if embedding is not None:
+        conn.execute(
+            "INSERT OR REPLACE INTO faces_cadastradas (aluno_ra, embedding) VALUES (?, ?)",
+            (ra, embedding),
+        )
+    else:
+        conn.execute("DELETE FROM faces_cadastradas WHERE aluno_ra = ?", (ra,))
 
     return turma_anterior
 
@@ -170,13 +173,13 @@ def cadastrar_aluno(ra, nome, nome_turma, embedding):
         if turma_id is None:
             raise ValueError(f"turma '{nome_turma}' nao cadastrada. Cadastre a turma primeiro.")
 
-        return _cadastrar_aluno_com_turma_id(conn, ra, nome, turma_id, embedding)
+        return _cadastrar_aluno_com_turma_id(conn, ra, nome, turma_id, embedding, None)
 
 
-def cadastrar_aluno_por_id(ra, nome, turma_id, embedding):
-    """Igual a cadastrar_aluno, mas recebe o id da turma em vez do nome.
-
-    Levanta ValueError se a turma nao existir.
+def cadastrar_aluno_por_id(ra, nome, turma_id, embedding=None, thumb=None):
+    """Grava aluno no banco. Foto (embedding + thumb) e' opcional — sem ela, o aluno
+    existe mas nao e' reconhecido pela camera. Devolve o nome da turma anterior
+    (None se e' novo). Levanta ValueError se a turma nao existir.
     """
     inicializar_banco()
 
@@ -185,7 +188,40 @@ def cadastrar_aluno_por_id(ra, nome, turma_id, embedding):
         if linha is None:
             raise ValueError(f"turma id {turma_id} nao cadastrada. Cadastre a turma primeiro.")
 
-        return _cadastrar_aluno_com_turma_id(conn, ra, nome, turma_id, embedding)
+        return _cadastrar_aluno_com_turma_id(conn, ra, nome, turma_id, embedding, thumb)
+
+
+def editar_aluno(ra, nome, turma_id, embedding=None, thumb=None, acao_foto="manter"):
+    """Edita nome e turma de um aluno existente; RA nunca muda. A foto e' tratada
+    conforme acao_foto:
+      - "manter": nao mexe em embedding nem thumb.
+      - "remover": apaga a linha de faces_cadastradas e zera foto_thumb.
+      - "nova": upsert do embedding e da thumb passados.
+    Devolve o nome do aluno. Levanta ValueError se o aluno ou a turma nao existirem.
+    """
+    inicializar_banco()
+
+    with get_connection() as conn:
+        aluno = conn.execute("SELECT nome FROM alunos WHERE ra = ?", (ra,)).fetchone()
+        if aluno is None:
+            raise ValueError(f"nenhum aluno cadastrado com RA {ra}.")
+        linha = conn.execute("SELECT id FROM turmas WHERE id = ?", (turma_id,)).fetchone()
+        if linha is None:
+            raise ValueError(f"turma id {turma_id} nao cadastrada. Cadastre a turma primeiro.")
+
+        conn.execute("UPDATE alunos SET nome = ?, turma_id = ? WHERE ra = ?", (nome, turma_id, ra))
+
+        if acao_foto == "remover":
+            conn.execute("DELETE FROM faces_cadastradas WHERE aluno_ra = ?", (ra,))
+            conn.execute("UPDATE alunos SET foto_thumb = NULL WHERE ra = ?", (ra,))
+        elif acao_foto == "nova":
+            conn.execute(
+                "INSERT OR REPLACE INTO faces_cadastradas (aluno_ra, embedding) VALUES (?, ?)",
+                (ra, embedding),
+            )
+            conn.execute("UPDATE alunos SET foto_thumb = ? WHERE ra = ?", (thumb, ra))
+
+    return nome
 
 
 def _buscar_aluno_com_turma(conn, ra):
