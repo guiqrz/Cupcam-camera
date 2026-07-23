@@ -556,7 +556,15 @@ def montar_visao_admin():
             """
         ).fetchall()
         linhas_alunos = conn.execute(
-            "SELECT ra, nome, turma_id FROM alunos ORDER BY nome"
+            """
+            SELECT a.ra AS ra,
+                   a.nome AS nome,
+                   a.turma_id AS turma_id,
+                   CASE WHEN f.aluno_ra IS NULL THEN 0 ELSE 1 END AS tem_reconhecimento
+            FROM alunos a
+            LEFT JOIN faces_cadastradas f ON f.aluno_ra = a.ra
+            ORDER BY a.nome
+            """
         ).fetchall()
 
     turmas = []
@@ -565,10 +573,23 @@ def montar_visao_admin():
         turma["dia_semana_nome"] = DIAS_SEMANA[turma["dia_semana"]]
         turmas.append(turma)
 
-    alunos = [dict(linha) for linha in linhas_alunos]
+    alunos = []
+    for linha in linhas_alunos:
+        aluno = dict(linha)
+        aluno["tem_reconhecimento"] = bool(aluno["tem_reconhecimento"])
+        alunos.append(aluno)
 
     return {
         "turmas": turmas,
         "alunos": alunos,
         "totais": {"turmas": len(turmas), "alunos": len(alunos)},
     }
+
+
+def buscar_thumb_do_aluno(ra):
+    """Devolve os bytes da miniatura do aluno, ou None se ele nao existe ou nao tem foto."""
+    with get_connection() as conn:
+        linha = conn.execute("SELECT foto_thumb FROM alunos WHERE ra = ?", (ra,)).fetchone()
+    if linha is None:
+        return None
+    return linha["foto_thumb"]

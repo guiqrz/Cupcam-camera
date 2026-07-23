@@ -13,6 +13,10 @@ import pytest
 
 import cupcam.persistencia.banco as banco
 import cupcam.persistencia.consultas as consultas
+from cupcam.gestao.alunos import cadastrar_aluno_por_id
+from cupcam.gestao.turmas import cadastrar_turma
+from cupcam.persistencia.banco import inicializar_banco
+from cupcam.persistencia.consultas import buscar_thumb_do_aluno, montar_visao_admin
 
 
 # --- Helpers de montagem do banco (mesmo estilo de test_insights.py) ----------
@@ -563,8 +567,8 @@ def test_montar_visao_admin_alunos_ordenados_por_nome_com_turma_id(banco_tempora
     resultado = consultas.montar_visao_admin()
 
     assert resultado["alunos"] == [
-        {"ra": "RA1", "nome": "Guilherme", "turma_id": turma_b},
-        {"ra": "RA2", "nome": "Nicolas", "turma_id": turma_a},
+        {"ra": "RA1", "nome": "Guilherme", "turma_id": turma_b, "tem_reconhecimento": False},
+        {"ra": "RA2", "nome": "Nicolas", "turma_id": turma_a, "tem_reconhecimento": False},
     ]
 
 
@@ -578,3 +582,24 @@ def test_montar_visao_admin_totais_refletem_contagens_gerais(banco_temporario):
     resultado = consultas.montar_visao_admin()
 
     assert resultado["totais"] == {"turmas": 2, "alunos": 3}
+
+
+def test_visao_marca_tem_reconhecimento_por_aluno(banco_temporario):
+    inicializar_banco()
+    tid = cadastrar_turma("T1", "SALA-1", 1, "08:00", "09:00")
+    cadastrar_aluno_por_id("111", "Com", tid, embedding=b"emb", thumb=b"t")
+    cadastrar_aluno_por_id("222", "Sem", tid, embedding=None, thumb=None)
+    visao = montar_visao_admin()
+    por_ra = {a["ra"]: a for a in visao["alunos"]}
+    assert por_ra["111"]["tem_reconhecimento"] is True
+    assert por_ra["222"]["tem_reconhecimento"] is False
+
+
+def test_buscar_thumb_devolve_bytes_ou_none(banco_temporario):
+    inicializar_banco()
+    tid = cadastrar_turma("T1", "SALA-1", 1, "08:00", "09:00")
+    cadastrar_aluno_por_id("111", "Com", tid, embedding=b"emb", thumb=b"thumbjpeg")
+    cadastrar_aluno_por_id("222", "Sem", tid, embedding=None, thumb=None)
+    assert buscar_thumb_do_aluno("111") == b"thumbjpeg"
+    assert buscar_thumb_do_aluno("222") is None
+    assert buscar_thumb_do_aluno("999") is None
