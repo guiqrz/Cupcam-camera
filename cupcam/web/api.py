@@ -23,6 +23,7 @@ import sqlite3
 
 from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import Response
 from pydantic import BaseModel
 from starlette.formparsers import MultiPartParser
 
@@ -32,9 +33,12 @@ from cupcam.gestao.alunos import (
     HistoricoExistente,
     cadastrar_aluno_por_id,
     deletar_aluno,
+    editar_aluno,
     gerar_embedding_de_bytes,
+    gerar_thumbnail_de_bytes,
     mudar_turma_por_id,
 )
+from cupcam.gestao.turmas import ConflitoDeHorario, TurmaComAlunos
 from cupcam.persistencia import banco, consultas
 
 # Limite de tamanho da foto enviada por upload — protege memoria/tempo de resposta
@@ -175,7 +179,7 @@ app = FastAPI(
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
-    allow_methods=["GET", "POST", "DELETE"],
+    allow_methods=["GET", "POST", "PUT", "DELETE"],
     allow_headers=["X-API-Key", "Content-Type"],
 )
 
@@ -277,45 +281,43 @@ def visao_admin():
 def criar_turma(corpo: NovaTurma):
     """Cadastra uma turma nova pela tela Administracao.
 
-    Erro de validacao de negocio (dia da semana, formato de hora, fim antes do
-    inicio) vira 422 com o motivo no detail — corpo malformado o FastAPI ja
-    barra sozinho antes de chegar aqui.
+    Conflito de sala+dia+horario sobreposto vira 409 com {"nome"} da turma que ja
+    ocupa o intervalo. Outro erro de validacao de negocio (dia da semana, formato
+    de hora, fim antes do inicio) vira 422 com o motivo no detail — corpo
+    malformado o FastAPI ja barra sozinho antes de chegar aqui.
+
+    Ordem dos excepts e' critica: ConflitoDeHorario e' subclasse de ValueError —
+    precisa vir ANTES do except ValueError generico pra virar 409, nao 422.
     """
     try:
         turma_id = gestao_turmas.cadastrar_turma(
             corpo.nome, corpo.sala_id, corpo.dia_semana, corpo.hora_inicio, corpo.hora_fim
         )
+    except ConflitoDeHorario as erro:
+        raise HTTPException(status_code=409, detail={"nome": erro.nome_conflitante})
     except ValueError as erro:
         raise HTTPException(status_code=422, detail=str(erro))
     return {"id": turma_id}
 
 
-@app.post("/admin/alunos", status_code=201)
-async def cadastrar_aluno(
-    ra: str = Form(...),
-    nome: str = Form(...),
-    turma_id: int = Form(...),
-    foto: UploadFile = File(...),
-):
-    """Cadastra um aluno novo com foto pela tela Administracao (rota mais sensivel do
-    projeto em termos de privacidade).
+async def _processar_foto_enviada(foto: UploadFile):
+    """Le a foto do upload e devolve (embedding, thumb) — ambos em memoria.
 
     A foto NUNCA toca o disco. Duas camadas garantem isso: (1) o parser multipart
     do Starlette normalmente derramaria uploads acima de 1 MB num arquivo
-    temporario real (SpooledTemporaryFile com rollover) antes mesmo deste handler
+    temporario real (SpooledTemporaryFile com rollover) antes mesmo do handler
     rodar — por isso MultiPartParser.spool_max_size e' elevado no topo deste
     modulo pra cobrir o maior upload aceito aqui, mantendo o spool inteiro em
     memoria do parse ao descarte; (2) o unico jeito que este codigo interage com
     a foto e' `await foto.read()` — le os bytes pra um objeto Python em memoria
-    uma unica vez. Esses bytes vao direto pro decoder (cv2.imdecode, dentro de
-    gerar_embedding_de_bytes) que gera o embedding facial; o buffer de bytes e'
-    descartado (garbage collected) ao fim da funcao. Em nenhum momento este
-    codigo chama open(), write() ou qualquer coisa parecida com tempfile — so'
-    leitura em memoria, geracao do embedding, e descarte.
+    uma unica vez. Esses bytes vao direto pros decoders (cv2.imdecode, dentro de
+    gerar_embedding_de_bytes e gerar_thumbnail_de_bytes); o buffer e' descartado
+    (garbage collected) ao fim da funcao. Em nenhum momento este codigo chama
+    open(), write() ou tempfile.
 
     Ordem de validacao: content-type (jpeg/png) -> tamanho (<= 8 MB) -> geracao do
-    embedding (ValueError = foto ilegivel, sem rosto ou com 2+ rostos) -> cadastro
-    no banco (ValueError = turma nao existe).
+    embedding + miniatura (ValueError = foto ilegivel, sem rosto ou com 2+ rostos).
+    Levanta HTTPException 422 em qualquer falha de validacao.
     """
     if foto.content_type not in CONTENT_TYPES_FOTO_PERMITIDOS:
         raise HTTPException(status_code=422, detail="envie uma foto JPEG ou PNG")
@@ -326,11 +328,33 @@ async def cadastrar_aluno(
 
     try:
         embedding = gerar_embedding_de_bytes(dados_da_foto)
+        thumb = gerar_thumbnail_de_bytes(dados_da_foto)
     except ValueError as erro:
         raise HTTPException(status_code=422, detail=str(erro))
+    return embedding, thumb
+
+
+@app.post("/admin/alunos", status_code=201)
+async def cadastrar_aluno(
+    ra: str = Form(...),
+    nome: str = Form(...),
+    turma_id: int = Form(...),
+    foto: UploadFile | None = File(default=None),
+):
+    """Cadastra um aluno pela tela Administracao (rota mais sensivel do projeto em
+    termos de privacidade).
+
+    A foto e' OPCIONAL: sem ela, o aluno existe mas nao e' reconhecido pela camera
+    (sem embedding nem miniatura). Com foto, gera embedding + miniatura em memoria
+    (a foto original nunca toca o disco — ver _processar_foto_enviada e CLAUDE.md).
+    """
+    embedding = None
+    thumb = None
+    if foto is not None:
+        embedding, thumb = await _processar_foto_enviada(foto)
 
     try:
-        cadastrar_aluno_por_id(ra, nome, turma_id, embedding)
+        cadastrar_aluno_por_id(ra, nome, turma_id, embedding=embedding, thumb=thumb)
     except ValueError as erro:
         raise HTTPException(status_code=404, detail=str(erro))
 
@@ -380,3 +404,97 @@ def excluir_aluno(ra: str, confirmar_historico: bool = False):
         raise HTTPException(status_code=404, detail=str(erro))
 
     return {"ra": ra, "nome": nome_aluno}
+
+
+@app.put("/admin/alunos/{ra}")
+async def editar_aluno_rota(
+    ra: str,
+    nome: str = Form(...),
+    turma_id: int = Form(...),
+    foto: UploadFile | None = File(default=None),
+    remover_foto: bool = Form(default=False),
+):
+    """Edita nome/turma de um aluno pela tela Administracao (RA e' imutavel) e,
+    opcionalmente, a foto.
+
+    foto presente -> nova foto (gera embedding + miniatura); remover_foto=true ->
+    apaga o reconhecimento (face + miniatura); nenhum dos dois -> mantem a foto
+    atual intacta. RA ou turma inexistente vira 404.
+    """
+    embedding = None
+    thumb = None
+    acao_foto = "manter"
+    if foto is not None:
+        embedding, thumb = await _processar_foto_enviada(foto)
+        acao_foto = "nova"
+    elif remover_foto:
+        acao_foto = "remover"
+
+    try:
+        editar_aluno(ra, nome, turma_id, embedding=embedding, thumb=thumb, acao_foto=acao_foto)
+    except ValueError as erro:
+        raise HTTPException(status_code=404, detail=str(erro))
+
+    return {"ra": ra, "nome": nome, "turma_id": turma_id}
+
+
+@app.get("/admin/alunos/{ra}/foto")
+def foto_do_aluno(ra: str):
+    """Devolve a miniatura JPEG do aluno, ou 404 se ele nao tem foto cadastrada.
+
+    O <img> da tela Administracao aponta pra ca (via a ponte do site) pra mostrar
+    o rosto do aluno na lista. So' a miniatura reduzida existe — a foto original
+    em tamanho cheio nunca foi guardada (ver CLAUDE.md, Privacidade).
+    """
+    thumb = consultas.buscar_thumb_do_aluno(ra)
+    if thumb is None:
+        raise HTTPException(status_code=404, detail="aluno sem foto cadastrada.")
+    return Response(
+        content=thumb,
+        media_type="image/jpeg",
+        headers={"Cache-Control": "private, max-age=30"},
+    )
+
+
+@app.put("/admin/turmas/{id_turma}")
+def editar_turma_rota(id_turma: int, corpo: NovaTurma):
+    """Edita todos os campos de uma turma pela tela Administracao.
+
+    Conflito de sala+dia+horario sobreposto -> 409; turma inexistente -> 404;
+    outra validacao (dia, hora, fim antes do inicio) -> 422.
+
+    editar_turma levanta ValueError tanto pra turma inexistente quanto pra
+    validacao de horario — distingue pela mensagem ("nao cadastrada" -> 404).
+    ConflitoDeHorario (subclasse de ValueError) vem ANTES no except pra virar 409.
+    """
+    try:
+        gestao_turmas.editar_turma(
+            id_turma, corpo.nome, corpo.sala_id, corpo.dia_semana, corpo.hora_inicio, corpo.hora_fim
+        )
+    except ConflitoDeHorario as erro:
+        raise HTTPException(status_code=409, detail={"nome": erro.nome_conflitante})
+    except ValueError as erro:
+        if "nao cadastrada" in str(erro):
+            raise HTTPException(status_code=404, detail=str(erro))
+        raise HTTPException(status_code=422, detail=str(erro))
+    return {"id": id_turma}
+
+
+@app.delete("/admin/turmas/{id_turma}")
+def excluir_turma_rota(id_turma: int):
+    """Exclui uma turma vazia pela tela Administracao.
+
+    Turma com alunos -> 409 (a tela avisa pra mover/excluir os alunos primeiro);
+    turma inexistente -> 404. TurmaComAlunos (subclasse de ValueError) vem ANTES
+    no except pra virar 409, nao 404.
+    """
+    try:
+        nome = gestao_turmas.deletar_turma(id_turma)
+    except TurmaComAlunos as erro:
+        raise HTTPException(
+            status_code=409,
+            detail={"nome": erro.nome, "total_alunos": erro.total},
+        )
+    except ValueError as erro:
+        raise HTTPException(status_code=404, detail=str(erro))
+    return {"id": id_turma, "nome": nome}

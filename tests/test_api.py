@@ -403,6 +403,7 @@ def test_cadastrar_aluno_sem_chave_devolve_401(cliente):
 def test_cadastrar_aluno_ok(cliente, monkeypatch):
     turma_id = _criar_turma()
     monkeypatch.setattr(api, "gerar_embedding_de_bytes", lambda dados: EMBEDDING_FAKE)
+    monkeypatch.setattr(api, "gerar_thumbnail_de_bytes", lambda dados: b"thumbjpeg")
 
     resposta = _postar_aluno(cliente, ra="RA1", nome="Ana", turma_id=turma_id)
 
@@ -422,6 +423,7 @@ def test_cadastrar_aluno_ok(cliente, monkeypatch):
 
 def test_cadastrar_aluno_turma_inexistente_devolve_404(cliente, monkeypatch):
     monkeypatch.setattr(api, "gerar_embedding_de_bytes", lambda dados: EMBEDDING_FAKE)
+    monkeypatch.setattr(api, "gerar_thumbnail_de_bytes", lambda dados: b"thumbjpeg")
 
     resposta = _postar_aluno(cliente, ra="RA1", nome="Ana", turma_id=999)
 
@@ -496,6 +498,7 @@ def test_cadastrar_aluno_nunca_grava_arquivo_em_disco(cliente, monkeypatch):
     """
     turma_id = _criar_turma()
     monkeypatch.setattr(api, "gerar_embedding_de_bytes", lambda dados: EMBEDDING_FAKE)
+    monkeypatch.setattr(api, "gerar_thumbnail_de_bytes", lambda dados: b"thumbjpeg")
 
     rollovers_detectados = []
     rollover_original = tempfile.SpooledTemporaryFile.rollover
@@ -817,3 +820,280 @@ def test_deletar_aluno_com_historico_confirmado_ok(cliente):
         ).fetchone()
     assert aluno is None
     assert chamada is None
+
+
+# --- POST /admin/alunos com foto OPCIONAL (C7) --------------------------------
+
+def test_cadastrar_aluno_sem_foto_ok(cliente):
+    """Sem o campo foto no multipart: aluno e' criado sem embedding nem thumb —
+    existe no banco mas a camera nao o reconhece."""
+    turma_id = _criar_turma()
+
+    resposta = cliente.post(
+        "/admin/alunos",
+        headers=HEADERS,
+        data={"ra": "RA1", "nome": "Ana", "turma_id": str(turma_id)},
+    )
+
+    assert resposta.status_code == 201
+    with banco.get_connection() as conn:
+        aluno = conn.execute("SELECT * FROM alunos WHERE ra = ?", ("RA1",)).fetchone()
+        face = conn.execute(
+            "SELECT * FROM faces_cadastradas WHERE aluno_ra = ?", ("RA1",)
+        ).fetchone()
+    assert aluno["nome"] == "Ana"
+    assert aluno["foto_thumb"] is None
+    assert face is None
+
+    visao = cliente.get("/admin/visao", headers=HEADERS).json()
+    ana = next(a for a in visao["alunos"] if a["ra"] == "RA1")
+    assert ana["tem_reconhecimento"] is False
+
+
+def test_cadastrar_aluno_com_foto_gera_embedding_e_thumb(cliente, monkeypatch):
+    turma_id = _criar_turma()
+    monkeypatch.setattr(api, "gerar_embedding_de_bytes", lambda dados: EMBEDDING_FAKE)
+    monkeypatch.setattr(api, "gerar_thumbnail_de_bytes", lambda dados: b"thumbjpeg")
+
+    resposta = _postar_aluno(cliente, ra="RA1", nome="Ana", turma_id=turma_id)
+
+    assert resposta.status_code == 201
+    with banco.get_connection() as conn:
+        aluno = conn.execute("SELECT * FROM alunos WHERE ra = ?", ("RA1",)).fetchone()
+        face = conn.execute(
+            "SELECT * FROM faces_cadastradas WHERE aluno_ra = ?", ("RA1",)
+        ).fetchone()
+    assert aluno["foto_thumb"] == b"thumbjpeg"
+    assert face["embedding"] == EMBEDDING_FAKE
+
+
+# --- PUT /admin/alunos/{ra} ----------------------------------------------------
+
+def _criar_aluno_com_foto(ra, nome, turma_id, embedding=EMBEDDING_FAKE, thumb=b"thumb1"):
+    with banco.get_connection() as conn:
+        conn.execute(
+            "INSERT INTO alunos (ra, nome, turma_id, foto_thumb) VALUES (?, ?, ?, ?)",
+            (ra, nome, turma_id, thumb),
+        )
+        conn.execute(
+            "INSERT INTO faces_cadastradas (aluno_ra, embedding) VALUES (?, ?)",
+            (ra, embedding),
+        )
+
+
+def test_editar_aluno_sem_chave_devolve_401(cliente):
+    resposta = cliente.put("/admin/alunos/RA1", data={"nome": "X", "turma_id": "1"})
+    assert resposta.status_code == 401
+
+
+def test_editar_aluno_muda_nome_e_turma_mantendo_foto(cliente):
+    t1 = _criar_turma(nome="T1", sala_id="sala_A")
+    t2 = _criar_turma(nome="T2", sala_id="sala_B")
+    _criar_aluno_com_foto("RA1", "Ana", t1)
+
+    resposta = cliente.put(
+        "/admin/alunos/RA1",
+        headers=HEADERS,
+        data={"nome": "Ana Nova", "turma_id": str(t2)},
+    )
+
+    assert resposta.status_code == 200
+    visao = cliente.get("/admin/visao", headers=HEADERS).json()
+    ana = next(a for a in visao["alunos"] if a["ra"] == "RA1")
+    assert ana["nome"] == "Ana Nova"
+    assert ana["turma_id"] == t2
+    assert ana["tem_reconhecimento"] is True  # foto intacta
+
+
+def test_editar_aluno_remover_foto(cliente):
+    t1 = _criar_turma()
+    _criar_aluno_com_foto("RA1", "Ana", t1)
+
+    resposta = cliente.put(
+        "/admin/alunos/RA1",
+        headers=HEADERS,
+        data={"nome": "Ana", "turma_id": str(t1), "remover_foto": "true"},
+    )
+
+    assert resposta.status_code == 200
+    foto = cliente.get("/admin/alunos/RA1/foto", headers=HEADERS)
+    assert foto.status_code == 404
+    with banco.get_connection() as conn:
+        face = conn.execute(
+            "SELECT * FROM faces_cadastradas WHERE aluno_ra = ?", ("RA1",)
+        ).fetchone()
+    assert face is None
+
+
+def test_editar_aluno_nova_foto(cliente, monkeypatch):
+    t1 = _criar_turma()
+    _criar_aluno_com_foto("RA1", "Ana", t1, embedding=b"velho", thumb=b"thumbvelho")
+    monkeypatch.setattr(api, "gerar_embedding_de_bytes", lambda dados: b"novo")
+    monkeypatch.setattr(api, "gerar_thumbnail_de_bytes", lambda dados: b"thumbnovo")
+
+    resposta = cliente.put(
+        "/admin/alunos/RA1",
+        headers=HEADERS,
+        data={"nome": "Ana", "turma_id": str(t1)},
+        files={"foto": ("foto.jpg", FOTO_FAKE, "image/jpeg")},
+    )
+
+    assert resposta.status_code == 200
+    with banco.get_connection() as conn:
+        emb = conn.execute(
+            "SELECT embedding FROM faces_cadastradas WHERE aluno_ra = ?", ("RA1",)
+        ).fetchone()["embedding"]
+        thumb = conn.execute(
+            "SELECT foto_thumb FROM alunos WHERE ra = ?", ("RA1",)
+        ).fetchone()["foto_thumb"]
+    assert emb == b"novo" and thumb == b"thumbnovo"
+
+
+def test_editar_aluno_inexistente_devolve_404(cliente):
+    t1 = _criar_turma()
+    resposta = cliente.put(
+        "/admin/alunos/RA_FANTASMA",
+        headers=HEADERS,
+        data={"nome": "X", "turma_id": str(t1)},
+    )
+    assert resposta.status_code == 404
+
+
+# --- GET /admin/alunos/{ra}/foto ----------------------------------------------
+
+def test_get_foto_sem_chave_devolve_401(cliente):
+    resposta = cliente.get("/admin/alunos/RA1/foto")
+    assert resposta.status_code == 401
+
+
+def test_get_foto_devolve_jpeg(cliente):
+    t1 = _criar_turma()
+    _criar_aluno_com_foto("RA1", "Ana", t1, thumb=b"osbytesdathumb")
+
+    resposta = cliente.get("/admin/alunos/RA1/foto", headers=HEADERS)
+
+    assert resposta.status_code == 200
+    assert resposta.headers["content-type"].startswith("image/jpeg")
+    assert resposta.content == b"osbytesdathumb"
+
+
+def test_get_foto_aluno_sem_foto_devolve_404(cliente):
+    t1 = _criar_turma()
+    _criar_aluno("RA1", "Ana", t1)  # sem thumb
+
+    resposta = cliente.get("/admin/alunos/RA1/foto", headers=HEADERS)
+    assert resposta.status_code == 404
+
+
+# --- POST /admin/turmas com conflito de horario (C7) --------------------------
+
+def test_criar_turma_conflito_devolve_409(cliente):
+    cliente.post(
+        "/admin/turmas",
+        headers=HEADERS,
+        json={"nome": "A", "sala_id": "SALA-1", "dia_semana": 1,
+              "hora_inicio": "08:00", "hora_fim": "10:00"},
+    )
+    resposta = cliente.post(
+        "/admin/turmas",
+        headers=HEADERS,
+        json={"nome": "B", "sala_id": "SALA-1", "dia_semana": 1,
+              "hora_inicio": "09:00", "hora_fim": "11:00"},
+    )
+    assert resposta.status_code == 409
+    assert resposta.json()["detail"]["nome"] == "A"
+
+
+# --- PUT /admin/turmas/{id} ----------------------------------------------------
+
+def test_editar_turma_sem_chave_devolve_401(cliente):
+    resposta = cliente.put(
+        "/admin/turmas/1",
+        json={"nome": "X", "sala_id": "s", "dia_semana": 1,
+              "hora_inicio": "08:00", "hora_fim": "09:00"},
+    )
+    assert resposta.status_code == 401
+
+
+def test_editar_turma_ok(cliente):
+    tid = _criar_turma()
+    resposta = cliente.put(
+        f"/admin/turmas/{tid}",
+        headers=HEADERS,
+        json={"nome": "Nova", "sala_id": "SALA-9", "dia_semana": 3,
+              "hora_inicio": "13:00", "hora_fim": "14:00"},
+    )
+    assert resposta.status_code == 200
+    with banco.get_connection() as conn:
+        linha = conn.execute("SELECT * FROM turmas WHERE id = ?", (tid,)).fetchone()
+    assert linha["nome"] == "Nova" and linha["sala_id"] == "SALA-9"
+
+
+def test_editar_turma_conflito_devolve_409(cliente):
+    ta = _criar_turma(nome="A", sala_id="SALA-1")  # dia 1, 08:00-09:40
+    # Cria B encostando sem sobrepor, via API (que valida).
+    cliente.post(
+        "/admin/turmas",
+        headers=HEADERS,
+        json={"nome": "B", "sala_id": "SALA-1", "dia_semana": 1,
+              "hora_inicio": "10:00", "hora_fim": "12:00"},
+    )
+    # Edita A pra sobrepor B.
+    resposta = cliente.put(
+        f"/admin/turmas/{ta}",
+        headers=HEADERS,
+        json={"nome": "A", "sala_id": "SALA-1", "dia_semana": 1,
+              "hora_inicio": "11:00", "hora_fim": "13:00"},
+    )
+    assert resposta.status_code == 409
+    assert "nome" in resposta.json()["detail"]
+
+
+def test_editar_turma_inexistente_devolve_404(cliente):
+    resposta = cliente.put(
+        "/admin/turmas/999",
+        headers=HEADERS,
+        json={"nome": "X", "sala_id": "s", "dia_semana": 1,
+              "hora_inicio": "08:00", "hora_fim": "09:00"},
+    )
+    assert resposta.status_code == 404
+
+
+def test_editar_turma_dia_invalido_devolve_422(cliente):
+    tid = _criar_turma()
+    resposta = cliente.put(
+        f"/admin/turmas/{tid}",
+        headers=HEADERS,
+        json={"nome": "X", "sala_id": "s", "dia_semana": 9,
+              "hora_inicio": "08:00", "hora_fim": "09:00"},
+    )
+    assert resposta.status_code == 422
+
+
+# --- DELETE /admin/turmas/{id} -------------------------------------------------
+
+def test_excluir_turma_sem_chave_devolve_401(cliente):
+    resposta = cliente.delete("/admin/turmas/1")
+    assert resposta.status_code == 401
+
+
+def test_excluir_turma_vazia_ok(cliente):
+    tid = _criar_turma()
+    resposta = cliente.delete(f"/admin/turmas/{tid}", headers=HEADERS)
+    assert resposta.status_code == 200
+    assert resposta.json() == {"id": tid, "nome": "32TB - Biologia"}
+    with banco.get_connection() as conn:
+        assert conn.execute("SELECT 1 FROM turmas WHERE id = ?", (tid,)).fetchone() is None
+
+
+def test_excluir_turma_com_alunos_devolve_409(cliente):
+    tid = _criar_turma()
+    _criar_aluno("RA1", "Ana", tid)
+    resposta = cliente.delete(f"/admin/turmas/{tid}", headers=HEADERS)
+    assert resposta.status_code == 409
+    assert resposta.json()["detail"]["total_alunos"] == 1
+
+
+def test_excluir_turma_inexistente_devolve_404(cliente):
+    resposta = cliente.delete("/admin/turmas/999", headers=HEADERS)
+    assert resposta.status_code == 404
