@@ -568,3 +568,128 @@ def test_cadastrar_aluno_payload_gigante_nunca_faz_rollover(cliente, monkeypatch
         "o LimitadorDeCorpo nao cortou a requisicao a tempo do parser rolar bytes "
         "da foto pro disco. A garantia de 'nunca toca o disco' foi violada."
     )
+
+
+# --- POST /admin/alunos/{ra}/turma --------------------------------------------
+
+def test_mudar_turma_aluno_sem_chave_devolve_401(cliente):
+    resposta = cliente.post("/admin/alunos/RA1/turma", json={"turma_id": 1})
+    assert resposta.status_code == 401
+
+
+def test_mudar_turma_aluno_ok(cliente):
+    turma_origem_id = _criar_turma(nome="32TA - Fisica", sala_id="sala_32A")
+    turma_destino_id = _criar_turma(nome="32TB - Biologia", sala_id="sala_32B")
+    _criar_aluno("RA1", "Ana", turma_origem_id)
+
+    resposta = cliente.post(
+        "/admin/alunos/RA1/turma",
+        headers=HEADERS,
+        json={"turma_id": turma_destino_id},
+    )
+
+    assert resposta.status_code == 200
+    corpo = resposta.json()
+    assert corpo == {
+        "ra": "RA1",
+        "nome": "Ana",
+        "turma_anterior": "32TA - Fisica",
+        "turma_id": turma_destino_id,
+    }
+
+    with banco.get_connection() as conn:
+        aluno = conn.execute("SELECT turma_id FROM alunos WHERE ra = ?", ("RA1",)).fetchone()
+    assert aluno["turma_id"] == turma_destino_id
+
+
+def test_mudar_turma_aluno_ra_inexistente_devolve_404(cliente):
+    turma_id = _criar_turma()
+
+    resposta = cliente.post(
+        "/admin/alunos/RA_FANTASMA/turma",
+        headers=HEADERS,
+        json={"turma_id": turma_id},
+    )
+
+    assert resposta.status_code == 404
+
+
+def test_mudar_turma_aluno_turma_inexistente_devolve_404(cliente):
+    turma_id = _criar_turma()
+    _criar_aluno("RA1", "Ana", turma_id)
+
+    resposta = cliente.post(
+        "/admin/alunos/RA1/turma",
+        headers=HEADERS,
+        json={"turma_id": 999},
+    )
+
+    assert resposta.status_code == 404
+
+
+# --- DELETE /admin/alunos/{ra} -------------------------------------------------
+
+def test_deletar_aluno_sem_chave_devolve_401(cliente):
+    resposta = cliente.delete("/admin/alunos/RA1")
+    assert resposta.status_code == 401
+
+
+def test_deletar_aluno_sem_historico_ok(cliente):
+    turma_id = _criar_turma()
+    _criar_aluno("RA1", "Ana", turma_id)
+
+    resposta = cliente.delete("/admin/alunos/RA1", headers=HEADERS)
+
+    assert resposta.status_code == 200
+    assert resposta.json() == {"ra": "RA1", "nome": "Ana"}
+
+    with banco.get_connection() as conn:
+        aluno = conn.execute("SELECT * FROM alunos WHERE ra = ?", ("RA1",)).fetchone()
+        face = conn.execute(
+            "SELECT * FROM faces_cadastradas WHERE aluno_ra = ?", ("RA1",)
+        ).fetchone()
+    assert aluno is None
+    assert face is None
+
+
+def test_deletar_aluno_ra_inexistente_devolve_404(cliente):
+    resposta = cliente.delete("/admin/alunos/RA_FANTASMA", headers=HEADERS)
+    assert resposta.status_code == 404
+
+
+def test_deletar_aluno_com_historico_sem_confirmacao_devolve_409(cliente):
+    turma_id = _criar_turma()
+    _criar_aluno("RA1", "Ana", turma_id)
+    sessao_id = _criar_sessao(turma_id)
+    _marcar_chamada(sessao_id, "RA1", presente=1, detectado=1)
+
+    resposta = cliente.delete("/admin/alunos/RA1", headers=HEADERS)
+
+    assert resposta.status_code == 409
+    assert resposta.json()["detail"] == {"nome": "Ana", "total_registros": 1}
+
+    with banco.get_connection() as conn:
+        aluno = conn.execute("SELECT * FROM alunos WHERE ra = ?", ("RA1",)).fetchone()
+    assert aluno is not None
+
+
+def test_deletar_aluno_com_historico_confirmado_ok(cliente):
+    turma_id = _criar_turma()
+    _criar_aluno("RA1", "Ana", turma_id)
+    sessao_id = _criar_sessao(turma_id)
+    _marcar_chamada(sessao_id, "RA1", presente=1, detectado=1)
+
+    resposta = cliente.delete(
+        "/admin/alunos/RA1", headers=HEADERS, params={"confirmar_historico": "true"}
+    )
+
+    assert resposta.status_code == 200
+    assert resposta.json() == {"ra": "RA1", "nome": "Ana"}
+
+    with banco.get_connection() as conn:
+        aluno = conn.execute("SELECT * FROM alunos WHERE ra = ?", ("RA1",)).fetchone()
+        chamada = conn.execute(
+            "SELECT * FROM chamada WHERE aluno_ra = ?", ("RA1",)
+        ).fetchone()
+    assert aluno is None
+    assert chamada is None

@@ -27,7 +27,13 @@ from starlette.formparsers import MultiPartParser
 
 from cupcam.config import API_KEY
 from cupcam.gestao import turmas as gestao_turmas
-from cupcam.gestao.alunos import cadastrar_aluno_por_id, gerar_embedding_de_bytes
+from cupcam.gestao.alunos import (
+    HistoricoExistente,
+    cadastrar_aluno_por_id,
+    deletar_aluno,
+    gerar_embedding_de_bytes,
+    mudar_turma_por_id,
+)
 from cupcam.persistencia import banco, consultas
 
 # Limite de tamanho da foto enviada por upload — protege memoria/tempo de resposta
@@ -158,7 +164,7 @@ app = FastAPI(
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
-    allow_methods=["GET", "POST"],
+    allow_methods=["GET", "POST", "DELETE"],
     allow_headers=["X-API-Key", "Content-Type"],
 )
 
@@ -184,6 +190,12 @@ class NovaTurma(BaseModel):
     dia_semana: int
     hora_inicio: str
     hora_fim: str
+
+
+class MudancaTurma(BaseModel):
+    """Corpo do POST de mudanca de turma de um aluno pela tela Administracao."""
+
+    turma_id: int
 
 
 @app.get("/turmas")
@@ -312,3 +324,48 @@ async def cadastrar_aluno(
         raise HTTPException(status_code=404, detail=str(erro))
 
     return {"ra": ra, "nome": nome, "turma_id": turma_id}
+
+
+@app.post("/admin/alunos/{ra}/turma")
+def mudar_turma_do_aluno(ra: str, corpo: MudancaTurma):
+    """Move um aluno ja cadastrado pra outra turma pela tela Administracao.
+
+    ValueError (RA ou turma inexistente) vira 404 com o motivo no detail.
+    """
+    try:
+        nome_aluno, turma_anterior = mudar_turma_por_id(ra, corpo.turma_id)
+    except ValueError as erro:
+        raise HTTPException(status_code=404, detail=str(erro))
+
+    return {
+        "ra": ra,
+        "nome": nome_aluno,
+        "turma_anterior": turma_anterior,
+        "turma_id": corpo.turma_id,
+    }
+
+
+@app.delete("/admin/alunos/{ra}")
+def excluir_aluno(ra: str, confirmar_historico: bool = False):
+    """Exclui um aluno cadastrado pela tela Administracao.
+
+    Se houver historico de presenca associado e confirmar_historico nao for
+    True, a exclusao e' barrada com 409 pra tela poder pedir confirmacao
+    explicita ao professor antes de apagar dado de chamada.
+
+    Ordem dos excepts e' critica: HistoricoExistente e' subclasse de
+    ValueError (heranca) — precisa vir ANTES no except pra nao ser
+    silenciosamente capturada pelo except ValueError generico (que devolveria
+    404 em vez do 409 esperado).
+    """
+    try:
+        nome_aluno = deletar_aluno(ra, confirmar_historico=confirmar_historico)
+    except HistoricoExistente as erro:
+        raise HTTPException(
+            status_code=409,
+            detail={"nome": erro.nome, "total_registros": erro.total},
+        )
+    except ValueError as erro:
+        raise HTTPException(status_code=404, detail=str(erro))
+
+    return {"ra": ra, "nome": nome_aluno}
