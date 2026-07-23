@@ -98,6 +98,35 @@ def gerar_embedding_de_bytes(dados):
     return _embedding_da_imagem(imagem)
 
 
+def _cadastrar_aluno_com_turma_id(conn, ra, nome, turma_id, embedding):
+    """Miolo comum de cadastro — assume que turma_id ja foi validado pelo chamador.
+
+    Devolve o nome da turma anterior (None se o aluno e' novo ou ja estava nessa turma).
+    """
+    existente = conn.execute(
+        """
+        SELECT alunos.turma_id, turmas.nome AS turma_nome
+        FROM alunos JOIN turmas ON turmas.id = alunos.turma_id
+        WHERE alunos.ra = ?
+        """,
+        (ra,),
+    ).fetchone()
+    turma_anterior = None
+    if existente is not None and existente["turma_id"] != turma_id:
+        turma_anterior = existente["turma_nome"]
+
+    conn.execute(
+        "INSERT OR REPLACE INTO alunos (ra, nome, turma_id) VALUES (?, ?, ?)",
+        (ra, nome, turma_id),
+    )
+    conn.execute(
+        "INSERT OR REPLACE INTO faces_cadastradas (aluno_ra, embedding) VALUES (?, ?)",
+        (ra, embedding),
+    )
+
+    return turma_anterior
+
+
 def cadastrar_aluno(ra, nome, nome_turma, embedding):
     """Grava aluno + embedding no banco. Devolve o nome da turma anterior (None se e novo).
 
@@ -110,28 +139,34 @@ def cadastrar_aluno(ra, nome, nome_turma, embedding):
         if turma_id is None:
             raise ValueError(f"turma '{nome_turma}' nao cadastrada. Cadastre a turma primeiro.")
 
-        existente = conn.execute(
-            """
-            SELECT alunos.turma_id, turmas.nome AS turma_nome
-            FROM alunos JOIN turmas ON turmas.id = alunos.turma_id
-            WHERE alunos.ra = ?
-            """,
-            (ra,),
-        ).fetchone()
-        turma_anterior = None
-        if existente is not None and existente["turma_id"] != turma_id:
-            turma_anterior = existente["turma_nome"]
+        return _cadastrar_aluno_com_turma_id(conn, ra, nome, turma_id, embedding)
 
-        conn.execute(
-            "INSERT OR REPLACE INTO alunos (ra, nome, turma_id) VALUES (?, ?, ?)",
-            (ra, nome, turma_id),
-        )
-        conn.execute(
-            "INSERT OR REPLACE INTO faces_cadastradas (aluno_ra, embedding) VALUES (?, ?)",
-            (ra, embedding),
-        )
 
-    return turma_anterior
+def cadastrar_aluno_por_id(ra, nome, turma_id, embedding):
+    """Igual a cadastrar_aluno, mas recebe o id da turma em vez do nome.
+
+    Levanta ValueError se a turma nao existir.
+    """
+    inicializar_banco()
+
+    with get_connection() as conn:
+        linha = conn.execute("SELECT id FROM turmas WHERE id = ?", (turma_id,)).fetchone()
+        if linha is None:
+            raise ValueError(f"turma id {turma_id} nao cadastrada. Cadastre a turma primeiro.")
+
+        return _cadastrar_aluno_com_turma_id(conn, ra, nome, turma_id, embedding)
+
+
+def _buscar_aluno_com_turma(conn, ra):
+    """Busca o aluno e o nome da turma atual dele. Devolve None se o RA nao existir."""
+    return conn.execute(
+        """
+        SELECT alunos.nome, turmas.nome AS turma_nome
+        FROM alunos JOIN turmas ON turmas.id = alunos.turma_id
+        WHERE alunos.ra = ?
+        """,
+        (ra,),
+    ).fetchone()
 
 
 def mudar_turma(ra, nome_turma_novo):
@@ -144,14 +179,7 @@ def mudar_turma(ra, nome_turma_novo):
     inicializar_banco()
 
     with get_connection() as conn:
-        aluno = conn.execute(
-            """
-            SELECT alunos.nome, turmas.nome AS turma_nome
-            FROM alunos JOIN turmas ON turmas.id = alunos.turma_id
-            WHERE alunos.ra = ?
-            """,
-            (ra,),
-        ).fetchone()
+        aluno = _buscar_aluno_com_turma(conn, ra)
         if aluno is None:
             raise ValueError(f"nenhum aluno cadastrado com RA {ra}.")
 
@@ -160,6 +188,28 @@ def mudar_turma(ra, nome_turma_novo):
             raise ValueError(f"turma '{nome_turma_novo}' nao cadastrada. Cadastre a turma primeiro.")
 
         conn.execute("UPDATE alunos SET turma_id = ? WHERE ra = ?", (turma_id_novo, ra))
+
+    return aluno["nome"], aluno["turma_nome"]
+
+
+def mudar_turma_por_id(ra, turma_id):
+    """Igual a mudar_turma, mas recebe o id da turma nova em vez do nome.
+
+    Devolve (nome_aluno, nome_turma_anterior). Levanta ValueError se o aluno
+    ou a turma nao existirem.
+    """
+    inicializar_banco()
+
+    with get_connection() as conn:
+        aluno = _buscar_aluno_com_turma(conn, ra)
+        if aluno is None:
+            raise ValueError(f"nenhum aluno cadastrado com RA {ra}.")
+
+        linha = conn.execute("SELECT id FROM turmas WHERE id = ?", (turma_id,)).fetchone()
+        if linha is None:
+            raise ValueError(f"turma id {turma_id} nao cadastrada. Cadastre a turma primeiro.")
+
+        conn.execute("UPDATE alunos SET turma_id = ? WHERE ra = ?", (turma_id, ra))
 
     return aluno["nome"], aluno["turma_nome"]
 

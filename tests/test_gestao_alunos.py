@@ -7,10 +7,12 @@ import cupcam.persistencia.banco as banco
 from cupcam.gestao.alunos import (
     HistoricoExistente,
     cadastrar_aluno,
+    cadastrar_aluno_por_id,
     deletar_aluno,
     gerar_embedding,
     gerar_embedding_de_bytes,
     mudar_turma,
+    mudar_turma_por_id,
 )
 
 
@@ -236,6 +238,57 @@ def test_deletar_aluno_sem_historico(banco_temporario):
 def test_deletar_aluno_inexistente(banco_temporario):
     with pytest.raises(ValueError, match="nenhum aluno"):
         deletar_aluno("32TB-99")
+
+
+def test_cadastrar_aluno_por_id_sucesso(banco_temporario):
+    with banco.get_connection() as conn:
+        turma_id = _criar_turma(conn, "32TB - Biologia")
+
+    turma_anterior = cadastrar_aluno_por_id("32TB-01", "Ana", turma_id, b"embedding-falso")
+
+    assert turma_anterior is None
+    with banco.get_connection() as conn:
+        aluno = conn.execute("SELECT * FROM alunos WHERE ra = ?", ("32TB-01",)).fetchone()
+        face = conn.execute(
+            "SELECT * FROM faces_cadastradas WHERE aluno_ra = ?", ("32TB-01",)
+        ).fetchone()
+    assert aluno["nome"] == "Ana"
+    assert aluno["turma_id"] == turma_id
+    assert face["embedding"] == b"embedding-falso"
+
+
+def test_cadastrar_aluno_por_id_turma_inexistente(banco_temporario):
+    with pytest.raises(ValueError, match="turma id 999 nao cadastrada"):
+        cadastrar_aluno_por_id("32TB-01", "Ana", 999, b"embedding-falso")
+
+
+def test_mudar_turma_por_id_move_aluno(banco_temporario):
+    with banco.get_connection() as conn:
+        turma_a_id = _criar_turma(conn, "Turma A")
+        turma_b_id = _criar_turma(conn, "Turma B")
+    cadastrar_aluno_por_id("32TB-01", "Ana", turma_a_id, b"embedding-falso")
+
+    nome, turma_anterior = mudar_turma_por_id("32TB-01", turma_b_id)
+
+    assert nome == "Ana"
+    assert turma_anterior == "Turma A"
+    with banco.get_connection() as conn:
+        aluno = conn.execute("SELECT * FROM alunos WHERE ra = ?", ("32TB-01",)).fetchone()
+    assert aluno["turma_id"] == turma_b_id
+
+
+def test_mudar_turma_por_id_ra_inexistente(banco_temporario):
+    with pytest.raises(ValueError, match="nenhum aluno"):
+        mudar_turma_por_id("32TB-99", 1)
+
+
+def test_mudar_turma_por_id_turma_inexistente(banco_temporario):
+    with banco.get_connection() as conn:
+        turma_id = _criar_turma(conn, "Turma A")
+    cadastrar_aluno_por_id("32TB-01", "Ana", turma_id, b"embedding-falso")
+
+    with pytest.raises(ValueError, match="turma id 999 nao cadastrada"):
+        mudar_turma_por_id("32TB-01", 999)
 
 
 def test_deletar_aluno_com_historico_exige_confirmacao(banco_temporario):
