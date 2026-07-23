@@ -500,3 +500,81 @@ def test_montar_estatisticas_conta_aulas_e_alunos(banco_temporario):
     assert estatisticas["alunos_analisados"] == 2
     assert estatisticas["primeira_sessao"] == "2026-07-03 08:00:00"
     assert estatisticas["ultima_sessao"] == "2026-07-10 08:00:00"
+
+
+# --- montar_visao_admin -------------------------------------------------------
+
+def test_montar_visao_admin_banco_vazio_devolve_listas_vazias_e_totais_zero(banco_temporario):
+    resultado = consultas.montar_visao_admin()
+
+    assert resultado == {
+        "turmas": [],
+        "alunos": [],
+        "totais": {"turmas": 0, "alunos": 0},
+    }
+
+
+def test_montar_visao_admin_turmas_com_contagem_de_alunos_e_dia_semana_nome(banco_temporario):
+    turma_a = _criar_turma(nome="32TB - Biologia", sala_id="sala_32A", dia_semana=1,
+                            hora_inicio="08:00", hora_fim="09:40")
+    turma_b = _criar_turma(nome="10A - Matematica", sala_id="sala_10A", dia_semana=5,
+                            hora_inicio="10:00", hora_fim="11:40")
+    _criar_aluno("RA1", "Ana", turma_a)
+    _criar_aluno("RA2", "Bruno", turma_a)
+    _criar_aluno("RA3", "Carla", turma_b)
+
+    resultado = consultas.montar_visao_admin()
+
+    # Ordenadas por nome: "10A - Matematica" vem antes de "32TB - Biologia".
+    assert [t["nome"] for t in resultado["turmas"]] == ["10A - Matematica", "32TB - Biologia"]
+
+    turma_b_visao = resultado["turmas"][0]
+    assert turma_b_visao == {
+        "id": turma_b,
+        "nome": "10A - Matematica",
+        "sala_id": "sala_10A",
+        "dia_semana": 5,
+        "dia_semana_nome": "sexta",
+        "hora_inicio": "10:00",
+        "hora_fim": "11:40",
+        "total_alunos": 1,
+    }
+
+    turma_a_visao = resultado["turmas"][1]
+    assert turma_a_visao["id"] == turma_a
+    assert turma_a_visao["dia_semana_nome"] == "segunda"
+    assert turma_a_visao["total_alunos"] == 2
+
+
+def test_montar_visao_admin_turma_sem_aluno_tem_total_zero(banco_temporario):
+    _criar_turma(nome="Turma Vazia")
+
+    resultado = consultas.montar_visao_admin()
+
+    assert resultado["turmas"][0]["total_alunos"] == 0
+
+
+def test_montar_visao_admin_alunos_ordenados_por_nome_com_turma_id(banco_temporario):
+    turma_a = _criar_turma(nome="Turma A")
+    turma_b = _criar_turma(nome="Turma B")
+    _criar_aluno("RA2", "Nicolas", turma_a)
+    _criar_aluno("RA1", "Guilherme", turma_b)
+
+    resultado = consultas.montar_visao_admin()
+
+    assert resultado["alunos"] == [
+        {"ra": "RA1", "nome": "Guilherme", "turma_id": turma_b},
+        {"ra": "RA2", "nome": "Nicolas", "turma_id": turma_a},
+    ]
+
+
+def test_montar_visao_admin_totais_refletem_contagens_gerais(banco_temporario):
+    turma_a = _criar_turma(nome="Turma A")
+    turma_b = _criar_turma(nome="Turma B")
+    _criar_aluno("RA1", "Ana", turma_a)
+    _criar_aluno("RA2", "Bruno", turma_a)
+    _criar_aluno("RA3", "Carla", turma_b)
+
+    resultado = consultas.montar_visao_admin()
+
+    assert resultado["totais"] == {"turmas": 2, "alunos": 3}

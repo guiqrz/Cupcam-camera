@@ -528,3 +528,47 @@ def montar_estatisticas_da_turma(turma_id):
         "primeira_sessao": aulas["primeira"],
         "ultima_sessao": aulas["ultima"],
     }
+
+
+def montar_visao_admin():
+    """Tela "Administracao": todas as turmas + todos os alunos numa requisicao so'.
+
+    turmas vem com total_alunos (COUNT via LEFT JOIN, pra turma sem aluno nenhum
+    aparecer com 0 em vez de sumir) e dia_semana_nome traduzido por DIAS_SEMANA;
+    alunos vem achatado (todas as turmas juntas) com turma_id pro site agrupar
+    como quiser. Ambas as listas ordenadas por nome. Banco vazio nao e' erro:
+    devolve listas vazias e totais 0.
+    """
+    with get_connection() as conn:
+        linhas_turmas = conn.execute(
+            """
+            SELECT t.id AS id,
+                   t.nome AS nome,
+                   t.sala_id AS sala_id,
+                   t.dia_semana AS dia_semana,
+                   t.hora_inicio AS hora_inicio,
+                   t.hora_fim AS hora_fim,
+                   COUNT(a.ra) AS total_alunos
+            FROM turmas t
+            LEFT JOIN alunos a ON a.turma_id = t.id
+            GROUP BY t.id
+            ORDER BY t.nome
+            """
+        ).fetchall()
+        linhas_alunos = conn.execute(
+            "SELECT ra, nome, turma_id FROM alunos ORDER BY nome"
+        ).fetchall()
+
+    turmas = []
+    for linha in linhas_turmas:
+        turma = dict(linha)
+        turma["dia_semana_nome"] = DIAS_SEMANA[turma["dia_semana"]]
+        turmas.append(turma)
+
+    alunos = [dict(linha) for linha in linhas_alunos]
+
+    return {
+        "turmas": turmas,
+        "alunos": alunos,
+        "totais": {"turmas": len(turmas), "alunos": len(alunos)},
+    }
