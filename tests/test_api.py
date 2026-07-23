@@ -370,3 +370,104 @@ def test_criar_turma_fim_antes_do_inicio_devolve_422(cliente):
     )
 
     assert resposta.status_code == 422
+
+
+# --- POST /admin/alunos -------------------------------------------------------
+
+FOTO_FAKE = b"conteudo-de-foto-fake"
+EMBEDDING_FAKE = b"embedding-fake-de-16-bytes-xx"
+
+
+def _postar_aluno(cliente, ra="RA1", nome="Ana", turma_id=1, conteudo=FOTO_FAKE,
+                   content_type="image/jpeg", filename="foto.jpg"):
+    return cliente.post(
+        "/admin/alunos",
+        headers=HEADERS,
+        data={"ra": ra, "nome": nome, "turma_id": str(turma_id)},
+        files={"foto": (filename, conteudo, content_type)},
+    )
+
+
+def test_cadastrar_aluno_sem_chave_devolve_401(cliente):
+    resposta = cliente.post(
+        "/admin/alunos",
+        data={"ra": "RA1", "nome": "Ana", "turma_id": "1"},
+        files={"foto": ("foto.jpg", FOTO_FAKE, "image/jpeg")},
+    )
+    assert resposta.status_code == 401
+
+
+def test_cadastrar_aluno_ok(cliente, monkeypatch):
+    turma_id = _criar_turma()
+    monkeypatch.setattr(api, "gerar_embedding_de_bytes", lambda dados: EMBEDDING_FAKE)
+
+    resposta = _postar_aluno(cliente, ra="RA1", nome="Ana", turma_id=turma_id)
+
+    assert resposta.status_code == 201
+    corpo = resposta.json()
+    assert corpo == {"ra": "RA1", "nome": "Ana", "turma_id": turma_id}
+
+    with banco.get_connection() as conn:
+        aluno = conn.execute("SELECT * FROM alunos WHERE ra = ?", ("RA1",)).fetchone()
+        face = conn.execute(
+            "SELECT * FROM faces_cadastradas WHERE aluno_ra = ?", ("RA1",)
+        ).fetchone()
+    assert aluno["nome"] == "Ana"
+    assert aluno["turma_id"] == turma_id
+    assert face["embedding"] == EMBEDDING_FAKE
+
+
+def test_cadastrar_aluno_turma_inexistente_devolve_404(cliente, monkeypatch):
+    monkeypatch.setattr(api, "gerar_embedding_de_bytes", lambda dados: EMBEDDING_FAKE)
+
+    resposta = _postar_aluno(cliente, ra="RA1", nome="Ana", turma_id=999)
+
+    assert resposta.status_code == 404
+
+
+def test_cadastrar_aluno_content_type_invalido_devolve_422(cliente):
+    turma_id = _criar_turma()
+
+    resposta = _postar_aluno(cliente, turma_id=turma_id, content_type="text/plain")
+
+    assert resposta.status_code == 422
+    assert "jpeg" in resposta.json()["detail"].lower() or "png" in resposta.json()["detail"].lower()
+
+
+def test_cadastrar_aluno_arquivo_grande_devolve_422(cliente):
+    turma_id = _criar_turma()
+    conteudo_9mb = b"x" * (9 * 1024 * 1024)
+
+    resposta = _postar_aluno(cliente, turma_id=turma_id, conteudo=conteudo_9mb)
+
+    assert resposta.status_code == 422
+
+
+def test_cadastrar_aluno_embedding_invalido_devolve_422_com_mensagem(cliente, monkeypatch):
+    turma_id = _criar_turma()
+
+    def _levanta(dados):
+        raise ValueError("nao foi possivel ler a imagem enviada.")
+
+    monkeypatch.setattr(api, "gerar_embedding_de_bytes", _levanta)
+
+    resposta = _postar_aluno(cliente, turma_id=turma_id)
+
+    assert resposta.status_code == 422
+    assert resposta.json()["detail"] == "nao foi possivel ler a imagem enviada."
+
+
+def test_cadastrar_aluno_nunca_grava_arquivo_em_disco(cliente, monkeypatch, tmp_path):
+    """Teste guardiao de privacidade: roda a rota inteira com cwd num diretorio vazio
+    e afirma que nenhum arquivo novo apareceu — a foto so pode existir em memoria."""
+    turma_id = _criar_turma()
+    monkeypatch.setattr(api, "gerar_embedding_de_bytes", lambda dados: EMBEDDING_FAKE)
+
+    diretorio_vigiado = tmp_path / "cwd_vazio"
+    diretorio_vigiado.mkdir()
+    monkeypatch.chdir(diretorio_vigiado)
+
+    resposta = _postar_aluno(cliente, turma_id=turma_id)
+
+    assert resposta.status_code == 201
+    assert list(diretorio_vigiado.iterdir()) == []

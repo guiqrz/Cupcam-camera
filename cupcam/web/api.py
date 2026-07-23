@@ -20,13 +20,20 @@ Rodar localmente:  py -m uvicorn cupcam.web.api:app --port 8000
 
 import sqlite3
 
-from fastapi import Depends, FastAPI, Header, HTTPException
+from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 
 from cupcam.config import API_KEY
 from cupcam.gestao import turmas as gestao_turmas
+from cupcam.gestao.alunos import cadastrar_aluno_por_id, gerar_embedding_de_bytes
 from cupcam.persistencia import banco, consultas
+
+# Limite de tamanho da foto enviada por upload — protege memoria/tempo de resposta
+# contra arquivos absurdamente grandes (a foto nunca toca o disco, so' fica em RAM).
+TAMANHO_MAXIMO_FOTO_BYTES = 8 * 1024 * 1024  # 8 MB
+
+CONTENT_TYPES_FOTO_PERMITIDOS = {"image/jpeg", "image/png"}
 
 
 def exigir_chave(x_api_key: str = Header(default="")):
@@ -154,3 +161,47 @@ def criar_turma(corpo: NovaTurma):
     except ValueError as erro:
         raise HTTPException(status_code=422, detail=str(erro))
     return {"id": turma_id}
+
+
+@app.post("/admin/alunos", status_code=201)
+async def cadastrar_aluno(
+    ra: str = Form(...),
+    nome: str = Form(...),
+    turma_id: int = Form(...),
+    foto: UploadFile = File(...),
+):
+    """Cadastra um aluno novo com foto pela tela Administracao (rota mais sensivel do
+    projeto em termos de privacidade).
+
+    A foto NUNCA toca o disco: chega como UploadFile (buffer do FastAPI, que pode
+    ser memoria ou um arquivo temporario interno do Starlette dependendo do
+    tamanho), e o unico jeito que este codigo interage com ela e' `await foto.read()`
+    — le os bytes pra um objeto Python em memoria uma unica vez. Esses bytes vao
+    direto pro decoder (cv2.imdecode, dentro de gerar_embedding_de_bytes) que gera
+    o embedding facial; o buffer de bytes e' descartado (garbage collected) ao fim
+    da funcao. Em nenhum momento este arquivo chama open(), write() ou qualquer
+    coisa parecida com tempfile — so' leitura em memoria, geracao do embedding, e
+    descarte.
+
+    Ordem de validacao: content-type (jpeg/png) -> tamanho (<= 8 MB) -> geracao do
+    embedding (ValueError = foto ilegivel, sem rosto ou com 2+ rostos) -> cadastro
+    no banco (ValueError = turma nao existe).
+    """
+    if foto.content_type not in CONTENT_TYPES_FOTO_PERMITIDOS:
+        raise HTTPException(status_code=422, detail="envie uma foto JPEG ou PNG")
+
+    dados_da_foto = await foto.read()
+    if len(dados_da_foto) > TAMANHO_MAXIMO_FOTO_BYTES:
+        raise HTTPException(status_code=422, detail="a foto enviada excede o limite de 8 MB")
+
+    try:
+        embedding = gerar_embedding_de_bytes(dados_da_foto)
+    except ValueError as erro:
+        raise HTTPException(status_code=422, detail=str(erro))
+
+    try:
+        cadastrar_aluno_por_id(ra, nome, turma_id, embedding)
+    except ValueError as erro:
+        raise HTTPException(status_code=404, detail=str(erro))
+
+    return {"ra": ra, "nome": nome, "turma_id": turma_id}
