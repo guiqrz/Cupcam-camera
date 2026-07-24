@@ -1,5 +1,6 @@
 import datetime
 import logging
+import os
 import sys
 import time
 from logging.handlers import RotatingFileHandler
@@ -23,8 +24,10 @@ from cupcam.reconhecimento.reconhecedor import Reconhecedor
 from cupcam.vision.detector import Detector
 from cupcam.vision.landmarks import ExtractorLandmarks
 from cupcam.visualizacao.painel import Painel
+from cupcam.web.estado_camera import escrever_estado, montar_estado
 from cupcam.config import (
     ATUALIZACAO_AGREGACAO_SEGUNDOS,
+    ESTADO_CAMERA_PATH,
     FPS_ALVO,
     INTERVALO_VERIFICACAO_ENTRADA_SEGUNDOS,
     LOG_PATH,
@@ -54,6 +57,18 @@ def _formatar_resultado(resultado):
 
 def _agora_iso():
     return datetime.datetime.now().isoformat(timespec="seconds")
+
+
+def limpar_estado_camera():
+    """Remove o estado_camera.json ao encerrar — arquivo ausente = camera parada.
+
+    Silencioso se o arquivo nao existe: a limpeza roda no finally e nunca pode
+    estourar (ex.: encerramento antes do primeiro estado ser escrito).
+    """
+    try:
+        os.remove(ESTADO_CAMERA_PATH)
+    except FileNotFoundError:
+        pass
 
 
 def _configurar_logging():
@@ -236,6 +251,30 @@ def main():
                     # com N pessoas no arquivo, sem poluir o INFO a cada leitura.
                     logger.debug(f"[desempenho] fps medio ~= {fps:.1f}" if fps is not None else "[desempenho] fps medio ~= --")
                     registrar_engajamento(SALA_ID, resultado["media_pessoas_por_frame"], resultado["percentuais"])
+                    # Estado ao vivo pro site ler via API (Task 5) — reusa os mesmos
+                    # valores que ja estao em maos neste ciclo, sem recalcular nada.
+                    try:
+                        escrever_estado(
+                            ESTADO_CAMERA_PATH,
+                            montar_estado(
+                                pid=os.getpid(),
+                                turma=(
+                                    {"id": turma_atual["id"], "nome": turma_atual["nome"]}
+                                    if turma_atual is not None
+                                    else None
+                                ),
+                                sessao_id=sessao_id,
+                                presentes=len(ras_presentes),
+                                total=(len(reconhecedor.roster) if reconhecedor is not None else 0),
+                                resultado=resultado,
+                                fps=fps,
+                                mqtt=mqtt_conectado,
+                            ),
+                        )
+                    except Exception as erro:
+                        # Estado ao vivo e secundario: falha ao grava-lo (disco cheio, permissao)
+                        # nunca pode interromper a captura/chamada/engajamento da sessao.
+                        logger.warning(f"[estado ao vivo] falha ao escrever estado_camera.json: {erro!r}")
                     mqtt_bus.publicar(
                         "engajamento",
                         {
@@ -309,6 +348,8 @@ def main():
             mqtt_bus.desconectar()
         if painel is not None:
             painel.fechar()
+        # Arquivo ausente sinaliza pra API que a camera esta parada (Task 5).
+        limpar_estado_camera()
 
 
 if __name__ == "__main__":

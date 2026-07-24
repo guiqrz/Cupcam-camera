@@ -841,6 +841,22 @@ def test_encerrar_sessao_gera_insights(monkeypatch):
     assert insights_chamados == [7]
 
 
+def test_encerrar_remove_arquivo_de_estado(tmp_path, monkeypatch):
+    """O finally do main limpa o estado_camera.json (sinaliza camera parada)."""
+    caminho = tmp_path / "estado_camera.json"
+    caminho.write_text("{}", encoding="utf-8")
+    monkeypatch.setattr(m, "ESTADO_CAMERA_PATH", str(caminho))
+
+    m.limpar_estado_camera()
+
+    assert not caminho.exists()
+
+
+def test_limpar_estado_nao_estoura_se_arquivo_ausente(tmp_path, monkeypatch):
+    monkeypatch.setattr(m, "ESTADO_CAMERA_PATH", str(tmp_path / "nao_existe.json"))
+    m.limpar_estado_camera()  # nao deve levantar
+
+
 def test_falha_ao_gerar_insights_nao_impede_liberar_recursos(monkeypatch, capsys):
     """Fase 8: se gerar_insights_da_sessao levantar, a camera/extrator/MQTT ainda
     precisam ser liberados — insight quebrado nunca derruba o encerramento limpo."""
