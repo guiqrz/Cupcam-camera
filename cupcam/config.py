@@ -25,6 +25,13 @@ MARGEM_CELULAR_PIXELS = 40
 LANDMARKS_POSE_PERNAS = list(range(25, 33))
 DB_PATH = str(RAIZ_PROJETO / "cupcam.db")
 LOG_PATH = str(RAIZ_PROJETO / "cupcam.log")  # rotaciona automaticamente (ver _configurar_logging em main.py)
+# Estado ao vivo da captura, escrito por cupcam.main a cada 1s e lido pela API
+# (tela de Camera + card "aula ao vivo"). Efemero, sem imagem — so' numeros.
+ESTADO_CAMERA_PATH = str(RAIZ_PROJETO / "estado_camera.json")
+# PID do processo cupcam.main disparado pela API (controle de instancia unica).
+CAMERA_PID_PATH = str(RAIZ_PROJETO / "camera.pid")
+# Alerta ao vivo quando (desatento + usando_celular) passa deste limite (0-1).
+LIMIAR_ALERTA_ATENCAO = 0.20
 MQTT_HOST = "localhost"
 MQTT_PORT = 1883
 MQTT_QOS = 1  # "at least once" — duplicata de metrica e inofensiva, perda nao

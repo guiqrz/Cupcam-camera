@@ -5,6 +5,11 @@ cupcam.db*
 cupcam.log*
 reinicios_automaticos.log
 
+# Estado ao vivo da captura e PID do processo da camera — dado de tempo de
+# execucao, escrito por cupcam.main / camera_control. Nunca commitar.
+estado_camera.json
+camera.pid
+
 # Fila de cadastro/gestao automatico (Fase 7) — dado de tempo de execucao,
 # criada sozinha por cupcam/gestao/entrada.py na primeira verificacao.
 entrada/
