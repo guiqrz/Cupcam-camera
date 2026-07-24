@@ -87,6 +87,34 @@ def listar_sessoes_da_turma(turma_id):
     return [dict(linha) for linha in linhas]
 
 
+def buscar_sessao_aberta():
+    """Consulta a sessao atualmente aberta (sem encerrada_em), ou None.
+
+    Devolve a sessao mais recente sem encerrada_em — a aula em curso, se houver
+    alguma. Consulta de leitura util para saber se ha aula em curso — por exemplo,
+    um consumidor que precise da sessao viva sem depender do polling da camera.
+    Devolve apenas {sessao_id, turma_id, turma_nome}, sem dado individual.
+    """
+    with get_connection() as conn:
+        linha = conn.execute(
+            """
+            SELECT s.id AS sessao_id, s.turma_id AS turma_id, t.nome AS turma_nome
+            FROM sessoes s
+            JOIN turmas t ON t.id = s.turma_id
+            WHERE s.encerrada_em IS NULL
+            ORDER BY s.id DESC
+            LIMIT 1
+            """
+        ).fetchone()
+    if linha is None:
+        return None
+    return {
+        "sessao_id": linha["sessao_id"],
+        "turma_id": linha["turma_id"],
+        "turma_nome": linha["turma_nome"],
+    }
+
+
 def buscar_chamada_da_sessao(sessao_id):
     """Presenca por aluno numa sessao (unico ponto desta camada com RA).
 
