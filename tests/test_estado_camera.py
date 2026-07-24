@@ -1,0 +1,65 @@
+import json
+import pytest
+
+from cupcam.web.estado_camera import montar_estado, escrever_estado
+
+
+def _resultado(desatento=0.0, celular=0.0, atento=1.0, media=1.0):
+    return {
+        "media_pessoas_por_frame": media,
+        "percentuais": {"atento": atento, "desatento": desatento, "usando_celular": celular},
+    }
+
+
+def test_monta_campos_basicos():
+    estado = montar_estado(
+        pid=123, turma={"id": 2, "nome": "3B"}, sessao_id=6,
+        presentes=1, total=2, resultado=_resultado(), fps=9.2, mqtt=True,
+    )
+    assert estado["pid"] == 123
+    assert estado["turma"] == {"id": 2, "nome": "3B"}
+    assert estado["sessao_id"] == 6
+    assert estado["chamada"] == {"presentes": 1, "total": 2}
+    assert estado["fps"] == pytest.approx(9.2)
+    assert estado["mqtt"] is True
+    assert "atualizado_em" in estado
+
+
+def test_alerta_liga_acima_de_20_pct():
+    # 0.15 + 0.06 = 0.21 -> alerta
+    estado = montar_estado(
+        pid=1, turma=None, sessao_id=None, presentes=0, total=0,
+        resultado=_resultado(desatento=0.15, celular=0.06, atento=0.79), fps=8.0, mqtt=False,
+    )
+    assert estado["pct_desatento"] == 0.21
+    assert estado["alerta_atencao"] is True
+
+
+def test_alerta_desliga_abaixo_ou_igual_a_20_pct():
+    # 0.19 -> sem alerta
+    estado = montar_estado(
+        pid=1, turma=None, sessao_id=None, presentes=0, total=0,
+        resultado=_resultado(desatento=0.19, celular=0.0, atento=0.81), fps=8.0, mqtt=False,
+    )
+    assert estado["alerta_atencao"] is False
+
+
+def test_sala_sem_turma_zera_chamada():
+    estado = montar_estado(
+        pid=1, turma=None, sessao_id=None, presentes=0, total=0,
+        resultado=_resultado(), fps=8.0, mqtt=True,
+    )
+    assert estado["turma"] is None
+    assert estado["sessao_id"] is None
+
+
+def test_escrever_estado_gera_json_lido_de_volta(tmp_path):
+    caminho = tmp_path / "estado.json"
+    estado = montar_estado(
+        pid=9, turma={"id": 1, "nome": "A"}, sessao_id=3,
+        presentes=0, total=1, resultado=_resultado(), fps=10.0, mqtt=True,
+    )
+    escrever_estado(str(caminho), estado)
+    lido = json.loads(caminho.read_text(encoding="utf-8"))
+    assert lido["pid"] == 9
+    assert lido["turma"]["nome"] == "A"
