@@ -97,10 +97,20 @@ def _esperar_morte(pid, timeout):
     return not _pid_vivo(pid)
 
 
-def ligar():
-    """Dispara cupcam.main como processo filho desacoplado. Recusa se ja rodando."""
+def ligar(turma_id=None):
+    """Dispara cupcam.main como processo filho desacoplado. Recusa se ja rodando.
+
+    turma_id (opcional): turma escolhida a mao na tela de Camera. Passada ao
+    main via CUPCAM_TURMA_ID no ambiente. None = o main escolhe automatico por
+    horario (comportamento padrao de producao).
+    """
     if _camera_ativa():
         raise CameraJaRodando("uma camera ja esta em execucao")
+    # Ambiente do filho: herda o nosso e, se veio turma escolhida, injeta o id.
+    # So' setamos quando ha escolha — sem a var, o main cai no automatico.
+    ambiente = os.environ.copy()
+    if turma_id is not None:
+        ambiente["CUPCAM_TURMA_ID"] = str(turma_id)
     # CREATE_NEW_PROCESS_GROUP: necessario pra depois enviar CTRL_BREAK_EVENT so'
     # a este processo. DETACHED nao — queremos que ele sobreviva se a API cair,
     # o que ja acontece por ser um processo separado sem esperar por ele.
@@ -108,6 +118,7 @@ def ligar():
         [sys.executable, "-m", "cupcam.main"],
         creationflags=subprocess.CREATE_NEW_PROCESS_GROUP,
         cwd=os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
+        env=ambiente,
     )
     with open(CAMERA_PID_PATH, "w", encoding="utf-8") as arquivo:
         arquivo.write(str(processo.pid))
@@ -135,8 +146,21 @@ def _limpar_pid():
 
 
 def ler_estado():
-    """Estado ao vivo pro app. {"rodando": False} quando parada."""
+    """Estado ao vivo pro app. Tres situacoes:
+
+    - parada:    {"rodando": False}
+    - iniciando: {"rodando": False, "iniciando": True} — o processo ja subiu
+                 (PID vivo), mas o boot dos modelos (YOLO + insightface) ainda
+                 nao escreveu o primeiro estado_camera.json. Dura alguns segundos.
+    - rodando:   {"rodando": True, ...campos do estado...} — SO' quando ha um
+                 estado real escrito. Nunca devolvemos rodando:True sem os campos,
+                 senao o app tentaria ler media_pessoas/turma/chamada de um dict
+                 vazio e estouraria.
+    """
     if not _camera_ativa():
         return {"rodando": False}
-    estado = _ler_json_estado() or {}
+    estado = _ler_json_estado()
+    if not estado:
+        # Processo vivo, mas ainda sem o primeiro estado escrito: esta iniciando.
+        return {"rodando": False, "iniciando": True}
     return {"rodando": True, **estado}
