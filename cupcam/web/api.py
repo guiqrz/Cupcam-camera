@@ -38,7 +38,7 @@ from cupcam.gestao.alunos import (
     gerar_thumbnail_de_bytes,
     mudar_turma_por_id,
 )
-from cupcam.gestao.turmas import ConflitoDeHorario, TurmaComAlunos
+from cupcam.gestao.turmas import ConflitoDeHorario, TurmaComAlunos, TurmaComHistorico
 from cupcam.persistencia import banco, consultas
 
 # Limite de tamanho da foto enviada por upload — protege memoria/tempo de resposta
@@ -421,6 +421,12 @@ async def editar_aluno_rota(
     apaga o reconhecimento (face + miniatura); nenhum dos dois -> mantem a foto
     atual intacta. RA ou turma inexistente vira 404.
     """
+    # RA conferido ANTES de processar a foto: gerar o embedding custa ~0.3-0.5s de
+    # insightface no hardware do projeto, e nao faz sentido pagar isso (nem rodar
+    # reconhecimento facial) numa requisicao que ja vai terminar em 404.
+    if not consultas.aluno_existe(ra):
+        raise HTTPException(status_code=404, detail=f"nenhum aluno cadastrado com RA {ra}.")
+
     embedding = None
     thumb = None
     acao_foto = "manter"
@@ -485,15 +491,21 @@ def excluir_turma_rota(id_turma: int):
     """Exclui uma turma vazia pela tela Administracao.
 
     Turma com alunos -> 409 (a tela avisa pra mover/excluir os alunos primeiro);
-    turma inexistente -> 404. TurmaComAlunos (subclasse de ValueError) vem ANTES
-    no except pra virar 409, nao 404.
+    turma com aula gravada -> 409 com motivo="historico" (nao da' pra esvaziar: o
+    historico e' permanente); turma inexistente -> 404. As duas subclasses de
+    ValueError vem ANTES no except pra virar 409, nao 404.
     """
     try:
         nome = gestao_turmas.deletar_turma(id_turma)
     except TurmaComAlunos as erro:
         raise HTTPException(
             status_code=409,
-            detail={"nome": erro.nome, "total_alunos": erro.total},
+            detail={"motivo": "alunos", "nome": erro.nome, "total_alunos": erro.total},
+        )
+    except TurmaComHistorico as erro:
+        raise HTTPException(
+            status_code=409,
+            detail={"motivo": "historico", "nome": erro.nome, "total_sessoes": erro.total},
         )
     except ValueError as erro:
         raise HTTPException(status_code=404, detail=str(erro))

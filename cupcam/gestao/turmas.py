@@ -27,6 +27,15 @@ class TurmaComAlunos(ValueError):
         super().__init__(f"a turma '{nome}' tem {total} aluno(s) matriculado(s).")
 
 
+class TurmaComHistorico(ValueError):
+    """Turma tem sessoes (aulas) gravadas — excluir apagaria historico pedagogico."""
+
+    def __init__(self, nome, total):
+        self.nome = nome
+        self.total = total
+        super().__init__(f"a turma '{nome}' tem {total} aula(s) registrada(s).")
+
+
 def _conflito_de_horario(conn, sala_id, dia_semana, hora_inicio, hora_fim, ignorar_id=None):
     """Devolve o nome de uma turma que ocupa a mesma sala+dia com horario sobreposto,
     ou None se nao ha conflito.
@@ -147,7 +156,10 @@ def deletar_turma(id_turma):
 
     Levanta ValueError se a turma nao existir; TurmaComAlunos se houver alunos
     matriculados — deletar uma turma com alunos deixaria os alunos orfaos apontando
-    pra uma turma que sumiu, entao a exclusao exige esvaziar a turma antes.
+    pra uma turma que sumiu, entao a exclusao exige esvaziar a turma antes;
+    TurmaComHistorico se ja houver aula gravada (sessoes.turma_id tambem tem FK, e o
+    banco roda com foreign_keys=ON — sem esta checagem o DELETE estouraria
+    IntegrityError cru, virando 500 na API em vez de erro de dominio).
     """
     inicializar_banco()
     with get_connection() as conn:
@@ -159,5 +171,10 @@ def deletar_turma(id_turma):
         ).fetchone()["total"]
         if total > 0:
             raise TurmaComAlunos(turma["nome"], total)
+        sessoes = conn.execute(
+            "SELECT COUNT(*) AS total FROM sessoes WHERE turma_id = ?", (id_turma,)
+        ).fetchone()["total"]
+        if sessoes > 0:
+            raise TurmaComHistorico(turma["nome"], sessoes)
         conn.execute("DELETE FROM turmas WHERE id = ?", (id_turma,))
     return turma["nome"]
