@@ -1117,7 +1117,7 @@ def test_camera_estado_parada(cliente, monkeypatch):
 def test_camera_ligar_ja_rodando_devolve_409(cliente, monkeypatch):
     from cupcam.web.camera_control import CameraJaRodando
 
-    def _levanta():
+    def _levanta(turma_id=None):
         raise CameraJaRodando("uma camera ja esta em execucao")
 
     monkeypatch.setattr(api.camera_control, "ligar", _levanta)
@@ -1128,12 +1128,42 @@ def test_camera_ligar_ja_rodando_devolve_409(cliente, monkeypatch):
 
 
 def test_camera_ligar_ok(cliente, monkeypatch):
-    monkeypatch.setattr(api.camera_control, "ligar", lambda: {"iniciando": True})
+    monkeypatch.setattr(api.camera_control, "ligar", lambda turma_id=None: {"iniciando": True})
 
     resposta = cliente.post("/camera/ligar", headers=HEADERS)
 
     assert resposta.status_code == 200
     assert resposta.json()["iniciando"] is True
+
+
+def test_camera_ligar_sem_corpo_usa_turma_automatica(cliente, monkeypatch):
+    """POST sem corpo (comportamento atual do front) chama ligar com turma_id None."""
+    recebido = {}
+    monkeypatch.setattr(
+        api.camera_control,
+        "ligar",
+        lambda turma_id=None: recebido.update(turma_id=turma_id) or {"iniciando": True},
+    )
+
+    resposta = cliente.post("/camera/ligar", headers=HEADERS)
+
+    assert resposta.status_code == 200
+    assert recebido["turma_id"] is None
+
+
+def test_camera_ligar_com_turma_id_repassa_a_escolha(cliente, monkeypatch):
+    """POST {"turma_id": 7} repassa a turma escolhida ao camera_control."""
+    recebido = {}
+    monkeypatch.setattr(
+        api.camera_control,
+        "ligar",
+        lambda turma_id=None: recebido.update(turma_id=turma_id) or {"iniciando": True},
+    )
+
+    resposta = cliente.post("/camera/ligar", headers=HEADERS, json={"turma_id": 7})
+
+    assert resposta.status_code == 200
+    assert recebido["turma_id"] == 7
 
 
 def test_camera_desligar_ok(cliente, monkeypatch):

@@ -77,6 +77,19 @@ def test_buscar_turma_atual_nao_encontra_sala_diferente(banco_temporario):
     assert banco.buscar_turma_atual("sala_99Z") is None
 
 
+def test_buscar_turma_por_id_encontra(banco_temporario):
+    turma_id = _criar_turma(1, "08:00", "09:40")
+
+    turma = banco.buscar_turma_por_id(turma_id)
+    assert turma is not None
+    assert turma["id"] == turma_id
+    assert turma["nome"] == "32TB - Biologia"
+
+
+def test_buscar_turma_por_id_inexistente_devolve_none(banco_temporario):
+    assert banco.buscar_turma_por_id(9999) is None
+
+
 def test_iniciar_e_encerrar_sessao(banco_temporario):
     turma_id = _criar_turma(1, "08:00", "09:40")
 

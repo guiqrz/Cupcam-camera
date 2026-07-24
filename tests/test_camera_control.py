@@ -34,6 +34,22 @@ def test_ler_estado_rodando_le_o_json(caminhos, monkeypatch):
     assert estado["sessao_id"] == 6
 
 
+def test_ler_estado_iniciando_pid_vivo_sem_json(caminhos, monkeypatch):
+    """Processo subiu (PID vivo) mas o boot ainda nao escreveu o estado:
+    NAO devolve rodando:True com dict vazio (o app estouraria ao ler os
+    campos). Devolve rodando:False + iniciando:True."""
+    caminhos["pid"].write_text("123", encoding="utf-8")
+    monkeypatch.setattr(cc, "_pid_vivo", lambda pid: True)
+    # sem arquivo de estado no disco -> _ler_json_estado devolve None
+
+    estado = cc.ler_estado()
+    assert estado["rodando"] is False
+    assert estado["iniciando"] is True
+    # Nunca devolve campos de numero num estado iniciando.
+    assert "media_pessoas" not in estado
+    assert "turma" not in estado
+
+
 def test_ligar_dispara_processo_e_grava_pid(caminhos, monkeypatch):
     chamadas = []
 
@@ -61,6 +77,27 @@ def test_ligar_dispara_processo_e_grava_pid(caminhos, monkeypatch):
     assert os.path.normpath(os.path.realpath(kwargs["cwd"])) == os.path.normpath(
         os.path.realpath(raiz_esperada)
     )
+    # Sem turma escolhida, o ambiente do filho NAO carrega CUPCAM_TURMA_ID —
+    # o main cai no automatico por horario.
+    assert "CUPCAM_TURMA_ID" not in kwargs["env"]
+
+
+def test_ligar_com_turma_injeta_id_no_ambiente(caminhos, monkeypatch):
+    """ligar(turma_id=7) passa CUPCAM_TURMA_ID='7' pro processo filho."""
+    chamadas = []
+
+    class FakePopen:
+        def __init__(self, *a, **k):
+            chamadas.append((a, k))
+            self.pid = 4243
+
+    monkeypatch.setattr(cc.subprocess, "Popen", FakePopen)
+    monkeypatch.setattr(cc, "_camera_ativa", lambda: False)
+
+    cc.ligar(turma_id=7)
+
+    _args, kwargs = chamadas[0]
+    assert kwargs["env"]["CUPCAM_TURMA_ID"] == "7"
 
 
 def test_ligar_recusa_se_ja_rodando(caminhos, monkeypatch):

@@ -27,6 +27,42 @@ def test_formatar_resultado_inclui_desatencao_total():
     assert "Desatencao total: 40%" in texto  # desatento + usando_celular
 
 
+def test_turma_escolhida_sem_env_devolve_none(monkeypatch):
+    monkeypatch.delenv("CUPCAM_TURMA_ID", raising=False)
+    assert m._turma_escolhida() is None
+
+
+def test_turma_escolhida_env_invalido_devolve_none(monkeypatch):
+    monkeypatch.setenv("CUPCAM_TURMA_ID", "abc")
+    assert m._turma_escolhida() is None
+
+
+def test_turma_escolhida_env_vazio_devolve_none(monkeypatch):
+    monkeypatch.setenv("CUPCAM_TURMA_ID", "   ")
+    assert m._turma_escolhida() is None
+
+
+def test_turma_escolhida_id_existente_devolve_a_turma(banco_temporario, monkeypatch):
+    from cupcam.persistencia import banco
+
+    with banco.get_connection() as conn:
+        cursor = conn.execute(
+            "INSERT INTO turmas (nome, sala_id, dia_semana, hora_inicio, hora_fim) VALUES (?, ?, ?, ?, ?)",
+            ("3B - Historia", "sala_32A", 1, "08:00", "09:40"),
+        )
+        turma_id = cursor.lastrowid
+
+    monkeypatch.setenv("CUPCAM_TURMA_ID", str(turma_id))
+    turma = m._turma_escolhida()
+    assert turma is not None
+    assert turma["nome"] == "3B - Historia"
+
+
+def test_turma_escolhida_id_inexistente_devolve_none(banco_temporario, monkeypatch):
+    monkeypatch.setenv("CUPCAM_TURMA_ID", "9999")
+    assert m._turma_escolhida() is None
+
+
 class CameraFalsa:
     def __init__(self, frames=None):
         self._frames = list(frames) if frames is not None else []
@@ -397,6 +433,64 @@ def test_resultado_pronto_grava_engajamento_e_publica_mqtt(monkeypatch):
     assert len(publicacoes_engajamento) == 1
     assert publicacoes_engajamento[0]["media_pessoas_por_frame"] == 2.0
     assert publicacoes_engajamento[0]["percentuais"] == {"atento": 0.75, "desatento": 0.25}
+
+
+def test_engajamento_gravado_na_sala_da_turma_ativa(monkeypatch):
+    """Turma de outra sala (ex.: escolhida a mao pra apresentar) -> engajamento
+    e' gravado na sala DELA, nao na fixa do config. Sem isso, os insights (que
+    buscam engajamento pela sala da sessao) viriam vazios ('Sem dados')."""
+    camera = CameraFalsa(frames=["frame1"])
+    extrator = ExtratorFalso()
+
+    resultado_fixo = {
+        "total_amostras": 4,
+        "frames_processados": 2,
+        "media_pessoas_por_frame": 2.0,
+        "percentuais": {"atento": 0.75, "desatento": 0.25},
+    }
+
+    class AgregadorComResultado:
+        def adicionar(self, rotulos):
+            pass
+
+        def calcular_se_pronto(self):
+            return resultado_fixo
+
+    registros_engajamento = []
+
+    monkeypatch.setattr(m, "Camera", lambda: camera)
+    monkeypatch.setattr(m, "Detector", DetectorFalso)
+    monkeypatch.setattr(m, "ExtractorLandmarks", lambda: extrator)
+    monkeypatch.setattr(m, "Classificador", ClassificadorFalso)
+    monkeypatch.setattr(m, "Agregador", AgregadorComResultado)
+    # Reconhecedor minimo: turma ativa exige um, mas este teste so' checa a sala
+    # do engajamento, entao um roster vazio basta (ninguem a reconhecer).
+    class ReconhecedorMinimo:
+        def __init__(self, turma_id):
+            self.roster = []
+
+        def atualizar_roster(self):
+            pass
+
+        def reconhecer_lote_detalhado(self, frame, boxes):
+            return []
+
+    # Turma ativa numa sala DIFERENTE da fixa do config (sala_32A).
+    turma_outra_sala = {"id": 7, "nome": "12A", "sala_id": "sala_12A"}
+    _mockar_banco(monkeypatch, turma=turma_outra_sala)
+    monkeypatch.setattr(m, "Reconhecedor", ReconhecedorMinimo)
+    # Sem painel: este teste checa so' a sala do engajamento, nao a visualizacao.
+    monkeypatch.setattr(m, "MOSTRAR_DEBUG", False)
+    monkeypatch.setattr(
+        m,
+        "registrar_engajamento",
+        lambda sala_id, media, percentuais: registros_engajamento.append(sala_id),
+    )
+    _mockar_mqtt(monkeypatch)
+
+    m.main()
+
+    assert registros_engajamento == ["sala_12A"]
 
 
 def test_mqtt_indisponivel_nao_impede_funcionamento(monkeypatch, capsys):
