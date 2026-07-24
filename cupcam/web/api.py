@@ -215,6 +215,17 @@ class MudancaTurma(BaseModel):
     turma_id: int
 
 
+class LigarCamera(BaseModel):
+    """Corpo (opcional) do POST /camera/ligar: turma escolhida a mao.
+
+    turma_id None (ou corpo ausente) = o main escolhe a turma automatico por
+    horario. Com um id, liga forcando aquela turma — a tela de Camera usa isso
+    pra o professor escolher qual turma iniciar na apresentacao.
+    """
+
+    turma_id: int | None = None
+
+
 @app.get("/turmas")
 def turmas():
     """Todas as turmas — alimenta o dropdown 'Escolha uma turma' das telas."""
@@ -511,10 +522,13 @@ def excluir_turma_rota(id_turma: int):
 
 
 @app.post("/camera/ligar")
-def ligar_camera():
-    """Liga a captura (dispara cupcam.main como processo filho). 409 se ja rodando."""
+def ligar_camera(corpo: LigarCamera = LigarCamera()):
+    """Liga a captura (dispara cupcam.main como processo filho). 409 se ja rodando.
+
+    Corpo opcional: {"turma_id": N} forca aquela turma; ausente/None = automatico.
+    """
     try:
-        return camera_control.ligar()
+        return camera_control.ligar(turma_id=corpo.turma_id)
     except CameraJaRodando:
         raise HTTPException(status_code=409, detail="uma camera ja esta em execucao")
 
