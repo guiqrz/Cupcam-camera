@@ -1097,3 +1097,54 @@ def test_excluir_turma_com_alunos_devolve_409(cliente):
 def test_excluir_turma_inexistente_devolve_404(cliente):
     resposta = cliente.delete("/admin/turmas/999", headers=HEADERS)
     assert resposta.status_code == 404
+
+
+# --- Rotas /camera/* (ciclo de vida da captura) --------------------------------
+#
+# camera_control (Task 5) e' sempre mockado aqui: estes testes verificam so' a
+# casca da API (status code, corpo repassado, 409 em CameraJaRodando) — nunca
+# devem disparar processo real nem tocar a camera de verdade.
+
+def test_camera_estado_parada(cliente, monkeypatch):
+    monkeypatch.setattr(api.camera_control, "ler_estado", lambda: {"rodando": False})
+
+    resposta = cliente.get("/camera/estado", headers=HEADERS)
+
+    assert resposta.status_code == 200
+    assert resposta.json()["rodando"] is False
+
+
+def test_camera_ligar_ja_rodando_devolve_409(cliente, monkeypatch):
+    from cupcam.web.camera_control import CameraJaRodando
+
+    def _levanta():
+        raise CameraJaRodando("uma camera ja esta em execucao")
+
+    monkeypatch.setattr(api.camera_control, "ligar", _levanta)
+
+    resposta = cliente.post("/camera/ligar", headers=HEADERS)
+
+    assert resposta.status_code == 409
+
+
+def test_camera_ligar_ok(cliente, monkeypatch):
+    monkeypatch.setattr(api.camera_control, "ligar", lambda: {"iniciando": True})
+
+    resposta = cliente.post("/camera/ligar", headers=HEADERS)
+
+    assert resposta.status_code == 200
+    assert resposta.json()["iniciando"] is True
+
+
+def test_camera_desligar_ok(cliente, monkeypatch):
+    monkeypatch.setattr(api.camera_control, "desligar", lambda: {"parado": False})
+
+    resposta = cliente.post("/camera/desligar", headers=HEADERS)
+
+    assert resposta.status_code == 200
+    assert resposta.json()["parado"] is False
+
+
+def test_camera_estado_sem_chave_devolve_401(cliente):
+    resposta = cliente.get("/camera/estado")
+    assert resposta.status_code == 401
