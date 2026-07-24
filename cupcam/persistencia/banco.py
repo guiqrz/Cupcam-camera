@@ -110,6 +110,20 @@ def buscar_turma_atual(sala_id):
         ).fetchone()
 
 
+def buscar_turma_por_id(turma_id):
+    """Busca uma turma pelo id, ou None se nao existe.
+
+    Serve a selecao manual de turma (o professor escolhe qual turma iniciar
+    pela tela de Camera, pra apresentar). Devolve a mesma Row de buscar_turma_atual
+    pra o main.py tratar os dois caminhos igual (usa turma["id"]/turma["nome"]).
+    """
+    with get_connection() as conn:
+        return conn.execute(
+            "SELECT * FROM turmas WHERE id = ? LIMIT 1",
+            (turma_id,),
+        ).fetchone()
+
+
 def iniciar_sessao(turma_id):
     """Cria a sessao e ja marca todos os alunos da turma como ausentes por padrao.
 
