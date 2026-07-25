@@ -29,18 +29,26 @@ def _materia_duplicada(conn, nome, ignorar_id=None):
 
     O schema nao tem UNIQUE em materias.nome (decisao consciente pra nao exigir
     outra migracao — ver banco.py), entao o bloqueio de duplicata mora aqui,
-    igual _conflito_de_horario faz pra turmas. LOWER() nas duas pontas torna a
-    comparacao case-insensitive ("Biologia" e "biologia" colidem). ignorar_id
-    exclui a propria materia do teste, pra editar_materia nao rejeitar renomear
-    "Biolgia" -> "Biologia" nem manter o nome atual.
+    igual _conflito_de_horario faz pra turmas.
+
+    A comparacao e' feita em Python com .casefold(), NAO com LOWER() do SQL: o
+    LOWER() do SQLite so' dobra maiusculas ASCII (A-Z), entao "QUIMICA" ==
+    "quimica" funciona mas "QUÍMICA" == "química" nao (o Í maiusculo nao vira
+    í) — bug real que passaria batido pra maioria das materias reais de uma
+    escola brasileira (Historia, Portugues, Quimica, Educacao Fisica, ...).
+    .casefold() do Python dobra Unicode corretamente. A tabela de materias e'
+    curta (lista digitada a mao, poucas dezenas de linhas no maximo), entao ler
+    todas e comparar em memoria nao pesa. ignorar_id exclui a propria materia
+    da comparacao, pra editar_materia nao rejeitar renomear "Biolgia" ->
+    "Biologia" nem manter o nome atual.
     """
-    consulta = "SELECT nome FROM materias WHERE LOWER(nome) = LOWER(?)"
-    parametros = [nome]
-    if ignorar_id is not None:
-        consulta += " AND id != ?"
-        parametros.append(ignorar_id)
-    linha = conn.execute(consulta, parametros).fetchone()
-    return linha["nome"] if linha is not None else None
+    nome_alvo = nome.casefold()
+    for linha in conn.execute("SELECT id, nome FROM materias").fetchall():
+        if ignorar_id is not None and linha["id"] == ignorar_id:
+            continue
+        if linha["nome"].casefold() == nome_alvo:
+            return linha["nome"]
+    return None
 
 
 def cadastrar_materia(nome):

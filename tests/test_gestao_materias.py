@@ -29,6 +29,15 @@ def test_cadastrar_materia_duplicada_e_erro_case_insensitive(banco_temporario):
         materias.cadastrar_materia("biologia")
 
 
+def test_cadastrar_materia_duplicada_e_erro_com_acento(banco_temporario):
+    # "QUIMICA" -> "quimica" dobra so' com LOWER() do SQL (ASCII), mas o Q
+    # maiusculo acentuado (Í) so' vira minusculo (í) corretamente com
+    # .casefold() do Python — este caso testa exatamente essa lacuna.
+    materias.cadastrar_materia("QUÍMICA")
+    with pytest.raises(ValueError):
+        materias.cadastrar_materia("química")
+
+
 def test_editar_materia(banco_temporario):
     id_materia = materias.cadastrar_materia("Biolgia")
     materias.editar_materia(id_materia, "Biologia")
@@ -52,6 +61,13 @@ def test_editar_materia_para_o_proprio_nome_atual_funciona(banco_temporario):
     id_materia = materias.cadastrar_materia("Biologia")
     nome = materias.editar_materia(id_materia, "Biologia")
     assert nome == "Biologia"
+
+
+def test_editar_materia_para_nome_de_outra_materia_e_erro_com_acento(banco_temporario):
+    materias.cadastrar_materia("QUÍMICA")
+    id_historia = materias.cadastrar_materia("Historia")
+    with pytest.raises(ValueError):
+        materias.editar_materia(id_historia, "química")
 
 
 def test_deletar_materia(banco_temporario):
