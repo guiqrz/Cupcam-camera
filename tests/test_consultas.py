@@ -31,6 +31,12 @@ def _criar_turma(nome="32TB - Biologia", sala_id="sala_32A", dia_semana=1,
         return cursor.lastrowid
 
 
+def _criar_materia(nome):
+    with banco.get_connection() as conn:
+        cursor = conn.execute("INSERT INTO materias (nome) VALUES (?)", (nome,))
+        return cursor.lastrowid
+
+
 def _criar_aluno(ra, nome, turma_id):
     with banco.get_connection() as conn:
         conn.execute(
@@ -87,6 +93,24 @@ def test_listar_turmas_devolve_dicts_com_todos_os_campos(banco_temporario):
         "hora_inicio": "08:00",
         "hora_fim": "09:40",
     }
+
+
+# --- listar_materias ----------------------------------------------------------
+
+def test_listar_materias_vazio_devolve_lista_vazia(banco_temporario):
+    assert consultas.listar_materias() == []
+
+
+def test_listar_materias_ordenado_por_nome(banco_temporario):
+    id_historia = _criar_materia("Historia")
+    id_biologia = _criar_materia("Biologia")
+
+    materias = consultas.listar_materias()
+
+    assert materias == [
+        {"id": id_biologia, "nome": "Biologia"},
+        {"id": id_historia, "nome": "Historia"},
+    ]
 
 
 # --- listar_alunos_da_turma --------------------------------------------------

@@ -51,6 +51,17 @@ def listar_turmas():
     return [dict(linha) for linha in linhas]
 
 
+def listar_materias():
+    """Todas as materias cadastradas, ordenadas por nome.
+
+    Devolve uma lista de dicts {id, nome}. Lista vazia se nao ha materia
+    nenhuma (nao e' erro).
+    """
+    with get_connection() as conn:
+        linhas = conn.execute("SELECT id, nome FROM materias ORDER BY nome").fetchall()
+    return [dict(linha) for linha in linhas]
+
+
 def listar_alunos_da_turma(turma_id):
     """Alunos de uma turma, ordenados por nome.
 

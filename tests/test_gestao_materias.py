@@ -17,6 +17,18 @@ def test_cadastrar_materia_nome_vazio_e_erro(banco_temporario):
         materias.cadastrar_materia("   ")
 
 
+def test_cadastrar_materia_duplicada_e_erro(banco_temporario):
+    materias.cadastrar_materia("Biologia")
+    with pytest.raises(ValueError):
+        materias.cadastrar_materia("Biologia")
+
+
+def test_cadastrar_materia_duplicada_e_erro_case_insensitive(banco_temporario):
+    materias.cadastrar_materia("Biologia")
+    with pytest.raises(ValueError):
+        materias.cadastrar_materia("biologia")
+
+
 def test_editar_materia(banco_temporario):
     id_materia = materias.cadastrar_materia("Biolgia")
     materias.editar_materia(id_materia, "Biologia")
@@ -27,6 +39,19 @@ def test_editar_materia(banco_temporario):
 def test_editar_materia_inexistente_e_erro(banco_temporario):
     with pytest.raises(ValueError):
         materias.editar_materia(999, "Fantasma")
+
+
+def test_editar_materia_para_nome_de_outra_materia_e_erro(banco_temporario):
+    materias.cadastrar_materia("Biologia")
+    id_quimica = materias.cadastrar_materia("Quimica")
+    with pytest.raises(ValueError):
+        materias.editar_materia(id_quimica, "Biologia")
+
+
+def test_editar_materia_para_o_proprio_nome_atual_funciona(banco_temporario):
+    id_materia = materias.cadastrar_materia("Biologia")
+    nome = materias.editar_materia(id_materia, "Biologia")
+    assert nome == "Biologia"
 
 
 def test_deletar_materia(banco_temporario):
@@ -48,10 +73,3 @@ def test_deletar_materia_em_uso_e_bloqueada(banco_temporario):
         )
     with pytest.raises(materias.MateriaEmUso):
         materias.deletar_materia(id_materia)
-
-
-def test_listar_materias_ordenado_por_nome(banco_temporario):
-    materias.cadastrar_materia("Historia")
-    materias.cadastrar_materia("Biologia")
-    nomes = [m["nome"] for m in materias.listar_materias()]
-    assert nomes == ["Biologia", "Historia"]
