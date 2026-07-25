@@ -176,28 +176,17 @@ def main():
             logger.warning("MQTT indisponivel — sistema continua sem tempo real (SQLite segue normalmente).")
 
         inicializar_banco()
-        # Selecao da turma: por padrao, automatica por sala+horario (principio
-        # "zero interacao do professor"). Mas se a API disparou o main com uma
-        # turma escolhida a mao (CUPCAM_TURMA_ID no ambiente — a tela de Camera
-        # deixa o professor escolher, util pra apresentar), essa escolha vence.
-        # Turma escolhida que nao existe cai no automatico (nao trava a captura).
-        # ADAPTACAO MINIMA DA TASK 3 (a Task 4 reescreve este trecho de verdade):
-        # buscar_turma_atual saiu do banco.py, quem acha a agenda agora e'
-        # buscar_aula_atual — mas ela devolve as colunas da AULA (aula_id,
-        # turma_id, turma_nome), e o resto desta funcao le turma_atual["id"] /
-        # ["nome"] / ["sala_id"]. Traduzimos a Row da aula pro formato que o codigo
-        # daqui pra baixo ja espera, em vez de mexer nas ~8 leituras espalhadas.
-        # A Task 4 e' que vai usar aula_id de verdade (gravar na sessao, materia
-        # no painel); aqui so' mantemos o comportamento atual funcionando.
-        turma_atual = _turma_escolhida()
-        if turma_atual is None:
+        # Selecao: por padrao automatica pela AULA em curso (sala+dia+horario);
+        # se a API disparou com turma escolhida a mao (CUPCAM_TURMA_ID), essa
+        # vence e a sessao fica sem aula (aula_id None). A turma escolhida que
+        # nao existe cai no automatico.
+        turma_escolhida = _turma_escolhida()
+        if turma_escolhida is not None:
+            turma_atual = turma_escolhida
+            aula_atual = None
+        else:
             aula_atual = buscar_aula_atual(SALA_ID)
-            if aula_atual is not None:
-                turma_atual = {
-                    "id": aula_atual["turma_id"],
-                    "nome": aula_atual["turma_nome"],
-                    "sala_id": aula_atual["sala_id"],
-                }
+            turma_atual = buscar_turma_por_id(aula_atual["turma_id"]) if aula_atual is not None else None
 
         # Sala efetiva da captura: a da turma ativa (quando ha uma), senao a fixa
         # do config. Importa porque o engajamento e' gravado por sala e os
@@ -219,7 +208,8 @@ def main():
 
         if turma_atual is not None:
             reconhecedor = Reconhecedor(turma_atual["id"])
-            sessao_id = iniciar_sessao(turma_atual["id"])
+            aula_id = aula_atual["aula_id"] if aula_atual is not None else None
+            sessao_id = iniciar_sessao(turma_atual["id"], aula_id)
             logger.info(f"Chamada ativa: turma '{turma_atual['nome']}' (sessao {sessao_id})")
             mqtt_bus.publicar(
                 "sessao",
