@@ -118,48 +118,77 @@ def _migrar_turma_aula(conn):
     SQLite nao tem 'DROP COLUMN' confiavel em versoes antigas, entao pra tirar as
     colunas de horario de turmas usamos o padrao seguro: cria uma turmas_nova,
     copia id/nome/sala_id, dropa a velha e renomeia. Antes disso, cada turma
-    antiga vira 1 aula com o horario que ela tinha (materia_id NULL). Tudo num
-    unico bloco — a transacao do 'with get_connection()' de inicializar_banco
-    garante que ou migra inteiro ou nada.
+    antiga vira 1 aula com o horario que ela tinha (materia_id NULL).
+
+    Atomicidade — a garantia real: quem da' a atomicidade aqui e' o BEGIN/COMMIT
+    EXPLICITO abaixo, NAO o 'with get_connection()' de inicializar_banco. Motivo:
+    o driver sqlite3 do Python (isolation_level = '', modo implicito legado) so'
+    abre transacao sozinho antes de INSERT/UPDATE/DELETE — DDL (CREATE/DROP/
+    ALTER) roda em autocommit, ou seja, fora de qualquer transacao. Sem o BEGIN
+    explicito, matar o processo no meio deixava um DROP TABLE turmas ja' gravado
+    em disco e uma turmas_nova orfa'; com ele, ou o banco migra inteiro ou fica
+    exatamente como estava (medido: ROLLBACK desfaz o CREATE/DROP/RENAME tambem).
 
     Idempotente: se turmas ja NAO tem hora_inicio (banco novo ou ja migrado),
-    retorna sem tocar em nada.
+    retorna sem tocar em nada. E resistente a reentrada: o INSERT em aulas mora
+    dentro da mesma transacao da recriacao de turmas, entao uma tentativa que
+    falhou no meio nao deixa aula duplicada pra proxima tentativa.
     """
     colunas_turmas = {r["name"] for r in conn.execute("PRAGMA table_info(turmas)").fetchall()}
     if "hora_inicio" not in colunas_turmas:
         return  # ja migrado (ou banco novo criado direto no schema novo)
 
-    # 1) Cada turma antiga -> 1 aula com o horario que ela tinha (materia NULL).
-    conn.execute(
-        """
-        INSERT INTO aulas (turma_id, dia_semana, hora_inicio, hora_fim, materia_id)
-        SELECT id, dia_semana, hora_inicio, hora_fim, NULL FROM turmas
-        """
-    )
-
-    # 2) Recria turmas sem as colunas de horario (copia id/nome/sala_id).
     # PRAGMA foreign_keys fica ligado em toda conexao (get_connection); como
-    # alunos/aulas/sessoes referenciam turmas(id), o DROP TABLE abaixo estoura
-    # IntegrityError com FK ativa. Desligamos so' durante esse trecho (nao pode
-    # ser trocado dentro de uma transacao em aberto, entao commitamos antes e
-    # reabrimos a transacao depois — o bloco inteiro ainda roda atomicamente
-    # dentro do 'with get_connection()' de quem chamou, exceto por essa borda).
+    # alunos/aulas/sessoes referenciam turmas(id), o DROP TABLE la' embaixo
+    # estoura IntegrityError com FK ativa. Precisamos desligar so' durante esse
+    # trecho, e o PRAGMA e' IGNORADO em silencio dentro de uma transacao aberta —
+    # por isso a ordem e' obrigatoriamente: commit() (fecha qualquer transacao
+    # implicita pendente) -> PRAGMA OFF (ai' sim pega) -> BEGIN (a FK continua
+    # desligada dentro dele) -> trabalho -> COMMIT -> PRAGMA ON.
     conn.commit()
     conn.execute("PRAGMA foreign_keys = OFF")
-    conn.execute(
-        """
-        CREATE TABLE turmas_nova (
-            id      INTEGER PRIMARY KEY AUTOINCREMENT,
-            nome    TEXT NOT NULL,
-            sala_id TEXT NOT NULL
+    try:
+        conn.execute("BEGIN")
+
+        # Residuo de uma tentativa anterior interrompida: sem esse DROP, o CREATE
+        # abaixo estouraria 'table turmas_nova already exists' pra sempre e o
+        # sistema inteiro pararia de iniciar (inicializar_banco roda no main.py e
+        # em toda funcao de gestao). Com ele, retentar e' sempre possivel.
+        conn.execute("DROP TABLE IF EXISTS turmas_nova")
+
+        # 1) Cada turma antiga -> 1 aula com o horario que ela tinha (materia NULL).
+        conn.execute(
+            """
+            INSERT INTO aulas (turma_id, dia_semana, hora_inicio, hora_fim, materia_id)
+            SELECT id, dia_semana, hora_inicio, hora_fim, NULL FROM turmas
+            """
         )
-        """
-    )
-    conn.execute("INSERT INTO turmas_nova (id, nome, sala_id) SELECT id, nome, sala_id FROM turmas")
-    conn.execute("DROP TABLE turmas")
-    conn.execute("ALTER TABLE turmas_nova RENAME TO turmas")
-    conn.commit()
-    conn.execute("PRAGMA foreign_keys = ON")
+
+        # 2) Recria turmas sem as colunas de horario (copia id/nome/sala_id).
+        conn.execute(
+            """
+            CREATE TABLE turmas_nova (
+                id      INTEGER PRIMARY KEY AUTOINCREMENT,
+                nome    TEXT NOT NULL,
+                sala_id TEXT NOT NULL
+            )
+            """
+        )
+        conn.execute(
+            "INSERT INTO turmas_nova (id, nome, sala_id) SELECT id, nome, sala_id FROM turmas"
+        )
+        conn.execute("DROP TABLE turmas")
+        conn.execute("ALTER TABLE turmas_nova RENAME TO turmas")
+        conn.execute("COMMIT")
+    except BaseException:
+        # Qualquer erro (inclusive KeyboardInterrupt) desfaz a migracao inteira.
+        conn.execute("ROLLBACK")
+        raise
+    finally:
+        # No 'finally' porque deixar a conexao com FK desligada apos um erro faz
+        # ela aceitar linha orfa em silencio — religar tem que acontecer nos dois
+        # caminhos, sucesso e excecao.
+        conn.execute("PRAGMA foreign_keys = ON")
 
 
 def inicializar_banco():
