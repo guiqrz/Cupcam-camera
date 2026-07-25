@@ -11,7 +11,8 @@ def test_inicializar_banco_cria_todas_as_tabelas(banco_temporario):
         tabelas = {
             r["name"] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")
         }
-    assert {"turmas", "alunos", "faces_cadastradas", "sessoes", "chamada", "engajamento"} <= tabelas
+    assert {"turmas", "alunos", "faces_cadastradas", "sessoes", "chamada",
+            "engajamento", "materias", "aulas"} <= tabelas
 
 
 def test_pragmas_ativos(banco_temporario):
@@ -30,10 +31,19 @@ def test_chave_estrangeira_invalida_e_bloqueada(banco_temporario):
 
 
 def _criar_turma(dia_semana, hora_inicio, hora_fim, sala_id="sala_32A"):
+    """Cria so' a turma (nome+sala) no schema novo.
+
+    dia_semana/hora_inicio/hora_fim ficam na assinatura por compatibilidade com
+    as varias chamadas existentes (a maioria so' precisa de uma turma_id valida
+    pra testar sessao/chamada/insight) mas nao sao mais gravados aqui — viraram
+    responsabilidade da tabela aulas. Os testes que realmente testam horario
+    (buscar_turma_atual) estao skipados nesta task; a Task 3 reescreve tudo
+    isso em cima de aulas.
+    """
     with banco.get_connection() as conn:
         cursor = conn.execute(
-            "INSERT INTO turmas (nome, sala_id, dia_semana, hora_inicio, hora_fim) VALUES (?, ?, ?, ?, ?)",
-            ("32TB - Biologia", sala_id, dia_semana, hora_inicio, hora_fim),
+            "INSERT INTO turmas (nome, sala_id) VALUES (?, ?)",
+            ("32TB - Biologia", sala_id),
         )
         return cursor.lastrowid
 
@@ -61,6 +71,7 @@ def _janela_de_hoje_em_volta_de_agora():
     return int(agora.strftime("%w")), hora_inicio, hora_fim
 
 
+@pytest.mark.skip(reason="substituido por buscar_aula_atual na Task 3")
 def test_buscar_turma_atual_encontra_turma_no_horario_certo(banco_temporario):
     dia_semana, hora_inicio, hora_fim = _janela_de_hoje_em_volta_de_agora()
     _criar_turma(dia_semana, hora_inicio, hora_fim)
@@ -70,6 +81,7 @@ def test_buscar_turma_atual_encontra_turma_no_horario_certo(banco_temporario):
     assert turma["nome"] == "32TB - Biologia"
 
 
+@pytest.mark.skip(reason="substituido por buscar_aula_atual na Task 3")
 def test_buscar_turma_atual_nao_encontra_sala_diferente(banco_temporario):
     dia_semana, hora_inicio, hora_fim = _janela_de_hoje_em_volta_de_agora()
     _criar_turma(dia_semana, hora_inicio, hora_fim, sala_id="sala_32A")

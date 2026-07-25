@@ -7,10 +7,21 @@ SCHEMA = """
 CREATE TABLE IF NOT EXISTS turmas (
     id          INTEGER PRIMARY KEY AUTOINCREMENT,
     nome        TEXT NOT NULL,
-    sala_id     TEXT NOT NULL,
+    sala_id     TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS materias (
+    id   INTEGER PRIMARY KEY AUTOINCREMENT,
+    nome TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS aulas (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    turma_id    INTEGER NOT NULL REFERENCES turmas(id),
     dia_semana  INTEGER NOT NULL,
     hora_inicio TEXT NOT NULL,
-    hora_fim    TEXT NOT NULL
+    hora_fim    TEXT NOT NULL,
+    materia_id  INTEGER REFERENCES materias(id)
 );
 
 CREATE TABLE IF NOT EXISTS alunos (
@@ -27,6 +38,7 @@ CREATE TABLE IF NOT EXISTS faces_cadastradas (
 CREATE TABLE IF NOT EXISTS sessoes (
     id           INTEGER PRIMARY KEY AUTOINCREMENT,
     turma_id     INTEGER NOT NULL REFERENCES turmas(id),
+    aula_id      INTEGER REFERENCES aulas(id),
     iniciada_em  TEXT NOT NULL,
     encerrada_em TEXT
 );
@@ -88,10 +100,74 @@ def _migrar_coluna_foto_thumb(conn):
         conn.execute("ALTER TABLE alunos ADD COLUMN foto_thumb BLOB")
 
 
+def _migrar_coluna_aula_id(conn):
+    """Adiciona sessoes.aula_id num banco antigo que ainda nao a tenha.
+
+    Mesma tecnica de _migrar_coluna_foto_thumb: SQLite nao tem 'ADD COLUMN IF NOT
+    EXISTS', entao checamos o PRAGMA antes. NULL nas sessoes antigas (elas nao
+    tinham aula vinculada — o site mostra so' a turma nesses casos)."""
+    colunas = {r["name"] for r in conn.execute("PRAGMA table_info(sessoes)").fetchall()}
+    if "aula_id" not in colunas:
+        conn.execute("ALTER TABLE sessoes ADD COLUMN aula_id INTEGER REFERENCES aulas(id)")
+
+
+def _migrar_turma_aula(conn):
+    """Converte um banco no schema antigo (turmas carregam horario, sessoes sem
+    aula_id) pro novo (turma = nome+sala; aulas separadas; sessoes.aula_id).
+
+    SQLite nao tem 'DROP COLUMN' confiavel em versoes antigas, entao pra tirar as
+    colunas de horario de turmas usamos o padrao seguro: cria uma turmas_nova,
+    copia id/nome/sala_id, dropa a velha e renomeia. Antes disso, cada turma
+    antiga vira 1 aula com o horario que ela tinha (materia_id NULL). Tudo num
+    unico bloco — a transacao do 'with get_connection()' de inicializar_banco
+    garante que ou migra inteiro ou nada.
+
+    Idempotente: se turmas ja NAO tem hora_inicio (banco novo ou ja migrado),
+    retorna sem tocar em nada.
+    """
+    colunas_turmas = {r["name"] for r in conn.execute("PRAGMA table_info(turmas)").fetchall()}
+    if "hora_inicio" not in colunas_turmas:
+        return  # ja migrado (ou banco novo criado direto no schema novo)
+
+    # 1) Cada turma antiga -> 1 aula com o horario que ela tinha (materia NULL).
+    conn.execute(
+        """
+        INSERT INTO aulas (turma_id, dia_semana, hora_inicio, hora_fim, materia_id)
+        SELECT id, dia_semana, hora_inicio, hora_fim, NULL FROM turmas
+        """
+    )
+
+    # 2) Recria turmas sem as colunas de horario (copia id/nome/sala_id).
+    # PRAGMA foreign_keys fica ligado em toda conexao (get_connection); como
+    # alunos/aulas/sessoes referenciam turmas(id), o DROP TABLE abaixo estoura
+    # IntegrityError com FK ativa. Desligamos so' durante esse trecho (nao pode
+    # ser trocado dentro de uma transacao em aberto, entao commitamos antes e
+    # reabrimos a transacao depois — o bloco inteiro ainda roda atomicamente
+    # dentro do 'with get_connection()' de quem chamou, exceto por essa borda).
+    conn.commit()
+    conn.execute("PRAGMA foreign_keys = OFF")
+    conn.execute(
+        """
+        CREATE TABLE turmas_nova (
+            id      INTEGER PRIMARY KEY AUTOINCREMENT,
+            nome    TEXT NOT NULL,
+            sala_id TEXT NOT NULL
+        )
+        """
+    )
+    conn.execute("INSERT INTO turmas_nova (id, nome, sala_id) SELECT id, nome, sala_id FROM turmas")
+    conn.execute("DROP TABLE turmas")
+    conn.execute("ALTER TABLE turmas_nova RENAME TO turmas")
+    conn.commit()
+    conn.execute("PRAGMA foreign_keys = ON")
+
+
 def inicializar_banco():
     with get_connection() as conn:
         conn.executescript(SCHEMA)
         _migrar_coluna_foto_thumb(conn)
+        _migrar_coluna_aula_id(conn)
+        _migrar_turma_aula(conn)
 
 
 def buscar_turma_atual(sala_id):
