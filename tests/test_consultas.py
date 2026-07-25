@@ -21,12 +21,12 @@ from cupcam.persistencia.consultas import buscar_thumb_do_aluno, montar_visao_ad
 
 # --- Helpers de montagem do banco (mesmo estilo de test_insights.py) ----------
 
-def _criar_turma(nome="32TB - Biologia", sala_id="sala_32A", dia_semana=1,
-                 hora_inicio="08:00", hora_fim="09:40"):
+def _criar_turma(nome="32TB - Biologia", sala_id="sala_32A"):
+    """Turma agora e' so' nome + sala — a agenda mora nas aulas (ver _criar_aula)."""
     with banco.get_connection() as conn:
         cursor = conn.execute(
-            "INSERT INTO turmas (nome, sala_id, dia_semana, hora_inicio, hora_fim) VALUES (?, ?, ?, ?, ?)",
-            (nome, sala_id, dia_semana, hora_inicio, hora_fim),
+            "INSERT INTO turmas (nome, sala_id) VALUES (?, ?)",
+            (nome, sala_id),
         )
         return cursor.lastrowid
 
@@ -37,6 +37,17 @@ def _criar_materia(nome):
         return cursor.lastrowid
 
 
+def _criar_aula(turma_id, dia_semana=1, hora_inicio="08:00", hora_fim="09:40", materia_id=None):
+    """Uma faixa da grade da turma. materia_id None = aula sem materia atribuida."""
+    with banco.get_connection() as conn:
+        cursor = conn.execute(
+            "INSERT INTO aulas (turma_id, dia_semana, hora_inicio, hora_fim, materia_id) "
+            "VALUES (?, ?, ?, ?, ?)",
+            (turma_id, dia_semana, hora_inicio, hora_fim, materia_id),
+        )
+        return cursor.lastrowid
+
+
 def _criar_aluno(ra, nome, turma_id):
     with banco.get_connection() as conn:
         conn.execute(
@@ -44,11 +55,16 @@ def _criar_aluno(ra, nome, turma_id):
         )
 
 
-def _criar_sessao(turma_id, iniciada_em="2026-07-10 08:00:00", encerrada_em="2026-07-10 09:40:00"):
+def _criar_sessao(turma_id, iniciada_em="2026-07-10 08:00:00", encerrada_em="2026-07-10 09:40:00",
+                  aula_id=None):
+    """Sessao da turma. aula_id None de proposito no default: e' o caminho manual
+    (professor escolhe a turma na tela de Camera, sem aula agendada) e tambem o
+    estado de uma sessao cuja aula foi excluida depois — os montadores precisam
+    aguentar os dois sem quebrar."""
     with banco.get_connection() as conn:
         cursor = conn.execute(
-            "INSERT INTO sessoes (turma_id, iniciada_em, encerrada_em) VALUES (?, ?, ?)",
-            (turma_id, iniciada_em, encerrada_em),
+            "INSERT INTO sessoes (turma_id, aula_id, iniciada_em, encerrada_em) VALUES (?, ?, ?, ?)",
+            (turma_id, aula_id, iniciada_em, encerrada_em),
         )
         return cursor.lastrowid
 
@@ -79,19 +95,18 @@ def test_listar_turmas_vazio_devolve_lista_vazia(banco_temporario):
 
 
 def test_listar_turmas_devolve_dicts_com_todos_os_campos(banco_temporario):
-    turma_id = _criar_turma(nome="32TB", sala_id="sala_32A", dia_semana=1)
+    turma_id = _criar_turma(nome="32TB", sala_id="sala_32A")
+    # A aula existe pra provar que ela NAO vaza pra listagem de turmas: a turma
+    # agora e' so' identidade (nome + sala), a agenda vem por listar_aulas_da_turma.
+    _criar_aula(turma_id)
 
     turmas = consultas.listar_turmas()
 
     assert len(turmas) == 1
-    turma = turmas[0]
-    assert turma == {
+    assert turmas[0] == {
         "id": turma_id,
         "nome": "32TB",
         "sala_id": "sala_32A",
-        "dia_semana": 1,
-        "hora_inicio": "08:00",
-        "hora_fim": "09:40",
     }
 
 
@@ -343,7 +358,8 @@ def test_montar_aulas_turma_inexistente_devolve_none(banco_temporario):
 
 def test_montar_aulas_com_insights_preenche_card(banco_temporario):
     turma_id = _criar_turma()
-    sessao_id = _criar_sessao(turma_id)  # 2026-07-10 e' uma sexta
+    aula_id = _criar_aula(turma_id, dia_semana=5, hora_inicio="08:00", hora_fim="09:40")
+    sessao_id = _criar_sessao(turma_id, aula_id=aula_id)  # 2026-07-10 e' uma sexta
     _gravar_insight("sala_32A", sessao_id, "resumo_sessao",
                     {"percentuais_medios": {"atento": 0.81, "desatento": 0.19}})
     _gravar_insight("sala_32A", sessao_id, "recomendacao",
@@ -361,6 +377,67 @@ def test_montar_aulas_com_insights_preenche_card(banco_temporario):
     assert card["status"] == "alto"
     assert card["resumo"] == "Engajamento estável ao longo da aula."
     assert card["em_andamento"] is False
+
+
+def test_montar_aulas_da_turma_traz_horario_da_aula(banco_temporario):
+    """Horario e materia do card vem da AULA da sessao, nao mais da turma."""
+    turma_id = _criar_turma()
+    materia_id = _criar_materia("Biologia")
+    aula_id = _criar_aula(turma_id, dia_semana=3, hora_inicio="09:00", hora_fim="09:45",
+                          materia_id=materia_id)
+    sessao_id = _criar_sessao(turma_id, aula_id=aula_id)
+
+    card = consultas.montar_aulas_da_turma(turma_id)["aulas"][0]
+
+    assert card["sessao_id"] == sessao_id
+    assert card["hora_inicio"] == "09:00"
+    assert card["hora_fim"] == "09:45"
+    assert card["materia"] == "Biologia"
+
+
+def test_montar_aulas_da_turma_aula_sem_materia_vem_com_materia_none(banco_temporario):
+    """Aula com materia_id NULL continua no card, so' sem materia — o LEFT JOIN
+    em materias impede que ela desapareca."""
+    turma_id = _criar_turma()
+    aula_id = _criar_aula(turma_id, hora_inicio="10:00", hora_fim="11:40", materia_id=None)
+    _criar_sessao(turma_id, aula_id=aula_id)
+
+    card = consultas.montar_aulas_da_turma(turma_id)["aulas"][0]
+
+    assert card["hora_inicio"] == "10:00"
+    assert card["hora_fim"] == "11:40"
+    assert card["materia"] is None
+
+
+def test_montar_aulas_da_turma_sessao_manual_sem_aula(banco_temporario):
+    """Sessao sem aula_id (camera ligada na mao, ou aula excluida depois) segue
+    aparecendo no card, so' sem horario/materia — LEFT JOIN, nunca INNER."""
+    turma_id = _criar_turma()
+    sessao_id = _criar_sessao(turma_id)  # aula_id NULL
+
+    aulas = consultas.montar_aulas_da_turma(turma_id)["aulas"]
+
+    assert [a["sessao_id"] for a in aulas] == [sessao_id]
+    card = aulas[0]
+    assert card["hora_inicio"] is None
+    assert card["hora_fim"] is None
+    assert card["materia"] is None
+
+
+def test_montar_aulas_da_turma_mistura_sessao_com_e_sem_aula(banco_temporario):
+    """Prova direta de que aula_id NULL nao derruba linha: as DUAS sessoes vem."""
+    turma_id = _criar_turma()
+    aula_id = _criar_aula(turma_id, hora_inicio="08:00", hora_fim="09:40")
+    com_aula = _criar_sessao(turma_id, "2026-07-10 08:00:00", "2026-07-10 09:40:00",
+                             aula_id=aula_id)
+    sem_aula = _criar_sessao(turma_id, "2026-07-11 08:00:00", "2026-07-11 09:40:00")
+
+    aulas = consultas.montar_aulas_da_turma(turma_id)["aulas"]
+
+    # Mais recente primeiro (ordem de listar_sessoes_da_turma).
+    assert [a["sessao_id"] for a in aulas] == [sem_aula, com_aula]
+    assert aulas[0]["hora_inicio"] is None
+    assert aulas[1]["hora_inicio"] == "08:00"
 
 
 def test_montar_aulas_sessao_sem_insight_vem_com_nones(banco_temporario):
@@ -385,6 +462,46 @@ def test_montar_aulas_faixas_de_status(banco_temporario):
     aulas = consultas.montar_aulas_da_turma(turma_id)["aulas"]
 
     assert sorted(a["status"] for a in aulas) == ["alto", "atencao", "moderado"]
+
+
+# --- _buscar_sessao_com_turma -------------------------------------------------
+# Busca de apoio dos montadores. Testada direto porque e' ela que carrega a
+# decisao central desta task: horario/materia vem da AULA da sessao, via LEFT
+# JOIN — INNER JOIN aqui esconderia toda sessao com aula_id NULL.
+
+def test_buscar_sessao_com_turma_traz_contexto_da_aula(banco_temporario):
+    turma_id = _criar_turma(nome="32TB", sala_id="sala_32A")
+    materia_id = _criar_materia("Historia")
+    aula_id = _criar_aula(turma_id, hora_inicio="14:00", hora_fim="15:40",
+                          materia_id=materia_id)
+    sessao_id = _criar_sessao(turma_id, aula_id=aula_id)
+
+    linha = consultas._buscar_sessao_com_turma(sessao_id)
+
+    assert linha["turma_nome"] == "32TB"
+    assert linha["sala_id"] == "sala_32A"
+    assert linha["aula_id"] == aula_id
+    assert linha["hora_inicio"] == "14:00"
+    assert linha["hora_fim"] == "15:40"
+    assert linha["materia_nome"] == "Historia"
+
+
+def test_buscar_sessao_com_turma_sem_aula_traz_nulos_mas_acha_a_sessao(banco_temporario):
+    turma_id = _criar_turma(nome="32TB")
+    sessao_id = _criar_sessao(turma_id)  # aula_id NULL
+
+    linha = consultas._buscar_sessao_com_turma(sessao_id)
+
+    assert linha is not None  # a sessao NAO pode desaparecer
+    assert linha["turma_nome"] == "32TB"
+    assert linha["aula_id"] is None
+    assert linha["hora_inicio"] is None
+    assert linha["hora_fim"] is None
+    assert linha["materia_nome"] is None
+
+
+def test_buscar_sessao_com_turma_inexistente_devolve_none(banco_temporario):
+    assert consultas._buscar_sessao_com_turma(999) is None
 
 
 # --- montar_chamada_da_sessao ------------------------------------------------
@@ -485,6 +602,25 @@ def test_montar_relatorio_calcula_campos_das_leituras(banco_temporario):
     assert relatorio["presenca"]["total"] == 1
 
 
+def test_montar_relatorio_de_sessao_com_aula_continua_completo(banco_temporario):
+    """O relatorio depende de sessao["sala_id"] pra buscar o engajamento; o LEFT
+    JOIN novo em aulas/materias nao pode atrapalhar quando a aula existe."""
+    turma_id = _criar_turma()
+    materia_id = _criar_materia("Biologia")
+    aula_id = _criar_aula(turma_id, hora_inicio="08:00", hora_fim="09:40",
+                          materia_id=materia_id)
+    sessao_id = _criar_sessao(turma_id, aula_id=aula_id)
+    _gravar_engajamento("sala_32A", "2026-07-10 08:00:10", {"atento": 0.9, "desatento": 0.1})
+
+    relatorio = consultas.montar_relatorio_da_sessao(sessao_id)
+
+    assert relatorio["sessao"]["id"] == sessao_id
+    assert relatorio["engajamento_medio_pct"] == 90
+    # Privacidade: nada de RA nos blocos coletivos do relatorio.
+    assert "ra" not in relatorio["presenca"]
+    assert all("ra" not in ponto for ponto in relatorio["linha_do_tempo"])
+
+
 def test_montar_relatorio_traduz_insights_gravados(banco_temporario):
     turma_id = _criar_turma()
     sessao_id = _criar_sessao(turma_id)
@@ -542,11 +678,13 @@ def test_montar_visao_admin_banco_vazio_devolve_listas_vazias_e_totais_zero(banc
     }
 
 
-def test_montar_visao_admin_turmas_com_contagem_de_alunos_e_dia_semana_nome(banco_temporario):
-    turma_a = _criar_turma(nome="32TB - Biologia", sala_id="sala_32A", dia_semana=1,
-                            hora_inicio="08:00", hora_fim="09:40")
-    turma_b = _criar_turma(nome="10A - Matematica", sala_id="sala_10A", dia_semana=5,
-                            hora_inicio="10:00", hora_fim="11:40")
+def test_montar_visao_admin_turmas_com_contagem_de_alunos(banco_temporario):
+    turma_a = _criar_turma(nome="32TB - Biologia", sala_id="sala_32A")
+    turma_b = _criar_turma(nome="10A - Matematica", sala_id="sala_10A")
+    # Aulas de proposito: a visao admin lista TURMAS (identidade), sem agenda —
+    # a grade vem por listar_aulas_da_turma quando o site abre uma turma.
+    _criar_aula(turma_a, dia_semana=1, hora_inicio="08:00", hora_fim="09:40")
+    _criar_aula(turma_b, dia_semana=5, hora_inicio="10:00", hora_fim="11:40")
     _criar_aluno("RA1", "Ana", turma_a)
     _criar_aluno("RA2", "Bruno", turma_a)
     _criar_aluno("RA3", "Carla", turma_b)
@@ -561,17 +699,27 @@ def test_montar_visao_admin_turmas_com_contagem_de_alunos_e_dia_semana_nome(banc
         "id": turma_b,
         "nome": "10A - Matematica",
         "sala_id": "sala_10A",
-        "dia_semana": 5,
-        "dia_semana_nome": "sexta",
-        "hora_inicio": "10:00",
-        "hora_fim": "11:40",
         "total_alunos": 1,
     }
 
     turma_a_visao = resultado["turmas"][1]
     assert turma_a_visao["id"] == turma_a
-    assert turma_a_visao["dia_semana_nome"] == "segunda"
     assert turma_a_visao["total_alunos"] == 2
+
+
+def test_montar_visao_admin_turma_com_duas_aulas_aparece_uma_vez(banco_temporario):
+    """Duas aulas na mesma turma nao podem duplicar a linha da turma nem inflar
+    total_alunos — a visao admin nao junta com aulas de proposito."""
+    turma_id = _criar_turma(nome="Turma Cheia")
+    _criar_aula(turma_id, dia_semana=1, hora_inicio="08:00", hora_fim="09:40")
+    _criar_aula(turma_id, dia_semana=3, hora_inicio="10:00", hora_fim="11:40")
+    _criar_aluno("RA1", "Ana", turma_id)
+
+    resultado = consultas.montar_visao_admin()
+
+    assert len(resultado["turmas"]) == 1
+    assert resultado["turmas"][0]["total_alunos"] == 1
+    assert resultado["totais"]["turmas"] == 1
 
 
 def test_montar_visao_admin_turma_sem_aluno_tem_total_zero(banco_temporario):
@@ -610,7 +758,7 @@ def test_montar_visao_admin_totais_refletem_contagens_gerais(banco_temporario):
 
 def test_visao_marca_tem_reconhecimento_por_aluno(banco_temporario):
     inicializar_banco()
-    tid = cadastrar_turma("T1", "SALA-1", 1, "08:00", "09:00")
+    tid = cadastrar_turma("T1", "SALA-1")
     cadastrar_aluno_por_id("111", "Com", tid, embedding=b"emb", thumb=b"t")
     cadastrar_aluno_por_id("222", "Sem", tid, embedding=None, thumb=None)
     visao = montar_visao_admin()
@@ -647,7 +795,7 @@ def test_buscar_sessao_aberta_devolve_a_em_curso(banco_temporario):
 
 def test_buscar_thumb_devolve_bytes_ou_none(banco_temporario):
     inicializar_banco()
-    tid = cadastrar_turma("T1", "SALA-1", 1, "08:00", "09:00")
+    tid = cadastrar_turma("T1", "SALA-1")
     cadastrar_aluno_por_id("111", "Com", tid, embedding=b"emb", thumb=b"thumbjpeg")
     cadastrar_aluno_por_id("222", "Sem", tid, embedding=None, thumb=None)
     assert buscar_thumb_do_aluno("111") == b"thumbjpeg"

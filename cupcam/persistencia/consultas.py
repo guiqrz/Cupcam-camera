@@ -41,12 +41,14 @@ _FORMATO_TIMESTAMP = "%Y-%m-%d %H:%M:%S"
 def listar_turmas():
     """Todas as turmas cadastradas, ordenadas por nome.
 
-    Devolve uma lista de dicts {id, nome, sala_id, dia_semana, hora_inicio,
-    hora_fim}. Lista vazia se nao ha turma nenhuma (nao e' erro).
+    Devolve uma lista de dicts {id, nome, sala_id}. A turma virou so' IDENTIDADE
+    (nome + sala): a agenda (dia/horario/materia) mora nas aulas agora e sai por
+    listar_aulas_da_turma — nao vem aqui. Lista vazia se nao ha turma nenhuma
+    (nao e' erro).
     """
     with get_connection() as conn:
         linhas = conn.execute(
-            "SELECT id, nome, sala_id, dia_semana, hora_inicio, hora_fim FROM turmas ORDER BY nome"
+            "SELECT id, nome, sala_id FROM turmas ORDER BY nome"
         ).fetchall()
     return [dict(linha) for linha in linhas]
 
@@ -312,19 +314,64 @@ def _buscar_turma(turma_id):
 
 
 def _buscar_sessao_com_turma(sessao_id):
-    """Sessao + contexto da turma (nome, sala, horarios). None se nao existir."""
+    """Sessao + contexto da turma (nome, sala) e da AULA vinculada (horario,
+    materia), quando ha uma. None so' se a sessao nao existir.
+
+    O horario NAO vem mais da turma (ela perdeu as colunas de agenda) — vem da
+    aula que a sessao registrou em sessoes.aula_id.
+
+    Os dois JOINs de aula/materia sao LEFT de proposito, e isso e' obrigatorio:
+    - aula_id NULL e' estado NORMAL, nao erro. Acontece quando o professor liga a
+      camera na mao e escolhe a turma sem ter aula agendada rodando, e tambem
+      quando uma aula e' excluida depois (deletar_aula solta o aula_id das sessoes
+      antigas em vez de apagar chamada/engajamento).
+    - materia_id da aula tambem e' opcional (aula sem materia atribuida).
+    Com INNER JOIN, essas sessoes REAIS sumiriam dos relatorios em silencio. Com
+    LEFT, a sessao aparece e hora_inicio/hora_fim/materia_nome vem None — o site
+    cai no fallback "so' a turma".
+    """
     with get_connection() as conn:
         return conn.execute(
             """
-            SELECT s.id, s.turma_id, s.iniciada_em, s.encerrada_em,
+            SELECT s.id, s.turma_id, s.aula_id, s.iniciada_em, s.encerrada_em,
                    t.nome AS turma_nome, t.sala_id AS sala_id,
-                   t.hora_inicio AS hora_inicio, t.hora_fim AS hora_fim
+                   a.dia_semana AS dia_semana,
+                   a.hora_inicio AS hora_inicio, a.hora_fim AS hora_fim,
+                   a.materia_id AS materia_id, m.nome AS materia_nome
             FROM sessoes s
             JOIN turmas t ON t.id = s.turma_id
+            LEFT JOIN aulas a ON a.id = s.aula_id
+            LEFT JOIN materias m ON m.id = a.materia_id
             WHERE s.id = ?
             """,
             (sessao_id,),
         ).fetchone()
+
+
+def _listar_sessoes_com_aula(turma_id):
+    """Sessoes da turma (mais recente primeiro) ja com horario/materia da AULA.
+
+    Igual a listar_sessoes_da_turma, mas trazendo o contexto da aula vinculada —
+    evita uma consulta por sessao no montador de "Minhas Aulas". Os JOINs em
+    aulas/materias sao LEFT pelo mesmo motivo de _buscar_sessao_com_turma: sessao
+    com aula_id NULL (camera ligada na mao, ou aula excluida depois) e aula sem
+    materia sao estados normais, e um INNER JOIN as sumiria da tela do professor
+    em silencio.
+    """
+    with get_connection() as conn:
+        return conn.execute(
+            """
+            SELECT s.id, s.iniciada_em, s.encerrada_em,
+                   a.hora_inicio AS hora_inicio, a.hora_fim AS hora_fim,
+                   m.nome AS materia_nome
+            FROM sessoes s
+            LEFT JOIN aulas a ON a.id = s.aula_id
+            LEFT JOIN materias m ON m.id = a.materia_id
+            WHERE s.turma_id = ?
+            ORDER BY s.iniciada_em DESC
+            """,
+            (turma_id,),
+        ).fetchall()
 
 
 def _fim_da_sessao(sessao):
@@ -397,13 +444,16 @@ def montar_aulas_da_turma(turma_id):
     em_andamento. Sessao sem insight (em curso, ou sem leitura de engajamento)
     vem com engajamento_pct/status/resumo em None — o site mostra "sem dados";
     nao inventamos zero (zero significaria "turma 100% desatenta").
+
+    hora_inicio/hora_fim/materia vem da AULA que a sessao registrou, nao da turma
+    (que nao tem mais horario). Vem None numa sessao sem aula vinculada.
     """
     turma = _buscar_turma(turma_id)
     if turma is None:
         return None
 
     aulas = []
-    for sessao in listar_sessoes_da_turma(turma_id):
+    for sessao in _listar_sessoes_com_aula(turma_id):
         insights = buscar_insights_da_sessao(sessao["id"])
         resumo_sessao = insights.get("resumo_sessao")
         recomendacao = insights.get("recomendacao")
@@ -419,9 +469,12 @@ def montar_aulas_da_turma(turma_id):
             {
                 "sessao_id": sessao["id"],
                 "data": inicio.strftime("%Y-%m-%d"),
+                # dia_semana e' o dia REAL em que a sessao rodou (strftime de
+                # iniciada_em), nao o dia agendado da aula — continua como era.
                 "dia_semana": DIAS_SEMANA[int(inicio.strftime("%w"))],
-                "hora_inicio": turma["hora_inicio"],
-                "hora_fim": turma["hora_fim"],
+                "hora_inicio": sessao["hora_inicio"],
+                "hora_fim": sessao["hora_fim"],
+                "materia": sessao["materia_nome"],
                 "engajamento_pct": engajamento_pct,
                 "status": _status_engajamento(engajamento_pct),
                 "resumo": recomendacao["recomendacoes"][0] if recomendacao else None,
@@ -601,8 +654,11 @@ def montar_estatisticas_da_turma(turma_id):
 def montar_visao_admin():
     """Tela "Administracao": todas as turmas + todos os alunos numa requisicao so'.
 
-    turmas vem com total_alunos (COUNT via LEFT JOIN, pra turma sem aluno nenhum
-    aparecer com 0 em vez de sumir) e dia_semana_nome traduzido por DIAS_SEMANA;
+    turmas vem {id, nome, sala_id, total_alunos} — total_alunos por COUNT via
+    LEFT JOIN, pra turma sem aluno nenhum aparecer com 0 em vez de sumir. A agenda
+    NAO vem aqui: a turma perdeu dia/horario nesta feature e uma turma tem N aulas,
+    entao juntar com aulas duplicaria a linha da turma e inflaria o COUNT de alunos.
+    O site pede a grade de uma turma por listar_aulas_da_turma quando precisa.
     alunos vem achatado (todas as turmas juntas) com turma_id pro site agrupar
     como quiser. Ambas as listas ordenadas por nome. Banco vazio nao e' erro:
     devolve listas vazias e totais 0.
@@ -613,9 +669,6 @@ def montar_visao_admin():
             SELECT t.id AS id,
                    t.nome AS nome,
                    t.sala_id AS sala_id,
-                   t.dia_semana AS dia_semana,
-                   t.hora_inicio AS hora_inicio,
-                   t.hora_fim AS hora_fim,
                    COUNT(a.ra) AS total_alunos
             FROM turmas t
             LEFT JOIN alunos a ON a.turma_id = t.id
@@ -635,11 +688,9 @@ def montar_visao_admin():
             """
         ).fetchall()
 
-    turmas = []
-    for linha in linhas_turmas:
-        turma = dict(linha)
-        turma["dia_semana_nome"] = DIAS_SEMANA[turma["dia_semana"]]
-        turmas.append(turma)
+    # Sem traducao de dia_semana aqui: quem tem dia da semana agora e' a aula, e
+    # listar_aulas_da_turma ja devolve dia_semana_nome pronto.
+    turmas = [dict(linha) for linha in linhas_turmas]
 
     alunos = []
     for linha in linhas_alunos:
