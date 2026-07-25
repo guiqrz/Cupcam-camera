@@ -199,16 +199,33 @@ def inicializar_banco():
         _migrar_turma_aula(conn)
 
 
-def buscar_turma_atual(sala_id):
-    """Cruza sala + dia da semana + horario atual pra achar a turma ativa agora."""
+def buscar_aula_atual(sala_id):
+    """Cruza sala + dia + horario atual pra achar a AULA em curso agora.
+
+    Substitui buscar_turma_atual: a agenda vive nas aulas agora. Junta aulas +
+    turmas (a sala e' da turma) + materias (nome, opcional). Devolve a Row com a
+    aula e o contexto da turma/materia, ou None se nao ha aula agendada pra esta
+    sala/horario. O main usa turma_id pra abrir a sessao e grava aula_id nela.
+    """
     with get_connection() as conn:
         return conn.execute(
             """
-            SELECT * FROM turmas
-            WHERE sala_id = ?
-              AND dia_semana = CAST(strftime('%w', 'now', 'localtime') AS INTEGER)
-              AND hora_inicio <= strftime('%H:%M', 'now', 'localtime')
-              AND hora_fim    >  strftime('%H:%M', 'now', 'localtime')
+            SELECT a.id AS aula_id,
+                   a.turma_id AS turma_id,
+                   t.nome AS turma_nome,
+                   t.sala_id AS sala_id,
+                   a.dia_semana AS dia_semana,
+                   a.hora_inicio AS hora_inicio,
+                   a.hora_fim AS hora_fim,
+                   a.materia_id AS materia_id,
+                   m.nome AS materia_nome
+            FROM aulas a
+            JOIN turmas t ON t.id = a.turma_id
+            LEFT JOIN materias m ON m.id = a.materia_id
+            WHERE t.sala_id = ?
+              AND a.dia_semana = CAST(strftime('%w', 'now', 'localtime') AS INTEGER)
+              AND a.hora_inicio <= strftime('%H:%M', 'now', 'localtime')
+              AND a.hora_fim    >  strftime('%H:%M', 'now', 'localtime')
             LIMIT 1
             """,
             (sala_id,),
@@ -219,8 +236,9 @@ def buscar_turma_por_id(turma_id):
     """Busca uma turma pelo id, ou None se nao existe.
 
     Serve a selecao manual de turma (o professor escolhe qual turma iniciar
-    pela tela de Camera, pra apresentar). Devolve a mesma Row de buscar_turma_atual
-    pra o main.py tratar os dois caminhos igual (usa turma["id"]/turma["nome"]).
+    pela tela de Camera, pra apresentar). Devolve a Row da turma (id/nome/sala_id);
+    o caminho automatico usa buscar_aula_atual, que devolve as colunas da AULA mais
+    o contexto da turma — quem chama trata as duas formas (ver main.py).
     """
     with get_connection() as conn:
         return conn.execute(
@@ -229,16 +247,21 @@ def buscar_turma_por_id(turma_id):
         ).fetchone()
 
 
-def iniciar_sessao(turma_id):
+def iniciar_sessao(turma_id, aula_id=None):
     """Cria a sessao e ja marca todos os alunos da turma como ausentes por padrao.
 
     Assim, quem nunca for detectado durante a aula fica com presente=0 explicito
     (faltou) em vez de simplesmente nao ter linha nenhuma na chamada.
+
+    aula_id (opcional): a aula em curso quando a captura ligou automatico. Fica
+    NULL na selecao manual sem aula agendada — a sessao vale pela turma escolhida,
+    so' nao carrega materia/horario de uma aula especifica.
     """
     with get_connection() as conn:
         cursor = conn.execute(
-            "INSERT INTO sessoes (turma_id, iniciada_em) VALUES (?, datetime('now', 'localtime'))",
-            (turma_id,),
+            "INSERT INTO sessoes (turma_id, aula_id, iniciada_em) "
+            "VALUES (?, ?, datetime('now', 'localtime'))",
+            (turma_id, aula_id),
         )
         sessao_id = cursor.lastrowid
 

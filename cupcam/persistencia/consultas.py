@@ -62,6 +62,35 @@ def listar_materias():
     return [dict(linha) for linha in linhas]
 
 
+def listar_aulas_da_turma(turma_id):
+    """Aulas da turma, ordenadas por dia e horario.
+
+    Devolve lista de dicts {id, turma_id, dia_semana, dia_semana_nome,
+    hora_inicio, hora_fim, materia_id, materia_nome}. O LEFT JOIN em materias e'
+    de proposito: aula sem materia atribuida (materia_id NULL) continua na lista,
+    so' com materia_nome None — um INNER JOIN a esconderia. dia_semana_nome vem
+    traduzido por DIAS_SEMANA pro site nao precisar do mapa. Lista vazia se a
+    turma nao tem aula (nao e' erro).
+    """
+    with get_connection() as conn:
+        linhas = conn.execute(
+            """
+            SELECT a.id, a.turma_id, a.dia_semana, a.hora_inicio, a.hora_fim,
+                   a.materia_id, m.nome AS materia_nome
+            FROM aulas a LEFT JOIN materias m ON m.id = a.materia_id
+            WHERE a.turma_id = ?
+            ORDER BY a.dia_semana, a.hora_inicio
+            """,
+            (turma_id,),
+        ).fetchall()
+    aulas = []
+    for linha in linhas:
+        aula = dict(linha)
+        aula["dia_semana_nome"] = DIAS_SEMANA[aula["dia_semana"]]
+        aulas.append(aula)
+    return aulas
+
+
 def listar_alunos_da_turma(turma_id):
     """Alunos de uma turma, ordenados por nome.
 

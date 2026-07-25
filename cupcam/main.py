@@ -14,7 +14,7 @@ from cupcam.capture.camera import Camera
 from cupcam.comunicacao.mqtt import CupcamMQTT
 from cupcam.gestao.entrada import processar_entrada
 from cupcam.persistencia.banco import (
-    buscar_turma_atual,
+    buscar_aula_atual,
     buscar_turma_por_id,
     encerrar_sessao,
     inicializar_banco,
@@ -181,7 +181,23 @@ def main():
         # turma escolhida a mao (CUPCAM_TURMA_ID no ambiente — a tela de Camera
         # deixa o professor escolher, util pra apresentar), essa escolha vence.
         # Turma escolhida que nao existe cai no automatico (nao trava a captura).
-        turma_atual = _turma_escolhida() or buscar_turma_atual(SALA_ID)
+        # ADAPTACAO MINIMA DA TASK 3 (a Task 4 reescreve este trecho de verdade):
+        # buscar_turma_atual saiu do banco.py, quem acha a agenda agora e'
+        # buscar_aula_atual — mas ela devolve as colunas da AULA (aula_id,
+        # turma_id, turma_nome), e o resto desta funcao le turma_atual["id"] /
+        # ["nome"] / ["sala_id"]. Traduzimos a Row da aula pro formato que o codigo
+        # daqui pra baixo ja espera, em vez de mexer nas ~8 leituras espalhadas.
+        # A Task 4 e' que vai usar aula_id de verdade (gravar na sessao, materia
+        # no painel); aqui so' mantemos o comportamento atual funcionando.
+        turma_atual = _turma_escolhida()
+        if turma_atual is None:
+            aula_atual = buscar_aula_atual(SALA_ID)
+            if aula_atual is not None:
+                turma_atual = {
+                    "id": aula_atual["turma_id"],
+                    "nome": aula_atual["turma_nome"],
+                    "sala_id": aula_atual["sala_id"],
+                }
 
         # Sala efetiva da captura: a da turma ativa (quando ha uma), senao a fixa
         # do config. Importa porque o engajamento e' gravado por sala e os
