@@ -358,7 +358,7 @@ def test_montar_aulas_turma_inexistente_devolve_none(banco_temporario):
 
 def test_montar_aulas_com_insights_preenche_card(banco_temporario):
     turma_id = _criar_turma()
-    aula_id = _criar_aula(turma_id, dia_semana=5, hora_inicio="08:00", hora_fim="09:40")
+    aula_id = _criar_aula(turma_id, dia_semana=2, hora_inicio="08:00", hora_fim="09:40")
     sessao_id = _criar_sessao(turma_id, aula_id=aula_id)  # 2026-07-10 e' uma sexta
     _gravar_insight("sala_32A", sessao_id, "resumo_sessao",
                     {"percentuais_medios": {"atento": 0.81, "desatento": 0.19}})
@@ -560,6 +560,31 @@ def test_montar_chamada_comparativo_exclui_a_propria_sessao(banco_temporario):
     assert comparativo["media_historica_pct"] == 100.0
 
 
+def test_montar_chamada_sessao_expoe_horario_e_materia_do_bloco_sessao(banco_temporario):
+    """O bloco "sessao" do card de Chamada usa o mesmo vocabulario de "Minhas
+    Aulas" (hora_inicio/hora_fim/materia). Com aula vinculada, os tres campos
+    trazem o valor real; sem aula (aula_id NULL), as tres chaves continuam
+    presentes e valem None — nunca desaparecem do dict."""
+    turma_id = _criar_turma()
+    materia_id = _criar_materia("Biologia")
+    aula_id = _criar_aula(turma_id, hora_inicio="08:00", hora_fim="09:40", materia_id=materia_id)
+    com_aula = _criar_sessao(turma_id, aula_id=aula_id)
+    sem_aula = _criar_sessao(turma_id, "2026-07-11 08:00:00", "2026-07-11 09:40:00")
+
+    bloco_com_aula = consultas.montar_chamada_da_sessao(com_aula)["sessao"]
+    assert bloco_com_aula["hora_inicio"] == "08:00"
+    assert bloco_com_aula["hora_fim"] == "09:40"
+    assert bloco_com_aula["materia"] == "Biologia"
+
+    bloco_sem_aula = consultas.montar_chamada_da_sessao(sem_aula)["sessao"]
+    assert "hora_inicio" in bloco_sem_aula
+    assert bloco_sem_aula["hora_inicio"] is None
+    assert "hora_fim" in bloco_sem_aula
+    assert bloco_sem_aula["hora_fim"] is None
+    assert "materia" in bloco_sem_aula
+    assert bloco_sem_aula["materia"] is None
+
+
 # --- montar_relatorio_da_sessao ----------------------------------------------
 
 def test_montar_relatorio_sessao_inexistente_devolve_none(banco_temporario):
@@ -643,6 +668,31 @@ def test_montar_relatorio_traduz_insights_gravados(banco_temporario):
     }]
     # menos desatencao que o historico (0.2 < 0.3) = engajamento melhorou +10
     assert relatorio["variacao_vs_historico_pct"] == 10
+
+
+def test_montar_relatorio_expoe_horario_e_materia_do_bloco_sessao(banco_temporario):
+    """Mesmo vocabulario da tela de Chamada e do card de "Minhas Aulas"
+    (hora_inicio/hora_fim/materia) dentro do bloco "sessao" do Relatorio. Com
+    aula vinculada os tres campos vem preenchidos; sem aula (aula_id NULL) as
+    tres chaves continuam existindo no dict, valendo None."""
+    turma_id = _criar_turma()
+    materia_id = _criar_materia("Historia")
+    aula_id = _criar_aula(turma_id, hora_inicio="14:00", hora_fim="15:40", materia_id=materia_id)
+    com_aula = _criar_sessao(turma_id, aula_id=aula_id)
+    sem_aula = _criar_sessao(turma_id, "2026-07-11 08:00:00", "2026-07-11 09:40:00")
+
+    bloco_com_aula = consultas.montar_relatorio_da_sessao(com_aula)["sessao"]
+    assert bloco_com_aula["hora_inicio"] == "14:00"
+    assert bloco_com_aula["hora_fim"] == "15:40"
+    assert bloco_com_aula["materia"] == "Historia"
+
+    bloco_sem_aula = consultas.montar_relatorio_da_sessao(sem_aula)["sessao"]
+    assert "hora_inicio" in bloco_sem_aula
+    assert bloco_sem_aula["hora_inicio"] is None
+    assert "hora_fim" in bloco_sem_aula
+    assert bloco_sem_aula["hora_fim"] is None
+    assert "materia" in bloco_sem_aula
+    assert bloco_sem_aula["materia"] is None
 
 
 # --- montar_estatisticas_da_turma --------------------------------------------

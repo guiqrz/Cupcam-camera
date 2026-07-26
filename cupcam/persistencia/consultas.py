@@ -335,9 +335,8 @@ def _buscar_sessao_com_turma(sessao_id):
             """
             SELECT s.id, s.turma_id, s.aula_id, s.iniciada_em, s.encerrada_em,
                    t.nome AS turma_nome, t.sala_id AS sala_id,
-                   a.dia_semana AS dia_semana,
                    a.hora_inicio AS hora_inicio, a.hora_fim AS hora_fim,
-                   a.materia_id AS materia_id, m.nome AS materia_nome
+                   m.nome AS materia_nome
             FROM sessoes s
             JOIN turmas t ON t.id = s.turma_id
             LEFT JOIN aulas a ON a.id = s.aula_id
@@ -516,6 +515,13 @@ def montar_chamada_da_sessao(sessao_id):
         "sessao": {
             "id": sessao["id"],
             "turma": sessao["turma_nome"],
+            # Horario e materia da AULA da sessao — mesmas chaves do card de
+            # "Minhas Aulas" (hora_inicio/hora_fim/materia), pro site ter um
+            # vocabulario so'. As tres chaves SEMPRE existem: vem None quando a
+            # sessao nao tem aula (camera ligada na mao, ou aula excluida depois).
+            "hora_inicio": sessao["hora_inicio"],
+            "hora_fim": sessao["hora_fim"],
+            "materia": sessao["materia_nome"],
             "iniciada_em": sessao["iniciada_em"],
             "encerrada_em": sessao["encerrada_em"],
         },
@@ -599,6 +605,12 @@ def montar_relatorio_da_sessao(sessao_id):
         "sessao": {
             "id": sessao["id"],
             "turma": sessao["turma_nome"],
+            # Mesmas chaves do card de "Minhas Aulas" e da tela de chamada
+            # (hora_inicio/hora_fim/materia) — um vocabulario so' pro site. As
+            # tres SEMPRE existem, com None quando a sessao nao tem aula.
+            "hora_inicio": sessao["hora_inicio"],
+            "hora_fim": sessao["hora_fim"],
+            "materia": sessao["materia_nome"],
             "iniciada_em": sessao["iniciada_em"],
             "encerrada_em": sessao["encerrada_em"],
             "em_andamento": sessao["encerrada_em"] is None,
