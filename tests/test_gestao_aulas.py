@@ -29,6 +29,56 @@ def test_cadastrar_aula_normaliza_horario_sem_zero(banco_temporario):
     assert linha["hora_fim"] == "09:45"
 
 
+def test_cadastrar_aula_minuto_de_um_digito_e_erro(banco_temporario):
+    """"9:5" tem que ser REJEITADO, nao virar "09:05" calado.
+
+    strptime aceita minuto de um digito, entao quem quis dizer 9:50 e errou o
+    zero recebia uma aula as 09:05 sem aviso nenhum — 45 minutos antes do que
+    pediu. Hora de um digito ("9:00") segue valida: e' o formato do banco antigo
+    e normalizar era o objetivo.
+    """
+    tid = _turma()
+    with pytest.raises(ValueError, match="hora_inicio"):
+        aulas.cadastrar_aula(tid, 3, "9:5", "10:00")
+    with pytest.raises(ValueError, match="hora_fim"):
+        aulas.cadastrar_aula(tid, 3, "09:00", "10:0")
+
+
+def test_cadastrar_aula_aceita_horario_com_espaco_em_volta(banco_temporario):
+    """Espaco em volta e' tolerado, igual cadastrar_turma e cadastrar_materia.
+
+    Antes era o unico dos tres irmaos que rejeitava — inconsistencia sem motivo.
+    """
+    tid = _turma()
+    aid = aulas.cadastrar_aula(tid, 3, " 09:00 ", "09:45 ")
+    with get_connection() as conn:
+        linha = conn.execute("SELECT hora_inicio, hora_fim FROM aulas WHERE id = ?", (aid,)).fetchone()
+    assert linha["hora_inicio"] == "09:00"
+    assert linha["hora_fim"] == "09:45"
+
+
+def test_cadastrar_aula_hora_inexistente_no_relogio_e_erro(banco_temporario):
+    """Passa pelo regex de formato mas nao existe: 25h, 75min."""
+    tid = _turma()
+    with pytest.raises(ValueError):
+        aulas.cadastrar_aula(tid, 3, "25:00", "26:00")
+    with pytest.raises(ValueError):
+        aulas.cadastrar_aula(tid, 3, "09:75", "10:00")
+
+
+def test_cadastrar_aula_dia_semana_booleano_e_erro(banco_temporario):
+    """dia_semana=True nao pode virar segunda-feira.
+
+    bool e' subclasse de int em Python, entao 'True in DIAS_SEMANA' casa com o
+    dia 1 e a aula era cadastrada como segunda, calada.
+    """
+    tid = _turma()
+    with pytest.raises(ValueError, match="dia da semana"):
+        aulas.cadastrar_aula(tid, True, "09:00", "09:45")
+    with pytest.raises(ValueError, match="dia da semana"):
+        aulas.cadastrar_aula(tid, False, "09:00", "09:45")
+
+
 def test_cadastrar_aula_fim_antes_do_inicio_e_erro(banco_temporario):
     tid = _turma()
     with pytest.raises(ValueError):

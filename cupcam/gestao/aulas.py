@@ -1,7 +1,13 @@
 import datetime
+import re
 
 from cupcam.gestao.turmas import DIAS_SEMANA
 from cupcam.persistencia.banco import get_connection, inicializar_banco
+
+# Hora pode ter 1 ou 2 digitos ('9:00' e' o formato do banco antigo, e
+# normalizar era justamente o objetivo); MINUTO tem que ter 2, senao "9:5"
+# passaria como 09:05 sem ninguem notar.
+_FORMATO_HORA = re.compile(r"\d{1,2}:\d{2}")
 
 
 class ConflitoDeHorario(ValueError):
@@ -25,10 +31,22 @@ def _validar_hora(valor, campo):
     horarios como texto: "9:00" nunca casaria com o "09:05" do strftime — bug
     real ja visto com turmas em 11/07/2026. strptime aceita digito unico; o
     strftime na saida garante o zero a esquerda.
+
+    O regex antes do strptime existe pra pegar MINUTO de um digito, que o
+    strptime aceita calado: "9:5" viraria "09:05" em silencio, e quem digitou
+    querendo 9:50 nunca saberia. Hora com um digito ("9:00") segue aceita — e'
+    o formato que o banco antigo tem e normalizar era o objetivo. O .strip()
+    acompanha cadastrar_turma/cadastrar_materia, que ja toleram espaco em volta.
     """
+    if not isinstance(valor, str):
+        raise ValueError(f"{campo} deve estar no formato HH:MM (24h), recebido: {valor!r}")
+    valor = valor.strip()
+    if not _FORMATO_HORA.fullmatch(valor):
+        raise ValueError(f"{campo} deve estar no formato HH:MM (24h), recebido: {valor!r}")
     try:
         return datetime.datetime.strptime(valor, "%H:%M").strftime("%H:%M")
-    except (ValueError, TypeError):
+    except ValueError:
+        # Passou pelo regex mas nao existe no relogio ("25:00", "10:75").
         raise ValueError(f"{campo} deve estar no formato HH:MM (24h), recebido: {valor!r}")
 
 
@@ -40,7 +58,10 @@ def _validar_campos_aula(dia_semana, hora_inicio, hora_fim):
     cruzando a meia-noite — impossivel no contexto escolar e invisivel pra busca
     textual de horario).
     """
-    if dia_semana not in DIAS_SEMANA:
+    # type() em vez de isinstance(): bool e' subclasse de int em Python, entao
+    # isinstance(True, int) e' True e 'True in DIAS_SEMANA' casaria com o dia 1,
+    # cadastrando aula de segunda-feira pra quem mandou dia_semana=true.
+    if type(dia_semana) is not int or dia_semana not in DIAS_SEMANA:
         raise ValueError("dia da semana deve ser um numero de 0 (domingo) a 6 (sabado)")
     hora_inicio = _validar_hora(hora_inicio, "hora_inicio")
     hora_fim = _validar_hora(hora_fim, "hora_fim")
