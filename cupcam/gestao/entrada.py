@@ -63,10 +63,12 @@ def _processar_cadastrar_turma(pasta_entrada):
     for caminho in sorted((pasta_entrada / "cadastrar_turma").glob("*.json")):
         try:
             dados = json.loads(caminho.read_text(encoding="utf-8"))
-            turma_id = cadastrar_turma(
-                dados["nome"], dados["sala_id"], int(dados["dia_semana"]),
-                dados["hora_inicio"], dados["hora_fim"],
-            )
+            # A turma virou so' identidade (nome + sala): dia/hora sairam dela e
+            # viraram AULAS. Um .json antigo que ainda traga dia_semana/hora_*
+            # continua sendo aceito — os campos extras sao simplesmente
+            # ignorados, entao a fila de quem ja tinha arquivo pronto nao quebra
+            # (a grade de aulas e' montada pela tela Coordenacao do site).
+            turma_id = cadastrar_turma(dados["nome"], dados["sala_id"])
             _registrar_sucesso(caminho, f"turma '{dados['nome']}' cadastrada (id={turma_id})", pasta_entrada)
         except Exception as erro:
             # Excecao generica de proposito: uma falha inesperada num arquivo (ex.:

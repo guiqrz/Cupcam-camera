@@ -38,8 +38,8 @@ class _AppFalso:
 def _criar_turma(nome="32TB - Biologia", sala_id="sala_32A"):
     with banco.get_connection() as conn:
         cursor = conn.execute(
-            "INSERT INTO turmas (nome, sala_id, dia_semana, hora_inicio, hora_fim) VALUES (?, ?, ?, ?, ?)",
-            (nome, sala_id, 1, "08:00", "09:40"),
+            "INSERT INTO turmas (nome, sala_id) VALUES (?, ?)",
+            (nome, sala_id),
         )
         return cursor.lastrowid
 
@@ -76,13 +76,36 @@ def test_cadastrar_turma_via_entrada_sucesso(pasta_entrada, banco_temporario):
     assert (pasta_entrada / "processados" / "cadastrar_turma__turma1.json").exists()
 
 
-def test_cadastrar_turma_via_entrada_erro_vai_pra_pasta_de_erros(pasta_entrada, banco_temporario):
+def test_cadastrar_turma_via_entrada_ignora_campos_de_horario_antigos(pasta_entrada, banco_temporario):
+    """`.json` no formato antigo (com dia/hora) ainda cadastra a turma.
+
+    Dia e horario viraram AULA nesta feature; os campos extras sao ignorados em
+    vez de virar erro, pra nao quebrar arquivo ja pronto na fila de quem usa a
+    pasta entrada/.
+    """
     processar_entrada()
 
     dados = {
-        "nome": "Turma invalida", "sala_id": "sala_32A",
-        "dia_semana": 9, "hora_inicio": "08:00", "hora_fim": "09:40",  # dia_semana invalido
+        "nome": "Turma Antiga", "sala_id": "sala_32A",
+        "dia_semana": 1, "hora_inicio": "08:00", "hora_fim": "09:40",
     }
+    arquivo = pasta_entrada / "cadastrar_turma" / "turma_antiga.json"
+    arquivo.write_text(json.dumps(dados), encoding="utf-8")
+
+    processar_entrada()
+
+    with banco.get_connection() as conn:
+        turma = conn.execute("SELECT * FROM turmas WHERE nome = ?", ("Turma Antiga",)).fetchone()
+    assert turma is not None
+    assert turma["sala_id"] == "sala_32A"
+
+
+def test_cadastrar_turma_via_entrada_erro_vai_pra_pasta_de_erros(pasta_entrada, banco_temporario):
+    processar_entrada()
+
+    # Sala vazia: a turma so' valida nome/sala agora (dia/hora viraram aula, e
+    # um dia_semana invalido no .json nem chega mais na validacao — e' ignorado).
+    dados = {"nome": "Turma invalida", "sala_id": "   "}
     arquivo = pasta_entrada / "cadastrar_turma" / "turma_ruim.json"
     arquivo.write_text(json.dumps(dados), encoding="utf-8")
 

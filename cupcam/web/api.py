@@ -28,6 +28,8 @@ from pydantic import BaseModel
 from starlette.formparsers import MultiPartParser
 
 from cupcam.config import API_KEY
+from cupcam.gestao import aulas as gestao_aulas
+from cupcam.gestao import materias as gestao_materias
 from cupcam.gestao import turmas as gestao_turmas
 from cupcam.gestao.alunos import (
     HistoricoExistente,
@@ -38,7 +40,9 @@ from cupcam.gestao.alunos import (
     gerar_thumbnail_de_bytes,
     mudar_turma_por_id,
 )
-from cupcam.gestao.turmas import ConflitoDeHorario, TurmaComAlunos
+from cupcam.gestao.aulas import ConflitoDeHorario
+from cupcam.gestao.materias import MateriaEmUso
+from cupcam.gestao.turmas import TurmaComAlunos
 from cupcam.persistencia import banco, consultas
 from cupcam.web import camera_control
 from cupcam.web.camera_control import CameraJaRodando
@@ -200,13 +204,25 @@ class ConfirmacaoPresenca(BaseModel):
 
 
 class NovaTurma(BaseModel):
-    """Corpo do POST de criacao de turma pela tela Administracao."""
+    """Corpo de POST/PUT de turma — so' nome + sala (a agenda vive nas aulas)."""
 
     nome: str
     sala_id: str
+
+
+class NovaMateria(BaseModel):
+    """Corpo de POST/PUT de materia pela secao Materias da tela Coordenacao."""
+
+    nome: str
+
+
+class NovaAula(BaseModel):
+    """Corpo de POST/PUT de aula. materia_id opcional (aula sem materia)."""
+
     dia_semana: int
     hora_inicio: str
     hora_fim: str
+    materia_id: int | None = None
 
 
 class MudancaTurma(BaseModel):
@@ -292,22 +308,15 @@ def visao_admin():
 
 @app.post("/admin/turmas", status_code=201)
 def criar_turma(corpo: NovaTurma):
-    """Cadastra uma turma nova pela tela Administracao.
+    """Cadastra uma turma nova pela tela Administracao (so' nome + sala).
 
-    Conflito de sala+dia+horario sobreposto vira 409 com {"nome"} da turma que ja
-    ocupa o intervalo. Outro erro de validacao de negocio (dia da semana, formato
-    de hora, fim antes do inicio) vira 422 com o motivo no detail — corpo
-    malformado o FastAPI ja barra sozinho antes de chegar aqui.
-
-    Ordem dos excepts e' critica: ConflitoDeHorario e' subclasse de ValueError —
-    precisa vir ANTES do except ValueError generico pra virar 409, nao 422.
+    A turma nao tem mais horario: a agenda mora nas aulas (POST
+    /admin/turmas/{id}/aulas), e o conflito de sala/dia/horario e' checado la'.
+    Aqui so' resta a validacao de negocio de nome/sala vazios -> 422 com o
+    motivo no detail; corpo malformado o FastAPI ja barra sozinho antes.
     """
     try:
-        turma_id = gestao_turmas.cadastrar_turma(
-            corpo.nome, corpo.sala_id, corpo.dia_semana, corpo.hora_inicio, corpo.hora_fim
-        )
-    except ConflitoDeHorario as erro:
-        raise HTTPException(status_code=409, detail={"nome": erro.nome_conflitante})
+        turma_id = gestao_turmas.cadastrar_turma(corpo.nome, corpo.sala_id)
     except ValueError as erro:
         raise HTTPException(status_code=422, detail=str(erro))
     return {"id": turma_id}
@@ -471,21 +480,16 @@ def foto_do_aluno(ra: str):
 
 @app.put("/admin/turmas/{id_turma}")
 def editar_turma_rota(id_turma: int, corpo: NovaTurma):
-    """Edita todos os campos de uma turma pela tela Administracao.
+    """Edita nome e sala de uma turma pela tela Administracao.
 
-    Conflito de sala+dia+horario sobreposto -> 409; turma inexistente -> 404;
-    outra validacao (dia, hora, fim antes do inicio) -> 422.
+    Turma inexistente -> 404; nome/sala vazios -> 422. Horario nao passa mais
+    por aqui (mudou pra PUT /admin/aulas/{id}), entao esta rota nao tem 409.
 
-    editar_turma levanta ValueError tanto pra turma inexistente quanto pra
-    validacao de horario — distingue pela mensagem ("nao cadastrada" -> 404).
-    ConflitoDeHorario (subclasse de ValueError) vem ANTES no except pra virar 409.
+    editar_turma levanta ValueError tanto pra turma inexistente quanto pra campo
+    vazio — distingue pela mensagem ("nao cadastrada" -> 404).
     """
     try:
-        gestao_turmas.editar_turma(
-            id_turma, corpo.nome, corpo.sala_id, corpo.dia_semana, corpo.hora_inicio, corpo.hora_fim
-        )
-    except ConflitoDeHorario as erro:
-        raise HTTPException(status_code=409, detail={"nome": erro.nome_conflitante})
+        gestao_turmas.editar_turma(id_turma, corpo.nome, corpo.sala_id)
     except ValueError as erro:
         if "nao cadastrada" in str(erro):
             raise HTTPException(status_code=404, detail=str(erro))
@@ -511,6 +515,135 @@ def excluir_turma_rota(id_turma: int):
     except ValueError as erro:
         raise HTTPException(status_code=404, detail=str(erro))
     return {"id": id_turma, "nome": nome}
+
+
+# --- Rotas /admin/materias/* ---------------------------------------------------
+
+
+@app.get("/admin/materias")
+def listar_materias_rota():
+    """Todas as materias pra tela Coordenacao (secao Materias).
+
+    Leitura vem de consultas.py (SELECT mora la'), nao do gestao/ — a escrita
+    e' que mora no gestao/materias.py.
+    """
+    return consultas.listar_materias()
+
+
+@app.post("/admin/materias", status_code=201)
+def criar_materia(corpo: NovaMateria):
+    """Cadastra uma materia nova. Nome vazio ou duplicado -> 422."""
+    try:
+        id_materia = gestao_materias.cadastrar_materia(corpo.nome)
+    except ValueError as erro:
+        raise HTTPException(status_code=422, detail=str(erro))
+    return {"id": id_materia}
+
+
+@app.put("/admin/materias/{id_materia}")
+def editar_materia_rota(id_materia: int, corpo: NovaMateria):
+    """Renomeia uma materia. Materia inexistente -> 404; nome vazio/duplicado -> 422.
+
+    editar_materia levanta ValueError nos dois casos — distingue pela mensagem
+    ("nao cadastrada" -> 404), mesmo padrao de editar_turma_rota.
+    """
+    try:
+        gestao_materias.editar_materia(id_materia, corpo.nome)
+    except ValueError as erro:
+        if "nao cadastrada" in str(erro):
+            raise HTTPException(status_code=404, detail=str(erro))
+        raise HTTPException(status_code=422, detail=str(erro))
+    return {"id": id_materia}
+
+
+@app.delete("/admin/materias/{id_materia}")
+def excluir_materia(id_materia: int):
+    """Exclui uma materia. 409 se ela estiver em uso por alguma aula.
+
+    Ordem dos excepts e' critica: MateriaEmUso e' subclasse de ValueError —
+    precisa vir ANTES do except generico pra virar 409, nao 404.
+    """
+    try:
+        nome = gestao_materias.deletar_materia(id_materia)
+    except MateriaEmUso as erro:
+        raise HTTPException(
+            status_code=409, detail={"nome": erro.nome, "total_aulas": erro.total}
+        )
+    except ValueError as erro:
+        raise HTTPException(status_code=404, detail=str(erro))
+    return {"id": id_materia, "nome": nome}
+
+
+# --- Rotas de aulas (grade da turma) -------------------------------------------
+
+
+@app.get("/admin/turmas/{id_turma}/aulas")
+def listar_aulas_rota(id_turma: int):
+    """Aulas (grade) de uma turma pra tela Coordenacao.
+
+    Turma sem aula devolve lista vazia (nao e' 404): a turma pode existir sem
+    grade montada ainda.
+    """
+    return consultas.listar_aulas_da_turma(id_turma)
+
+
+@app.post("/admin/turmas/{id_turma}/aulas", status_code=201)
+def criar_aula(id_turma: int, corpo: NovaAula):
+    """Cria uma aula na turma. Conflito de sala/dia -> 409; validacao -> 422;
+    turma/materia inexistente -> 422 (mensagem no detail).
+
+    Ordem dos excepts e' critica: ConflitoDeHorario e' subclasse de ValueError —
+    precisa vir ANTES do except generico pra virar 409, nao 422.
+    """
+    try:
+        aula_id = gestao_aulas.cadastrar_aula(
+            id_turma, corpo.dia_semana, corpo.hora_inicio, corpo.hora_fim, corpo.materia_id
+        )
+    except ConflitoDeHorario as erro:
+        raise HTTPException(status_code=409, detail={"nome": erro.nome_conflitante})
+    except ValueError as erro:
+        raise HTTPException(status_code=422, detail=str(erro))
+    return {"id": aula_id}
+
+
+@app.put("/admin/aulas/{id_aula}")
+def editar_aula_rota(id_aula: int, corpo: NovaAula):
+    """Substitui dia/horario/materia de uma aula. Conflito -> 409; aula
+    inexistente -> 404; validacao (dia, hora, materia inexistente) -> 422.
+
+    ATENCAO — PUT aqui e' SUBSTITUICAO TOTAL do recurso, nao merge parcial:
+    materia_id OMITIDO no corpo cai no default None do model NovaAula e LIMPA a
+    materia da aula. Quem edita so' o horario pela tela precisa REENVIAR o
+    materia_id atual junto, senao a aula fica sem materia. Comportamento
+    intencional (decisao de 25/07/2026) e coberto por teste
+    (test_editar_aula_sem_materia_id_limpa_a_materia) — se um dia virar merge
+    parcial, e' mudanca de contrato com o front, nao correcao de bug.
+    """
+    try:
+        gestao_aulas.editar_aula(
+            id_aula, corpo.dia_semana, corpo.hora_inicio, corpo.hora_fim, corpo.materia_id
+        )
+    except ConflitoDeHorario as erro:
+        raise HTTPException(status_code=409, detail={"nome": erro.nome_conflitante})
+    except ValueError as erro:
+        if "aula id" in str(erro) and "nao cadastrada" in str(erro):
+            raise HTTPException(status_code=404, detail=str(erro))
+        raise HTTPException(status_code=422, detail=str(erro))
+    return {"id": id_aula}
+
+
+@app.delete("/admin/aulas/{id_aula}")
+def excluir_aula(id_aula: int):
+    """Exclui uma aula da grade. Aula inexistente -> 404.
+
+    Sessoes que rodaram nessa aula NAO sao apagadas — so' perdem o vinculo
+    (aula_id vira NULL, ver gestao/aulas.py). Chamada e engajamento continuam.
+    """
+    try:
+        gestao_aulas.deletar_aula(id_aula)
+    except ValueError as erro:
+        raise HTTPException(status_code=404, detail=str(erro))
+    return {"id": id_aula}
 
 
 # --- Rotas /camera/* -----------------------------------------------------------

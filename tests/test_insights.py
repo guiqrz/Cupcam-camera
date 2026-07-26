@@ -15,11 +15,17 @@ import cupcam.persistencia.banco as banco
 
 # --- Helpers de montagem do banco --------------------------------------------
 
-def _criar_turma(nome="32TB - Biologia", sala_id="sala_32A", dia_semana=1):
+def _criar_turma(nome="32TB - Biologia", sala_id="sala_32A"):
+    """Turma e' so' identidade agora (nome + sala) — a agenda vive em `aulas`.
+
+    O dia da semana das faltas NAO vem da turma: presenca_padrao deriva ele do
+    strftime('%w', sessoes.iniciada_em) (ver analytics/insights.py), entao os
+    testes de faltas_por_dia_semana continuam valendo sem dia na turma.
+    """
     with banco.get_connection() as conn:
         cursor = conn.execute(
-            "INSERT INTO turmas (nome, sala_id, dia_semana, hora_inicio, hora_fim) VALUES (?, ?, ?, ?, ?)",
-            (nome, sala_id, dia_semana, "08:00", "09:40"),
+            "INSERT INTO turmas (nome, sala_id) VALUES (?, ?)",
+            (nome, sala_id),
         )
         return cursor.lastrowid
 
@@ -222,7 +228,7 @@ def test_desatencao_media_alta_recomenda_variar_formato(banco_temporario):
 
 def test_presenca_padrao_calcula_frequencia_e_faltas_por_dia(banco_temporario):
     # Turma na segunda (dia_semana=1). Duas sessoes na segunda e uma na terca.
-    turma_id = _criar_turma(dia_semana=1)
+    turma_id = _criar_turma()
     _criar_aluno("32TB-01", "Ana", turma_id)
 
     # 2026-07-06 e' segunda; 2026-07-07 e' terca; 2026-07-13 e' segunda.
@@ -248,7 +254,7 @@ def test_presenca_padrao_calcula_frequencia_e_faltas_por_dia(banco_temporario):
 
 
 def test_presenca_padrao_aluno_sem_falta_nao_tem_dia_no_dict(banco_temporario):
-    turma_id = _criar_turma(dia_semana=1)
+    turma_id = _criar_turma()
     _criar_aluno("32TB-01", "Ana", turma_id)
     s1 = _criar_sessao(turma_id, "2026-07-06 08:00:00", "2026-07-06 09:00:00")
     _marcar_chamada(s1, "32TB-01", presente=1)
