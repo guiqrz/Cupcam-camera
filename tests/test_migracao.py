@@ -5,10 +5,13 @@ import pytest
 import cupcam.persistencia.banco as banco
 
 
-def _montar_schema_antigo(caminho):
+def _montar_schema_antigo(caminho, hora_inicio="09:00", hora_fim="09:45"):
     """Cria um banco no schema PRE-migracao: turmas carregam horario, sessoes
     nao tem aula_id, e nao existem as tabelas materias/aulas. E' o estado real
-    do cupcam.db do usuario antes desta feature."""
+    do cupcam.db do usuario antes desta feature.
+
+    hora_inicio/hora_fim sao parametros pra dar pra testar horario gravado sem
+    zero a' esquerda ('9:00'), que existe em banco anterior a 11/07/2026."""
     conn = sqlite3.connect(caminho)
     conn.executescript(
         """
@@ -35,7 +38,8 @@ def _montar_schema_antigo(caminho):
     )
     conn.execute(
         "INSERT INTO turmas (id, nome, sala_id, dia_semana, hora_inicio, hora_fim) "
-        "VALUES (1, '32TB', 'sala_32A', 3, '09:00', '09:45')"
+        "VALUES (1, '32TB', 'sala_32A', 3, ?, ?)",
+        (hora_inicio, hora_fim),
     )
     conn.execute("INSERT INTO alunos (ra, nome, turma_id) VALUES ('12AB-01', 'Ana', 1)")
     conn.execute(
@@ -72,6 +76,41 @@ def test_migracao_converte_turma_antiga_em_turma_mais_aula(monkeypatch, tmp_path
         # sessoes ganhou aula_id (NULL na sessao antiga)
         colunas_sessoes = {r["name"] for r in conn.execute("PRAGMA table_info(sessoes)")}
         assert "aula_id" in colunas_sessoes
+
+
+def test_migracao_normaliza_horario_sem_zero_a_esquerda(monkeypatch, tmp_path):
+    """Horario gravado como '9:00' num banco antigo tem que virar '09:00' na aula.
+
+    Horario e' TEXT comparado como STRING no SQL: '9:00' <= '09:05' e' False, entao
+    uma aula com '9:00' fica INVISIVEL pra buscar_aula_atual e a chamada automatica
+    nunca liga naquela turma — em silencio, sem erro nenhum. E' o mesmo bug que a
+    Fase 8 corrigiu no cadastro de turma (11/07/2026); a migracao copiava o texto
+    cru com SQL puro, entao reabria o vetor por outra porta.
+    """
+    caminho = tmp_path / "antigo.db"
+    _montar_schema_antigo(caminho, hora_inicio="9:00", hora_fim="10:30")
+    monkeypatch.setattr(banco, "DB_PATH", str(caminho))
+
+    banco.inicializar_banco()
+
+    with banco.get_connection() as conn:
+        aula = conn.execute("SELECT * FROM aulas WHERE turma_id = 1").fetchone()
+    assert aula["hora_inicio"] == "09:00"
+    assert aula["hora_fim"] == "10:30"
+
+    # Prova a CONSEQUENCIA, nao so' a forma da string: a mesma comparacao que
+    # buscar_aula_atual faz (banco.py:258-259, hora_inicio <= agora < hora_fim,
+    # comparadas como TEXT) tem que achar a aula as 09:05. Reproduzida aqui com
+    # horario fixo porque buscar_aula_atual le a hora do strftime('now') do
+    # proprio SQLite — chamar a funcao de verdade so' passaria entre 09:00 e
+    # 10:30 de uma quarta-feira.
+    with banco.get_connection() as conn:
+        encontrada = conn.execute(
+            "SELECT turma_id FROM aulas WHERE hora_inicio <= ? AND hora_fim > ?",
+            ("09:05", "09:05"),
+        ).fetchone()
+    assert encontrada is not None, "aula invisivel pra busca por horario (o bug do '9:00')"
+    assert encontrada["turma_id"] == 1
 
 
 def test_migracao_e_idempotente(monkeypatch, tmp_path):

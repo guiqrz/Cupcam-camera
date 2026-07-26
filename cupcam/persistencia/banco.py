@@ -111,6 +111,26 @@ def _migrar_coluna_aula_id(conn):
         conn.execute("ALTER TABLE sessoes ADD COLUMN aula_id INTEGER REFERENCES aulas(id)")
 
 
+# Normaliza 'H:MM' -> 'HH:MM' em SQL puro, pra migracao copiar horario antigo ja'
+# arrumado. O printf('%02d:%02d') poe o zero a' esquerda que faltava; o substr/
+# instr parte a string no ':' e o CAST joga fora zero a mais ou espaco em volta.
+#
+# Por que em SQL e nao chamando _validar_hora do gestao/aulas.py (a fonte unica da
+# verdade pra horario digitado): a dependencia do projeto e' gestao -> persistencia,
+# nunca o contrario. Importar gestao aqui inverteria as camadas e criaria import
+# circular (aulas.py importa deste modulo). Como aqui e' copia de dado que JA' foi
+# validado quando entrou, normalizar a forma basta — nao ha' entrada nova pra
+# rejeitar.
+#
+# Nao valida: hora impossivel ('25:00') passa. Ela nao existe no banco antigo,
+# porque cadastrar_turma valida desde 11/07/2026 (Fase 8).
+_SQL_HORA_NORMALIZADA = (
+    "printf('%02d:%02d',"
+    " CAST(substr({coluna}, 1, instr({coluna}, ':') - 1) AS INTEGER),"
+    " CAST(substr({coluna}, instr({coluna}, ':') + 1) AS INTEGER))"
+)
+
+
 def _migrar_turma_aula(conn):
     """Converte um banco no schema antigo (turmas carregam horario, sessoes sem
     aula_id) pro novo (turma = nome+sala; aulas separadas; sessoes.aula_id).
@@ -118,7 +138,8 @@ def _migrar_turma_aula(conn):
     SQLite nao tem 'DROP COLUMN' confiavel em versoes antigas, entao pra tirar as
     colunas de horario de turmas usamos o padrao seguro: cria uma turmas_nova,
     copia id/nome/sala_id, dropa a velha e renomeia. Antes disso, cada turma
-    antiga vira 1 aula com o horario que ela tinha (materia_id NULL).
+    antiga vira 1 aula com o horario que ela tinha (materia_id NULL), com o
+    horario normalizado pra 'HH:MM' na copia (ver _SQL_HORA_NORMALIZADA).
 
     Atomicidade — a garantia real: quem da' a atomicidade aqui e' o BEGIN/COMMIT
     EXPLICITO abaixo, NAO o 'with get_connection()' de inicializar_banco. Motivo:
@@ -157,10 +178,20 @@ def _migrar_turma_aula(conn):
         conn.execute("DROP TABLE IF EXISTS turmas_nova")
 
         # 1) Cada turma antiga -> 1 aula com o horario que ela tinha (materia NULL).
+        # O horario e' NORMALIZADO na copia (ver _SQL_HORA_NORMALIZADA): banco
+        # antigo pode ter '9:00' gravado como texto, e horario aqui e' comparado
+        # como STRING no SQL — '9:00' <= '09:05' e' False, entao a aula ficaria
+        # invisivel pra buscar_aula_atual e a chamada automatica nunca ligaria
+        # naquela turma, em silencio.
         conn.execute(
-            """
+            f"""
             INSERT INTO aulas (turma_id, dia_semana, hora_inicio, hora_fim, materia_id)
-            SELECT id, dia_semana, hora_inicio, hora_fim, NULL FROM turmas
+            SELECT id,
+                   dia_semana,
+                   {_SQL_HORA_NORMALIZADA.format(coluna="hora_inicio")},
+                   {_SQL_HORA_NORMALIZADA.format(coluna="hora_fim")},
+                   NULL
+            FROM turmas
             """
         )
 
@@ -226,6 +257,11 @@ def buscar_aula_atual(sala_id):
               AND a.dia_semana = CAST(strftime('%w', 'now', 'localtime') AS INTEGER)
               AND a.hora_inicio <= strftime('%H:%M', 'now', 'localtime')
               AND a.hora_fim    >  strftime('%H:%M', 'now', 'localtime')
+            -- Duas aulas na mesma sala/dia/horario nao passam por cadastrar_aula
+            -- (_conflito_de_horario bloqueia), mas dado editado na mao no banco
+            -- faria o LIMIT 1 escolher uma linha diferente a cada consulta. Com
+            -- o ORDER BY a escolha e' sempre a mesma.
+            ORDER BY a.hora_inicio, a.id
             LIMIT 1
             """,
             (sala_id,),
