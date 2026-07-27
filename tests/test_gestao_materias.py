@@ -89,3 +89,76 @@ def test_deletar_materia_em_uso_e_bloqueada(banco_temporario):
         )
     with pytest.raises(materias.MateriaEmUso):
         materias.deletar_materia(id_materia)
+
+
+# --- cor da materia ----------------------------------------------------------
+
+
+def _cor_gravada(id_materia):
+    with get_connection() as conn:
+        return conn.execute(
+            "SELECT cor FROM materias WHERE id = ?", (id_materia,)
+        ).fetchone()["cor"]
+
+
+def test_cadastrar_materia_sem_cor_grava_null(banco_temporario):
+    id_materia = materias.cadastrar_materia("Biologia")
+    assert _cor_gravada(id_materia) is None
+
+
+def test_cadastrar_materia_com_cor(banco_temporario):
+    id_materia = materias.cadastrar_materia("Biologia", "verde")
+    assert _cor_gravada(id_materia) == "verde"
+
+
+def test_cadastrar_materia_cor_vazia_vira_null(banco_temporario):
+    # O <select> do site manda "" na opcao "Sem cor" — nao pode virar '' no banco.
+    id_materia = materias.cadastrar_materia("Biologia", "")
+    assert _cor_gravada(id_materia) is None
+
+
+def test_cadastrar_materia_cor_normaliza_caixa(banco_temporario):
+    id_materia = materias.cadastrar_materia("Biologia", "  AZUL  ")
+    assert _cor_gravada(id_materia) == "azul"
+
+
+def test_cadastrar_materia_cor_fora_da_paleta_e_erro(banco_temporario):
+    # Cor livre nao entra: o site nao saberia pintar, e abriria porta pra CSS
+    # arbitrario numa tela que renderiza esse valor.
+    with pytest.raises(ValueError):
+        materias.cadastrar_materia("Biologia", "#ff0000")
+
+
+def test_cadastrar_materia_cor_invalida_nao_cadastra_a_materia(banco_temporario):
+    with pytest.raises(ValueError):
+        materias.cadastrar_materia("Biologia", "dourado")
+    with get_connection() as conn:
+        assert conn.execute("SELECT COUNT(*) AS n FROM materias").fetchone()["n"] == 0
+
+
+def test_editar_materia_define_a_cor(banco_temporario):
+    id_materia = materias.cadastrar_materia("Biologia")
+    materias.editar_materia(id_materia, "Biologia", "roxo")
+    assert _cor_gravada(id_materia) == "roxo"
+
+
+def test_editar_materia_troca_a_cor(banco_temporario):
+    id_materia = materias.cadastrar_materia("Biologia", "azul")
+    materias.editar_materia(id_materia, "Biologia", "rosa")
+    assert _cor_gravada(id_materia) == "rosa"
+
+
+def test_editar_materia_sem_cor_limpa_a_cor(banco_temporario):
+    # Substituicao TOTAL, igual ao PUT de aula: omitir a cor APAGA a cor. Se
+    # este teste passar a falhar, o contrato mudou e o site precisa saber.
+    id_materia = materias.cadastrar_materia("Biologia", "azul")
+    materias.editar_materia(id_materia, "Biologia")
+    assert _cor_gravada(id_materia) is None
+
+
+def test_editar_materia_cor_invalida_e_erro(banco_temporario):
+    id_materia = materias.cadastrar_materia("Biologia", "azul")
+    with pytest.raises(ValueError):
+        materias.editar_materia(id_materia, "Biologia", "turquesa")
+    # A cor anterior sobrevive: a validacao roda antes de qualquer UPDATE.
+    assert _cor_gravada(id_materia) == "azul"

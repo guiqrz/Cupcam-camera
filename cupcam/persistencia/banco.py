@@ -10,9 +10,13 @@ CREATE TABLE IF NOT EXISTS turmas (
     sala_id     TEXT NOT NULL
 );
 
+-- `cor` e' opcional (NULL = materia sem cor, mostrada sem grifo na grade) e
+-- puramente visual: guarda o ID de uma paleta fixa definida no site, nunca um
+-- valor CSS livre. Nenhuma logica de visao/chamada/insights le esta coluna.
 CREATE TABLE IF NOT EXISTS materias (
     id   INTEGER PRIMARY KEY AUTOINCREMENT,
-    nome TEXT NOT NULL
+    nome TEXT NOT NULL,
+    cor  TEXT
 );
 
 CREATE TABLE IF NOT EXISTS aulas (
@@ -109,6 +113,21 @@ def _migrar_coluna_aula_id(conn):
     colunas = {r["name"] for r in conn.execute("PRAGMA table_info(sessoes)").fetchall()}
     if "aula_id" not in colunas:
         conn.execute("ALTER TABLE sessoes ADD COLUMN aula_id INTEGER REFERENCES aulas(id)")
+
+
+def _migrar_coluna_cor_materia(conn):
+    """Adiciona materias.cor num banco que ainda nao a tenha.
+
+    Mesma tecnica das outras duas: PRAGMA antes, porque SQLite nao tem 'ADD
+    COLUMN IF NOT EXISTS'. NULL nas materias ja cadastradas — cor e' opcional e
+    a tela mostra a materia sem grifo nesse caso, entao nao ha valor default
+    pra inventar (escolher uma cor no lugar do usuario seria pior que nenhuma).
+
+    A cor e' so' apresentacao: o sistema de visao, a chamada e os insights nao
+    leem esta coluna."""
+    colunas = {r["name"] for r in conn.execute("PRAGMA table_info(materias)").fetchall()}
+    if "cor" not in colunas:
+        conn.execute("ALTER TABLE materias ADD COLUMN cor TEXT")
 
 
 # Normaliza 'H:MM' -> 'HH:MM' em SQL puro, pra migracao copiar horario antigo ja'
@@ -227,6 +246,7 @@ def inicializar_banco():
         conn.executescript(SCHEMA)
         _migrar_coluna_foto_thumb(conn)
         _migrar_coluna_aula_id(conn)
+        _migrar_coluna_cor_materia(conn)
         _migrar_turma_aula(conn)
 
 
