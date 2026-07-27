@@ -720,6 +720,13 @@ def montar_visao_admin():
     }
 
 
+def aluno_existe(ra):
+    """Diz se o RA esta cadastrado. Consulta barata pra rota decidir 404 antes de
+    trabalho caro (gerar embedding custa ~0.3-0.5s de insightface)."""
+    with get_connection() as conn:
+        return conn.execute("SELECT 1 FROM alunos WHERE ra = ?", (ra,)).fetchone() is not None
+
+
 def buscar_thumb_do_aluno(ra):
     """Devolve os bytes da miniatura do aluno, ou None se ele nao existe ou nao tem foto."""
     with get_connection() as conn:
