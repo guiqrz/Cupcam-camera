@@ -407,3 +407,44 @@ def test_editar_aluno_inexistente_levanta_valueerror(banco_temporario):
     inicializar_banco()
     with pytest.raises(ValueError):
         editar_aluno("999", "X", 1, acao_foto="manter")
+
+
+def test_editar_aluno_acao_foto_invalida_levanta_valueerror(banco_temporario):
+    """acao_foto fora do conjunto conhecido nao pode virar "manter" em silencio: um typo
+    numa remocao de biometria retornaria sucesso com a foto intacta."""
+    inicializar_banco()
+    t1 = cadastrar_turma("T1", "SALA-1", 1, "08:00", "09:00")
+    cadastrar_aluno_por_id("556", "Edu", t1, embedding=b"emb", thumb=b"thumb")
+
+    with pytest.raises(ValueError, match="acao_foto"):
+        editar_aluno("556", "Edu", t1, acao_foto="remove")
+
+    assert _thumb("556") == b"thumb"
+
+
+def test_cadastrar_aluno_por_id_recadastro_sem_foto_preserva_thumb(banco_temporario):
+    """Recadastrar um RA que ja existe SEM mandar foto nao pode apagar a miniatura ja
+    gravada. O INSERT OR REPLACE substitui a linha inteira, entao passar thumb=None
+    zerava a coluna silenciosamente — atinge o fluxo diario da pasta entrada/."""
+    inicializar_banco()
+    t1 = cadastrar_turma("T1", "SALA-1", 1, "08:00", "09:00")
+    cadastrar_aluno_por_id("557", "Edu", t1, embedding=b"emb", thumb=b"thumbvelha")
+
+    cadastrar_aluno_por_id("557", "Eduardo", t1)
+
+    with get_connection() as conn:
+        aluno = conn.execute("SELECT nome FROM alunos WHERE ra = ?", ("557",)).fetchone()
+    assert aluno["nome"] == "Eduardo"
+    assert _thumb("557") == b"thumbvelha"
+
+
+def test_cadastrar_aluno_recadastro_preserva_thumb(banco_temporario):
+    """Mesmo caso pelo caminho por nome de turma (tools/ e pasta entrada/), que passa
+    thumb=None fixo."""
+    inicializar_banco()
+    t1 = cadastrar_turma("T1", "SALA-1", 1, "08:00", "09:00")
+    cadastrar_aluno_por_id("558", "Edu", t1, embedding=b"emb", thumb=b"thumbvelha")
+
+    cadastrar_aluno("558", "Eduardo", "T1", b"embedding-novo")
+
+    assert _thumb("558") == b"thumbvelha"

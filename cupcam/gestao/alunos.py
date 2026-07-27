@@ -136,7 +136,7 @@ def _cadastrar_aluno_com_turma_id(conn, ra, nome, turma_id, embedding, thumb):
     """
     existente = conn.execute(
         """
-        SELECT alunos.turma_id, turmas.nome AS turma_nome
+        SELECT alunos.turma_id, alunos.foto_thumb, turmas.nome AS turma_nome
         FROM alunos JOIN turmas ON turmas.id = alunos.turma_id
         WHERE alunos.ra = ?
         """,
@@ -145,6 +145,12 @@ def _cadastrar_aluno_com_turma_id(conn, ra, nome, turma_id, embedding, thumb):
     turma_anterior = None
     if existente is not None and existente["turma_id"] != turma_id:
         turma_anterior = existente["turma_nome"]
+
+    # INSERT OR REPLACE troca a LINHA inteira, entao thumb=None (recadastro sem foto nova)
+    # apagaria a miniatura ja gravada. Sem foto nova, a existente e' preservada; pra
+    # remover de proposito existe editar_aluno(acao_foto="remover").
+    if thumb is None and existente is not None:
+        thumb = existente["foto_thumb"]
 
     conn.execute(
         "INSERT OR REPLACE INTO alunos (ra, nome, turma_id, foto_thumb) VALUES (?, ?, ?, ?)",
@@ -220,6 +226,12 @@ def editar_aluno(ra, nome, turma_id, embedding=None, thumb=None, acao_foto="mant
                 (ra, embedding),
             )
             conn.execute("UPDATE alunos SET foto_thumb = ? WHERE ra = ?", (thumb, ra))
+        elif acao_foto != "manter":
+            # Sem este ramo um typo ("remove") caia fora do if/elif e virava "manter":
+            # a chamada retornava sucesso com a biometria intacta, em silencio.
+            raise ValueError(
+                f"acao_foto invalida: {acao_foto!r}. Use 'manter', 'remover' ou 'nova'."
+            )
 
     return nome
 

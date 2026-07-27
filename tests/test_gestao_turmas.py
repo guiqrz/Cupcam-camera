@@ -5,6 +5,7 @@ from cupcam.gestao.alunos import cadastrar_aluno_por_id
 from cupcam.gestao.turmas import (
     ConflitoDeHorario,
     TurmaComAlunos,
+    TurmaComHistorico,
     cadastrar_turma,
     deletar_turma,
     editar_turma,
@@ -140,3 +141,22 @@ def test_deletar_turma_inexistente_levanta_valueerror(banco_temporario):
     banco.inicializar_banco()
     with pytest.raises(ValueError, match="nao cadastrada"):
         deletar_turma(999)
+
+
+def test_deletar_turma_com_sessoes_bloqueia(banco_temporario):
+    """Turma vazia de alunos mas COM aula ja gravada nao pode ser excluida: sessoes.turma_id
+    tem FK e o banco roda com foreign_keys=ON, entao o DELETE estouraria IntegrityError cru
+    (500 na API). A checagem tem que vir antes, virando erro de dominio como TurmaComAlunos."""
+    tid = cadastrar_turma("A", "SALA-1", 1, "08:00", "10:00")
+    with banco.get_connection() as conn:
+        conn.execute(
+            "INSERT INTO sessoes (turma_id, iniciada_em) VALUES (?, ?)",
+            (tid, "2026-07-23T08:00:00"),
+        )
+
+    with pytest.raises(TurmaComHistorico) as info:
+        deletar_turma(tid)
+
+    assert info.value.total == 1 and info.value.nome == "A"
+    with banco.get_connection() as conn:
+        assert conn.execute("SELECT 1 FROM turmas WHERE id = ?", (tid,)).fetchone() is not None
