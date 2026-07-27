@@ -244,3 +244,69 @@ def test_banco_novo_ja_nasce_no_schema_novo(banco_temporario):
         assert {"materias", "aulas"} <= tabelas
         colunas_sessoes = {r["name"] for r in conn.execute("PRAGMA table_info(sessoes)")}
         assert "aula_id" in colunas_sessoes
+
+
+# --- materias.cor -------------------------------------------------------------
+
+
+def _montar_materias_sem_cor(caminho):
+    """Cria um banco no schema ATUAL, porem com materias ainda sem a coluna
+    `cor`. E' o estado do cupcam.db do usuario antes desta feature: turma ja
+    separada de aula, materias existindo, mas sem cor nenhuma."""
+    conn = sqlite3.connect(caminho)
+    conn.executescript(
+        """
+        CREATE TABLE turmas (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            nome TEXT NOT NULL,
+            sala_id TEXT NOT NULL
+        );
+        CREATE TABLE materias (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            nome TEXT NOT NULL
+        );
+        CREATE TABLE aulas (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            turma_id INTEGER NOT NULL REFERENCES turmas(id),
+            dia_semana INTEGER NOT NULL,
+            hora_inicio TEXT NOT NULL,
+            hora_fim TEXT NOT NULL,
+            materia_id INTEGER REFERENCES materias(id)
+        );
+        """
+    )
+    conn.execute("INSERT INTO materias (id, nome) VALUES (1, 'Biologia')")
+    conn.commit()
+    conn.close()
+
+
+def test_migracao_adiciona_cor_em_materias_sem_a_coluna(monkeypatch, tmp_path):
+    caminho = tmp_path / "sem_cor.db"
+    _montar_materias_sem_cor(caminho)
+    monkeypatch.setattr(banco, "DB_PATH", str(caminho))
+
+    banco.inicializar_banco()
+
+    with banco.get_connection() as conn:
+        colunas = {r["name"] for r in conn.execute("PRAGMA table_info(materias)")}
+        assert "cor" in colunas
+        # A materia que ja existia sobrevive, sem cor.
+        linha = conn.execute("SELECT nome, cor FROM materias WHERE id = 1").fetchone()
+        assert linha["nome"] == "Biologia"
+        assert linha["cor"] is None
+
+
+def test_migracao_de_cor_e_idempotente(monkeypatch, tmp_path):
+    caminho = tmp_path / "sem_cor.db"
+    _montar_materias_sem_cor(caminho)
+    monkeypatch.setattr(banco, "DB_PATH", str(caminho))
+
+    banco.inicializar_banco()
+    with banco.get_connection() as conn:
+        conn.execute("UPDATE materias SET cor = 'azul' WHERE id = 1")
+
+    # Segunda chamada nao pode reexecutar o ALTER (erro) nem zerar a cor gravada.
+    banco.inicializar_banco()
+
+    with banco.get_connection() as conn:
+        assert conn.execute("SELECT cor FROM materias WHERE id = 1").fetchone()["cor"] == "azul"

@@ -56,11 +56,12 @@ def listar_turmas():
 def listar_materias():
     """Todas as materias cadastradas, ordenadas por nome.
 
-    Devolve uma lista de dicts {id, nome}. Lista vazia se nao ha materia
-    nenhuma (nao e' erro).
+    Devolve uma lista de dicts {id, nome, cor}. `cor` e' None quando a materia
+    nao tem cor definida (a tela a mostra sem grifo). Lista vazia se nao ha
+    materia nenhuma (nao e' erro).
     """
     with get_connection() as conn:
-        linhas = conn.execute("SELECT id, nome FROM materias ORDER BY nome").fetchall()
+        linhas = conn.execute("SELECT id, nome, cor FROM materias ORDER BY nome").fetchall()
     return [dict(linha) for linha in linhas]
 
 
@@ -68,9 +69,11 @@ def listar_aulas_da_turma(turma_id):
     """Aulas da turma, ordenadas por dia e horario.
 
     Devolve lista de dicts {id, turma_id, dia_semana, dia_semana_nome,
-    hora_inicio, hora_fim, materia_id, materia_nome}. O LEFT JOIN em materias e'
-    de proposito: aula sem materia atribuida (materia_id NULL) continua na lista,
-    so' com materia_nome None — um INNER JOIN a esconderia. dia_semana_nome vem
+    hora_inicio, hora_fim, materia_id, materia_nome, materia_cor}. O LEFT JOIN
+    em materias e' de proposito: aula sem materia atribuida (materia_id NULL)
+    continua na lista, so' com materia_nome/materia_cor None — um INNER JOIN a
+    esconderia. materia_cor tambem e' None quando a materia existe mas nao tem
+    cor definida: os dois casos aparecem sem grifo na grade. dia_semana_nome vem
     traduzido por DIAS_SEMANA pro site nao precisar do mapa. Lista vazia se a
     turma nao tem aula (nao e' erro).
     """
@@ -78,7 +81,7 @@ def listar_aulas_da_turma(turma_id):
         linhas = conn.execute(
             """
             SELECT a.id, a.turma_id, a.dia_semana, a.hora_inicio, a.hora_fim,
-                   a.materia_id, m.nome AS materia_nome
+                   a.materia_id, m.nome AS materia_nome, m.cor AS materia_cor
             FROM aulas a LEFT JOIN materias m ON m.id = a.materia_id
             WHERE a.turma_id = ?
             ORDER BY a.dia_semana, a.hora_inicio

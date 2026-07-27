@@ -211,9 +211,15 @@ class NovaTurma(BaseModel):
 
 
 class NovaMateria(BaseModel):
-    """Corpo de POST/PUT de materia pela secao Materias da tela Coordenacao."""
+    """Corpo de POST/PUT de materia pela secao Materias da tela Coordenacao.
+
+    `cor` e' opcional e vale um dos ids de CORES_MATERIA (gestao/materias.py);
+    None ou "" = materia sem cor. ATENCAO no PUT: e' substituicao total, entao
+    omitir `cor` LIMPA a cor da materia — o site reenvia sempre o valor atual.
+    """
 
     nome: str
+    cor: str | None = None
 
 
 class NovaAula(BaseModel):
@@ -532,9 +538,9 @@ def listar_materias_rota():
 
 @app.post("/admin/materias", status_code=201)
 def criar_materia(corpo: NovaMateria):
-    """Cadastra uma materia nova. Nome vazio ou duplicado -> 422."""
+    """Cadastra uma materia nova. Nome vazio/duplicado ou cor invalida -> 422."""
     try:
-        id_materia = gestao_materias.cadastrar_materia(corpo.nome)
+        id_materia = gestao_materias.cadastrar_materia(corpo.nome, corpo.cor)
     except ValueError as erro:
         raise HTTPException(status_code=422, detail=str(erro))
     return {"id": id_materia}
@@ -542,13 +548,16 @@ def criar_materia(corpo: NovaMateria):
 
 @app.put("/admin/materias/{id_materia}")
 def editar_materia_rota(id_materia: int, corpo: NovaMateria):
-    """Renomeia uma materia. Materia inexistente -> 404; nome vazio/duplicado -> 422.
+    """Renomeia uma materia e define a cor dela.
 
-    editar_materia levanta ValueError nos dois casos — distingue pela mensagem
+    Materia inexistente -> 404; nome vazio/duplicado ou cor invalida -> 422.
+    editar_materia levanta ValueError nos casos — distingue pela mensagem
     ("nao cadastrada" -> 404), mesmo padrao de editar_turma_rota.
+
+    Substituicao TOTAL: `cor` omitida no corpo limpa a cor da materia.
     """
     try:
-        gestao_materias.editar_materia(id_materia, corpo.nome)
+        gestao_materias.editar_materia(id_materia, corpo.nome, corpo.cor)
     except ValueError as erro:
         if "nao cadastrada" in str(erro):
             raise HTTPException(status_code=404, detail=str(erro))

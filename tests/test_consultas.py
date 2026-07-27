@@ -11,6 +11,7 @@ import json
 
 import pytest
 
+import cupcam.gestao.materias as gestao_materias
 import cupcam.persistencia.banco as banco
 import cupcam.persistencia.consultas as consultas
 from cupcam.gestao.alunos import cadastrar_aluno_por_id
@@ -122,10 +123,19 @@ def test_listar_materias_ordenado_por_nome(banco_temporario):
 
     materias = consultas.listar_materias()
 
+    # cor None: materia cadastrada sem cor aparece sem grifo na grade.
     assert materias == [
-        {"id": id_biologia, "nome": "Biologia"},
-        {"id": id_historia, "nome": "Historia"},
+        {"id": id_biologia, "nome": "Biologia", "cor": None},
+        {"id": id_historia, "nome": "Historia", "cor": None},
     ]
+
+
+def test_listar_materias_devolve_a_cor_gravada(banco_temporario):
+    id_quimica = gestao_materias.cadastrar_materia("Quimica", "azul")
+
+    materias = consultas.listar_materias()
+
+    assert materias == [{"id": id_quimica, "nome": "Quimica", "cor": "azul"}]
 
 
 # --- listar_alunos_da_turma --------------------------------------------------
