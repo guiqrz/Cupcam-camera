@@ -1,5 +1,7 @@
 import datetime
 import logging
+import os
+import signal
 import sys
 import time
 from logging.handlers import RotatingFileHandler
@@ -13,6 +15,7 @@ from cupcam.comunicacao.mqtt import CupcamMQTT
 from cupcam.gestao.entrada import processar_entrada
 from cupcam.persistencia.banco import (
     buscar_turma_atual,
+    buscar_turma_por_id,
     encerrar_sessao,
     inicializar_banco,
     iniciar_sessao,
@@ -23,8 +26,10 @@ from cupcam.reconhecimento.reconhecedor import Reconhecedor
 from cupcam.vision.detector import Detector
 from cupcam.vision.landmarks import ExtractorLandmarks
 from cupcam.visualizacao.painel import Painel
+from cupcam.web.estado_camera import escrever_estado, montar_estado
 from cupcam.config import (
     ATUALIZACAO_AGREGACAO_SEGUNDOS,
+    ESTADO_CAMERA_PATH,
     FPS_ALVO,
     INTERVALO_VERIFICACAO_ENTRADA_SEGUNDOS,
     LOG_PATH,
@@ -56,6 +61,53 @@ def _agora_iso():
     return datetime.datetime.now().isoformat(timespec="seconds")
 
 
+def _sala_da_turma(turma):
+    """sala_id da turma ativa, ou o SALA_ID do config como fallback.
+
+    Fallback cobre: sem turma agendada (turma None) e turma sem sala_id (ex.:
+    Row parcial). sqlite3.Row nao tem .get(), entao tratamos por acesso direto
+    com protecao. A sala efetiva alimenta o engajamento, que os insights buscam
+    pela sala da sessao — precisam bater.
+    """
+    if turma is None:
+        return SALA_ID
+    try:
+        sala = turma["sala_id"]
+    except (KeyError, IndexError, TypeError):
+        return SALA_ID
+    return sala if sala else SALA_ID
+
+
+def _turma_escolhida():
+    """Turma escolhida a mao pela API via CUPCAM_TURMA_ID, ou None.
+
+    A tela de Camera deixa o professor escolher qual turma iniciar (util pra
+    apresentar); a API passa esse id no ambiente ao disparar o main. Sem a var,
+    ou com um id vazio/invalido/inexistente, devolve None — e o main cai no
+    automatico por horario, sem travar a captura.
+    """
+    bruto = os.environ.get("CUPCAM_TURMA_ID", "").strip()
+    if not bruto:
+        return None
+    try:
+        turma_id = int(bruto)
+    except ValueError:
+        return None
+    return buscar_turma_por_id(turma_id)
+
+
+def limpar_estado_camera():
+    """Remove o estado_camera.json ao encerrar — arquivo ausente = camera parada.
+
+    Silencioso se o arquivo nao existe: a limpeza roda no finally e nunca pode
+    estourar (ex.: encerramento antes do primeiro estado ser escrito).
+    """
+    try:
+        os.remove(ESTADO_CAMERA_PATH)
+    except FileNotFoundError:
+        pass
+
+
 def _configurar_logging():
     """Grava tudo em cupcam.log (com rotacao) alem de continuar mostrando no terminal.
 
@@ -84,6 +136,22 @@ def _configurar_logging():
 
 def main():
     logger = _configurar_logging()
+
+    # A API (cupcam.web.camera_control) para a captura enviando CTRL_BREAK_EVENT
+    # a este processo. No Windows, esse evento chega como SIGBREAK — que por
+    # padrao NAO vira KeyboardInterrupt (so' CTRL_C_EVENT viraria). Sem tratar,
+    # o botao "Desligar" do app mandava o sinal e o main o ignorava, seguindo
+    # vivo. Registramos SIGBREAK pra levantar KeyboardInterrupt e cair no mesmo
+    # encerramento limpo do Ctrl+C / tecla Q: encerra a sessao, gera insights e
+    # libera a camera (ver except/finally la embaixo). SIGBREAK so' existe no
+    # Windows; noutros SOs a captura para por Ctrl+C (SIGINT) como sempre.
+    if hasattr(signal, "SIGBREAK"):
+
+        def _parar_por_sigbreak(_sinal, _quadro):
+            raise KeyboardInterrupt()
+
+        signal.signal(signal.SIGBREAK, _parar_por_sigbreak)
+
     camera = None
     extrator = None
     sessao_id = None
@@ -108,7 +176,20 @@ def main():
             logger.warning("MQTT indisponivel — sistema continua sem tempo real (SQLite segue normalmente).")
 
         inicializar_banco()
-        turma_atual = buscar_turma_atual(SALA_ID)
+        # Selecao da turma: por padrao, automatica por sala+horario (principio
+        # "zero interacao do professor"). Mas se a API disparou o main com uma
+        # turma escolhida a mao (CUPCAM_TURMA_ID no ambiente — a tela de Camera
+        # deixa o professor escolher, util pra apresentar), essa escolha vence.
+        # Turma escolhida que nao existe cai no automatico (nao trava a captura).
+        turma_atual = _turma_escolhida() or buscar_turma_atual(SALA_ID)
+
+        # Sala efetiva da captura: a da turma ativa (quando ha uma), senao a fixa
+        # do config. Importa porque o engajamento e' gravado por sala e os
+        # insights o buscam pela sala da sessao — se a turma escolhida for de
+        # outra sala (ex.: selecao manual pra apresentar), gravar com SALA_ID
+        # fixo faria os insights procurarem na sala errada e virem vazios.
+        # Fallback pro SALA_ID do config se a turma nao trouxer sala_id.
+        sala_ativa = _sala_da_turma(turma_atual)
 
         reconhecedor = None
         ras_presentes = set()
@@ -141,7 +222,7 @@ def main():
         # conhecidas, pra o painel exibir esse contexto fixo.
         if MOSTRAR_DEBUG:
             painel = Painel(
-                SALA_ID,
+                sala_ativa,
                 nome_turma=(turma_atual["nome"] if turma_atual is not None else None),
                 sessao_id=sessao_id,
             )
@@ -235,7 +316,31 @@ def main():
                     # FPS medio junto do resultado, em DEBUG: da' um rastro de desempenho
                     # com N pessoas no arquivo, sem poluir o INFO a cada leitura.
                     logger.debug(f"[desempenho] fps medio ~= {fps:.1f}" if fps is not None else "[desempenho] fps medio ~= --")
-                    registrar_engajamento(SALA_ID, resultado["media_pessoas_por_frame"], resultado["percentuais"])
+                    registrar_engajamento(sala_ativa, resultado["media_pessoas_por_frame"], resultado["percentuais"])
+                    # Estado ao vivo pro site ler via API (Task 5) — reusa os mesmos
+                    # valores que ja estao em maos neste ciclo, sem recalcular nada.
+                    try:
+                        escrever_estado(
+                            ESTADO_CAMERA_PATH,
+                            montar_estado(
+                                pid=os.getpid(),
+                                turma=(
+                                    {"id": turma_atual["id"], "nome": turma_atual["nome"]}
+                                    if turma_atual is not None
+                                    else None
+                                ),
+                                sessao_id=sessao_id,
+                                presentes=len(ras_presentes),
+                                total=(len(reconhecedor.roster) if reconhecedor is not None else 0),
+                                resultado=resultado,
+                                fps=fps,
+                                mqtt=mqtt_conectado,
+                            ),
+                        )
+                    except Exception as erro:
+                        # Estado ao vivo e secundario: falha ao grava-lo (disco cheio, permissao)
+                        # nunca pode interromper a captura/chamada/engajamento da sessao.
+                        logger.warning(f"[estado ao vivo] falha ao escrever estado_camera.json: {erro!r}")
                     mqtt_bus.publicar(
                         "engajamento",
                         {
@@ -309,6 +414,8 @@ def main():
             mqtt_bus.desconectar()
         if painel is not None:
             painel.fechar()
+        # Arquivo ausente sinaliza pra API que a camera esta parada (Task 5).
+        limpar_estado_camera()
 
 
 if __name__ == "__main__":

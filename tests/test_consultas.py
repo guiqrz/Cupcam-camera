@@ -595,6 +595,32 @@ def test_visao_marca_tem_reconhecimento_por_aluno(banco_temporario):
     assert por_ra["222"]["tem_reconhecimento"] is False
 
 
+# --- buscar_sessao_aberta -----------------------------------------------------
+
+def test_buscar_sessao_aberta_sem_sessao_devolve_none(banco_temporario):
+    assert consultas.buscar_sessao_aberta() is None
+
+
+def test_buscar_sessao_aberta_ignora_sessao_ja_encerrada(banco_temporario):
+    turma_id = _criar_turma()
+    _criar_sessao(turma_id)  # usa os defaults: encerrada_em preenchido
+
+    assert consultas.buscar_sessao_aberta() is None
+
+
+def test_buscar_sessao_aberta_devolve_a_em_curso(banco_temporario):
+    turma_id = _criar_turma(nome="3B")
+    sessao_id = _criar_sessao(turma_id, encerrada_em=None)
+
+    aberta = consultas.buscar_sessao_aberta()
+
+    assert aberta == {"sessao_id": sessao_id, "turma_id": turma_id, "turma_nome": "3B"}
+
+    banco.encerrar_sessao(sessao_id)
+
+    assert consultas.buscar_sessao_aberta() is None
+
+
 def test_buscar_thumb_devolve_bytes_ou_none(banco_temporario):
     inicializar_banco()
     tid = cadastrar_turma("T1", "SALA-1", 1, "08:00", "09:00")

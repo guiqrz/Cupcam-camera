@@ -40,6 +40,8 @@ from cupcam.gestao.alunos import (
 )
 from cupcam.gestao.turmas import ConflitoDeHorario, TurmaComAlunos, TurmaComHistorico
 from cupcam.persistencia import banco, consultas
+from cupcam.web import camera_control
+from cupcam.web.camera_control import CameraJaRodando
 
 # Limite de tamanho da foto enviada por upload — protege memoria/tempo de resposta
 # contra arquivos absurdamente grandes (a foto nunca toca o disco, so' fica em RAM).
@@ -211,6 +213,17 @@ class MudancaTurma(BaseModel):
     """Corpo do POST de mudanca de turma de um aluno pela tela Administracao."""
 
     turma_id: int
+
+
+class LigarCamera(BaseModel):
+    """Corpo (opcional) do POST /camera/ligar: turma escolhida a mao.
+
+    turma_id None (ou corpo ausente) = o main escolhe a turma automatico por
+    horario. Com um id, liga forcando aquela turma — a tela de Camera usa isso
+    pra o professor escolher qual turma iniciar na apresentacao.
+    """
+
+    turma_id: int | None = None
 
 
 @app.get("/turmas")
@@ -510,3 +523,35 @@ def excluir_turma_rota(id_turma: int):
     except ValueError as erro:
         raise HTTPException(status_code=404, detail=str(erro))
     return {"id": id_turma, "nome": nome}
+
+
+# --- Rotas /camera/* -----------------------------------------------------------
+#
+# Casca fina: nenhuma logica de processo aqui, tudo delega pra camera_control
+# (Task 5), que sobe/derruba cupcam.main como processo filho e le o estado que
+# ele escreve. Protegidas so' pela chave de API global (dependencies=[Depends
+# (exigir_chave)] no FastAPI(...) acima) — sem trava adicional por rota.
+
+
+@app.post("/camera/ligar")
+def ligar_camera(corpo: LigarCamera = LigarCamera()):
+    """Liga a captura (dispara cupcam.main como processo filho). 409 se ja rodando.
+
+    Corpo opcional: {"turma_id": N} forca aquela turma; ausente/None = automatico.
+    """
+    try:
+        return camera_control.ligar(turma_id=corpo.turma_id)
+    except CameraJaRodando:
+        raise HTTPException(status_code=409, detail="uma camera ja esta em execucao")
+
+
+@app.post("/camera/desligar")
+def desligar_camera():
+    """Para a captura limpo. Idempotente: sem nada rodando, so' confirma."""
+    return camera_control.desligar()
+
+
+@app.get("/camera/estado")
+def estado_camera():
+    """Estado ao vivo da captura pro app (tela de Camera + card de aula ao vivo)."""
+    return camera_control.ler_estado()
