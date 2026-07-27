@@ -15,6 +15,15 @@ class TurmaComAlunos(ValueError):
         super().__init__(f"a turma '{nome}' tem {total} aluno(s) matriculado(s).")
 
 
+class TurmaComHistorico(ValueError):
+    """Turma tem sessoes (aulas) gravadas — excluir apagaria historico pedagogico."""
+
+    def __init__(self, nome, total):
+        self.nome = nome
+        self.total = total
+        super().__init__(f"a turma '{nome}' tem {total} aula(s) registrada(s).")
+
+
 def cadastrar_turma(nome, sala_id):
     """Cadastra uma turma nova (so' nome + sala; a agenda vive nas aulas). Devolve o id.
 
@@ -54,20 +63,19 @@ def deletar_turma(id_turma):
     """Exclui uma turma SE ela estiver vazia. Devolve o nome da turma excluida.
 
     Levanta ValueError se a turma nao existir; TurmaComAlunos se houver alunos
-    matriculados. As aulas da turma sao apagadas junto (grade da turma some com
-    a turma) — sem alunos, nenhuma sessao/chamada fica orfa.
+    matriculados — deletar uma turma com alunos deixaria os alunos orfaos apontando
+    pra uma turma que sumiu, entao a exclusao exige esvaziar a turma antes;
+    TurmaComHistorico se ja houver aula gravada (sessoes.turma_id tambem tem FK, e o
+    banco roda com foreign_keys=ON — sem esta checagem o DELETE estouraria
+    IntegrityError cru, virando 500 na API em vez de erro de dominio).
 
-    Antes de apagar as aulas, soltamos o aula_id das sessoes que rodaram nelas
+    Sem historico, as aulas da turma sao apagadas junto (a grade some com a turma).
+    Antes do DELETE das aulas soltamos o aula_id das sessoes que rodaram nelas
     (vira NULL): sessoes.aula_id tem FK pra aulas(id) com PRAGMA foreign_keys
-    ligado, entao o DELETE das aulas estouraria IntegrityError sem isso.
+    ligado, entao o DELETE estouraria IntegrityError sem isso.
 
-    LIMITACAO PRE-EXISTENTE (nao introduzida por esta feature): turma que ja teve
-    sessao continua indeletavel, porque sessoes.turma_id e' NOT NULL com FK pra
-    turmas(id) — o DELETE da turma la' embaixo estoura sqlite3.IntegrityError.
-    Apagar a sessao junto significaria apagar chamada/engajamento (dado real do
-    que aconteceu na sala), decisao de produto que ninguem tomou ainda. O UPDATE
-    acima ainda vale a pena: ele garante que as AULAS nao sao um bloqueio EXTRA,
-    entao o dia que a exclusao de sessao existir, este caminho ja esta correto.
+    A ordem importa: a checagem de historico vem ANTES da limpeza das aulas, senao
+    uma turma com sessao teria a grade apagada e so' depois seria recusada.
     """
     inicializar_banco()
     with get_connection() as conn:
@@ -79,6 +87,11 @@ def deletar_turma(id_turma):
         ).fetchone()["total"]
         if total > 0:
             raise TurmaComAlunos(turma["nome"], total)
+        sessoes = conn.execute(
+            "SELECT COUNT(*) AS total FROM sessoes WHERE turma_id = ?", (id_turma,)
+        ).fetchone()["total"]
+        if sessoes > 0:
+            raise TurmaComHistorico(turma["nome"], sessoes)
         conn.execute(
             "UPDATE sessoes SET aula_id = NULL "
             "WHERE aula_id IN (SELECT id FROM aulas WHERE turma_id = ?)",

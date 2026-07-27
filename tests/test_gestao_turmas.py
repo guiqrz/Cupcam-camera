@@ -5,6 +5,7 @@ import cupcam.persistencia.banco as banco
 from cupcam.gestao.alunos import cadastrar_aluno_por_id
 from cupcam.gestao.turmas import (
     TurmaComAlunos,
+    TurmaComHistorico,
     cadastrar_turma,
     deletar_turma,
     editar_turma,
@@ -95,27 +96,30 @@ def test_deletar_turma_apaga_as_aulas_junto(banco_temporario):
         assert conn.execute("SELECT COUNT(*) AS t FROM aulas").fetchone()["t"] == 0
 
 
-def test_deletar_turma_com_sessao_antiga_ainda_e_bloqueado_pela_fk(banco_temporario):
-    """Turma sem aluno mas com sessao antiga continua indeletavel — comportamento
-    PRE-EXISTENTE, nao introduzido por esta feature.
+def test_deletar_turma_com_sessao_antiga_bloqueia_por_historico(banco_temporario):
+    """Turma sem aluno mas com sessao antiga continua indeletavel — agora como erro
+    de dominio, nao IntegrityError cru.
 
     sessoes.turma_id e' NOT NULL com FK pra turmas(id): apagar a turma exigiria
     apagar a sessao (e a chamada/engajamento dela, dado real do que aconteceu na
-    sala) ou deixar a sessao orfa. Nenhuma das duas e' decisao desta task —
-    medido no schema antigo, o DELETE ja estourava IntegrityError do mesmo jeito.
+    sala) ou deixar a sessao orfa. Nenhuma das duas e' decisao tomada ate hoje —
+    o que mudou e' que a checagem de historico intercepta antes, virando 409 na
+    API em vez de 500.
 
-    O que esta task garante e' que as AULAS da turma nao adicionam um bloqueio
-    novo: o UPDATE que solta sessoes.aula_id roda antes do DELETE das aulas (ver
-    deletar_turma), entao a falha aqui vem da sessao->turma, nao da sessao->aula.
+    Este caso entra pela aula (turma -> aula -> sessao), garantindo que a guarda
+    tambem cobre a sessao criada a partir da grade, e que a turma sobrevive
+    inteira: recusar a exclusao NAO pode ter apagado as aulas no caminho.
     """
-    import sqlite3
-
     tid = cadastrar_turma("A", "SALA-1")
     aula_id = gestao_aulas.cadastrar_aula(tid, 1, "08:00", "10:00")
     banco.iniciar_sessao(tid, aula_id)
 
-    with pytest.raises(sqlite3.IntegrityError):
+    with pytest.raises(TurmaComHistorico):
         deletar_turma(tid)
+
+    with banco.get_connection() as conn:
+        assert conn.execute("SELECT COUNT(*) AS t FROM aulas WHERE turma_id = ?", (tid,)).fetchone()["t"] == 1
+        assert conn.execute("SELECT 1 FROM turmas WHERE id = ?", (tid,)).fetchone() is not None
 
 
 def test_deletar_turma_vazia_com_aula_sem_sessao_ok(banco_temporario):
@@ -143,3 +147,22 @@ def test_deletar_turma_inexistente_levanta_valueerror(banco_temporario):
     banco.inicializar_banco()
     with pytest.raises(ValueError, match="nao cadastrada"):
         deletar_turma(999)
+
+
+def test_deletar_turma_com_sessoes_bloqueia(banco_temporario):
+    """Turma vazia de alunos mas COM aula ja gravada nao pode ser excluida: sessoes.turma_id
+    tem FK e o banco roda com foreign_keys=ON, entao o DELETE estouraria IntegrityError cru
+    (500 na API). A checagem tem que vir antes, virando erro de dominio como TurmaComAlunos."""
+    tid = cadastrar_turma("A", "SALA-1")
+    with banco.get_connection() as conn:
+        conn.execute(
+            "INSERT INTO sessoes (turma_id, iniciada_em) VALUES (?, ?)",
+            (tid, "2026-07-23T08:00:00"),
+        )
+
+    with pytest.raises(TurmaComHistorico) as info:
+        deletar_turma(tid)
+
+    assert info.value.total == 1 and info.value.nome == "A"
+    with banco.get_connection() as conn:
+        assert conn.execute("SELECT 1 FROM turmas WHERE id = ?", (tid,)).fetchone() is not None
