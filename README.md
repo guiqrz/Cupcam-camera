@@ -103,7 +103,7 @@ Desligado por padrão porque desenhar tudo isso tem custo de CPU — o notebook 
 | `py -m cupcam.main` | Roda o sistema completo: comportamento (câmera → detecção de pessoas e celulares → landmarks → classificação por pessoa → indicador coletivo, janela deslizante de 5s a cada 1s, gravado no SQLite e publicado via MQTT) **e** chamada automática em paralelo (se houver turma cadastrada pra sala/horário atual, reconhece rostos e marca presença no SQLite, publicando contagem agregada via MQTT). Funciona normalmente sem o Mosquitto rodando — só desativa o tempo real, nunca a gravação no SQLite |
 | `py -m tools.collect_data` | Grava exemplos de treino rotulados (usa o mesmo YOLO do sistema principal pra recortar a pessoa antes de gravar — se a janela mostrar "Pessoa detectada: não", nada é gravado mesmo com rótulo ativo). Pergunta seu nome antes de começar (Enter = usa arquivo padrão). Teclas: `1`=atento, `2`=desatento, `3`=usando_celular, `espaço`=pausar, `q`=salvar e sair |
 | `py -m tools.train_model` | Combina todos os dados coletados (de qualquer pessoa) e treina o modelo |
-| `py -m tools.cadastrar_turma` | Cadastra uma turma nova (nome, sala, dia da semana, horário) — precisa existir antes de cadastrar alunos nela |
+| `py -m tools.cadastrar_turma` | Cadastra uma turma nova (nome + sala) — precisa existir antes de cadastrar alunos nela. Dia da semana e horário não ficam mais na turma: viraram **aulas**, montadas na tela Coordenação do site |
 | `py -m tools.cadastrar_aluno` | Cadastra um aluno (RA, nome, turma) a partir de uma foto local com **um único rosto** — gera o embedding facial via `insightface` e grava no banco; a foto nunca é copiada nem salva pelo projeto. Cadastrar de novo o mesmo RA numa turma diferente avisa no terminal e move o aluno (sobrescreve o embedding com o da nova foto) |
 | `py -m tools.mudar_turma` | Move um aluno já cadastrado para outra turma (RA + nome da nova turma) **sem precisar de nova foto** — o embedding facial não muda, só o vínculo de turma. Uso típico: aluno pediu troca de turma |
 | `py -m tools.deletar_aluno` | Remove um aluno (RA) e seu embedding facial do banco. Se houver histórico de presença associado, pede confirmação antes de apagar também esse histórico |
@@ -356,7 +356,7 @@ Formato de cada operação (arquivo `.json`; cadastro de aluno precisa de um par
 
 | Pasta | Conteúdo |
 |---|---|
-| `entrada/cadastrar_turma/` | `{"nome": "...", "sala_id": "...", "dia_semana": 0-6, "hora_inicio": "HH:MM", "hora_fim": "HH:MM"}` |
+| `entrada/cadastrar_turma/` | `{"nome": "...", "sala_id": "..."}` — dia e horário **não** ficam mais na turma (viraram aulas). Arquivo antigo que ainda traga `dia_semana`/`hora_inicio`/`hora_fim` continua funcionando: os campos extras são ignorados |
 | `entrada/cadastrar_aluno/` | `{"ra": "...", "nome": "...", "turma": "..."}` (+ arquivo de foto com o mesmo nome base) |
 | `entrada/mudar_turma/` | `{"ra": "...", "turma_nova": "..."}` |
 | `entrada/deletar_aluno/` | `{"ra": "...", "confirmar_historico": true}` (o campo de confirmação só é obrigatório se o aluno já tiver presença registrada) |

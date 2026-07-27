@@ -14,7 +14,7 @@ from cupcam.capture.camera import Camera
 from cupcam.comunicacao.mqtt import CupcamMQTT
 from cupcam.gestao.entrada import processar_entrada
 from cupcam.persistencia.banco import (
-    buscar_turma_atual,
+    buscar_aula_atual,
     buscar_turma_por_id,
     encerrar_sessao,
     inicializar_banco,
@@ -176,12 +176,17 @@ def main():
             logger.warning("MQTT indisponivel — sistema continua sem tempo real (SQLite segue normalmente).")
 
         inicializar_banco()
-        # Selecao da turma: por padrao, automatica por sala+horario (principio
-        # "zero interacao do professor"). Mas se a API disparou o main com uma
-        # turma escolhida a mao (CUPCAM_TURMA_ID no ambiente — a tela de Camera
-        # deixa o professor escolher, util pra apresentar), essa escolha vence.
-        # Turma escolhida que nao existe cai no automatico (nao trava a captura).
-        turma_atual = _turma_escolhida() or buscar_turma_atual(SALA_ID)
+        # Selecao: por padrao automatica pela AULA em curso (sala+dia+horario);
+        # se a API disparou com turma escolhida a mao (CUPCAM_TURMA_ID), essa
+        # vence e a sessao fica sem aula (aula_id None). A turma escolhida que
+        # nao existe cai no automatico.
+        turma_escolhida = _turma_escolhida()
+        if turma_escolhida is not None:
+            turma_atual = turma_escolhida
+            aula_atual = None
+        else:
+            aula_atual = buscar_aula_atual(SALA_ID)
+            turma_atual = buscar_turma_por_id(aula_atual["turma_id"]) if aula_atual is not None else None
 
         # Sala efetiva da captura: a da turma ativa (quando ha uma), senao a fixa
         # do config. Importa porque o engajamento e' gravado por sala e os
@@ -203,7 +208,8 @@ def main():
 
         if turma_atual is not None:
             reconhecedor = Reconhecedor(turma_atual["id"])
-            sessao_id = iniciar_sessao(turma_atual["id"])
+            aula_id = aula_atual["aula_id"] if aula_atual is not None else None
+            sessao_id = iniciar_sessao(turma_atual["id"], aula_id)
             logger.info(f"Chamada ativa: turma '{turma_atual['nome']}' (sessao {sessao_id})")
             mqtt_bus.publicar(
                 "sessao",

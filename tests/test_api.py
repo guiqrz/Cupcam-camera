@@ -34,10 +34,27 @@ def cliente(banco_temporario, monkeypatch):
 # --- Helpers de montagem (mesmo estilo de test_consultas.py) ------------------
 
 def _criar_turma(nome="32TB - Biologia", sala_id="sala_32A"):
+    """Turma e' so' identidade agora (nome + sala) — a agenda vive em `aulas`."""
     with banco.get_connection() as conn:
         cursor = conn.execute(
-            "INSERT INTO turmas (nome, sala_id, dia_semana, hora_inicio, hora_fim) VALUES (?, ?, 1, '08:00', '09:40')",
+            "INSERT INTO turmas (nome, sala_id) VALUES (?, ?)",
             (nome, sala_id),
+        )
+        return cursor.lastrowid
+
+
+def _criar_materia(nome="Biologia"):
+    with banco.get_connection() as conn:
+        cursor = conn.execute("INSERT INTO materias (nome) VALUES (?)", (nome,))
+        return cursor.lastrowid
+
+
+def _criar_aula(turma_id, dia_semana=1, hora_inicio="08:00", hora_fim="09:40", materia_id=None):
+    with banco.get_connection() as conn:
+        cursor = conn.execute(
+            "INSERT INTO aulas (turma_id, dia_semana, hora_inicio, hora_fim, materia_id) "
+            "VALUES (?, ?, ?, ?, ?)",
+            (turma_id, dia_semana, hora_inicio, hora_fim, materia_id),
         )
         return cursor.lastrowid
 
@@ -291,13 +308,7 @@ def test_visao_admin_com_dados(cliente):
 def test_criar_turma_sem_chave_devolve_401(cliente):
     resposta = cliente.post(
         "/admin/turmas",
-        json={
-            "nome": "32TB - Biologia",
-            "sala_id": "sala_32A",
-            "dia_semana": 1,
-            "hora_inicio": "08:00",
-            "hora_fim": "09:40",
-        },
+        json={"nome": "32TB - Biologia", "sala_id": "sala_32A"},
     )
     assert resposta.status_code == 401
 
@@ -306,13 +317,7 @@ def test_criar_turma_ok(cliente):
     resposta = cliente.post(
         "/admin/turmas",
         headers=HEADERS,
-        json={
-            "nome": "32TB - Biologia",
-            "sala_id": "sala_32A",
-            "dia_semana": 1,
-            "hora_inicio": "08:00",
-            "hora_fim": "09:40",
-        },
+        json={"nome": "32TB - Biologia", "sala_id": "sala_32A"},
     )
 
     assert resposta.status_code == 201
@@ -327,52 +332,33 @@ def test_criar_turma_ok(cliente):
     assert linha["sala_id"] == "sala_32A"
 
 
-def test_criar_turma_dia_invalido_devolve_422(cliente):
+def test_criar_turma_campo_vazio_devolve_422(cliente):
+    """Turma so' valida nome/sala nao vazios — dia e horario sairam do corpo."""
+    resposta = cliente.post(
+        "/admin/turmas",
+        headers=HEADERS,
+        json={"nome": "   ", "sala_id": "sala_32A"},
+    )
+
+    assert resposta.status_code == 422
+
+
+def test_criar_turma_ignora_campos_de_horario_antigos(cliente):
+    """Corpo com dia/hora (front desatualizado) e' aceito: os campos extras sao
+    ignorados pelo model, e a turma nasce so' com nome + sala."""
     resposta = cliente.post(
         "/admin/turmas",
         headers=HEADERS,
         json={
             "nome": "32TB - Biologia",
             "sala_id": "sala_32A",
-            "dia_semana": 9,
+            "dia_semana": 1,
             "hora_inicio": "08:00",
             "hora_fim": "09:40",
         },
     )
 
-    assert resposta.status_code == 422
-
-
-def test_criar_turma_hora_invalida_devolve_422(cliente):
-    resposta = cliente.post(
-        "/admin/turmas",
-        headers=HEADERS,
-        json={
-            "nome": "32TB - Biologia",
-            "sala_id": "sala_32A",
-            "dia_semana": 1,
-            "hora_inicio": "25:00",
-            "hora_fim": "09:40",
-        },
-    )
-
-    assert resposta.status_code == 422
-
-
-def test_criar_turma_fim_antes_do_inicio_devolve_422(cliente):
-    resposta = cliente.post(
-        "/admin/turmas",
-        headers=HEADERS,
-        json={
-            "nome": "32TB - Biologia",
-            "sala_id": "sala_32A",
-            "dia_semana": 1,
-            "hora_inicio": "09:40",
-            "hora_fim": "08:00",
-        },
-    )
-
-    assert resposta.status_code == 422
+    assert resposta.status_code == 201
 
 
 # --- POST /admin/alunos -------------------------------------------------------
@@ -985,33 +971,10 @@ def test_get_foto_aluno_sem_foto_devolve_404(cliente):
     assert resposta.status_code == 404
 
 
-# --- POST /admin/turmas com conflito de horario (C7) --------------------------
-
-def test_criar_turma_conflito_devolve_409(cliente):
-    cliente.post(
-        "/admin/turmas",
-        headers=HEADERS,
-        json={"nome": "A", "sala_id": "SALA-1", "dia_semana": 1,
-              "hora_inicio": "08:00", "hora_fim": "10:00"},
-    )
-    resposta = cliente.post(
-        "/admin/turmas",
-        headers=HEADERS,
-        json={"nome": "B", "sala_id": "SALA-1", "dia_semana": 1,
-              "hora_inicio": "09:00", "hora_fim": "11:00"},
-    )
-    assert resposta.status_code == 409
-    assert resposta.json()["detail"]["nome"] == "A"
-
-
 # --- PUT /admin/turmas/{id} ----------------------------------------------------
 
 def test_editar_turma_sem_chave_devolve_401(cliente):
-    resposta = cliente.put(
-        "/admin/turmas/1",
-        json={"nome": "X", "sala_id": "s", "dia_semana": 1,
-              "hora_inicio": "08:00", "hora_fim": "09:00"},
-    )
+    resposta = cliente.put("/admin/turmas/1", json={"nome": "X", "sala_id": "s"})
     assert resposta.status_code == 401
 
 
@@ -1020,8 +983,7 @@ def test_editar_turma_ok(cliente):
     resposta = cliente.put(
         f"/admin/turmas/{tid}",
         headers=HEADERS,
-        json={"nome": "Nova", "sala_id": "SALA-9", "dia_semana": 3,
-              "hora_inicio": "13:00", "hora_fim": "14:00"},
+        json={"nome": "Nova", "sala_id": "SALA-9"},
     )
     assert resposta.status_code == 200
     with banco.get_connection() as conn:
@@ -1029,43 +991,17 @@ def test_editar_turma_ok(cliente):
     assert linha["nome"] == "Nova" and linha["sala_id"] == "SALA-9"
 
 
-def test_editar_turma_conflito_devolve_409(cliente):
-    ta = _criar_turma(nome="A", sala_id="SALA-1")  # dia 1, 08:00-09:40
-    # Cria B encostando sem sobrepor, via API (que valida).
-    cliente.post(
-        "/admin/turmas",
-        headers=HEADERS,
-        json={"nome": "B", "sala_id": "SALA-1", "dia_semana": 1,
-              "hora_inicio": "10:00", "hora_fim": "12:00"},
-    )
-    # Edita A pra sobrepor B.
-    resposta = cliente.put(
-        f"/admin/turmas/{ta}",
-        headers=HEADERS,
-        json={"nome": "A", "sala_id": "SALA-1", "dia_semana": 1,
-              "hora_inicio": "11:00", "hora_fim": "13:00"},
-    )
-    assert resposta.status_code == 409
-    assert "nome" in resposta.json()["detail"]
-
-
 def test_editar_turma_inexistente_devolve_404(cliente):
     resposta = cliente.put(
-        "/admin/turmas/999",
-        headers=HEADERS,
-        json={"nome": "X", "sala_id": "s", "dia_semana": 1,
-              "hora_inicio": "08:00", "hora_fim": "09:00"},
+        "/admin/turmas/999", headers=HEADERS, json={"nome": "X", "sala_id": "s"}
     )
     assert resposta.status_code == 404
 
 
-def test_editar_turma_dia_invalido_devolve_422(cliente):
+def test_editar_turma_campo_vazio_devolve_422(cliente):
     tid = _criar_turma()
     resposta = cliente.put(
-        f"/admin/turmas/{tid}",
-        headers=HEADERS,
-        json={"nome": "X", "sala_id": "s", "dia_semana": 9,
-              "hora_inicio": "08:00", "hora_fim": "09:00"},
+        f"/admin/turmas/{tid}", headers=HEADERS, json={"nome": "", "sala_id": "s"}
     )
     assert resposta.status_code == 422
 
@@ -1097,6 +1033,434 @@ def test_excluir_turma_com_alunos_devolve_409(cliente):
 def test_excluir_turma_inexistente_devolve_404(cliente):
     resposta = cliente.delete("/admin/turmas/999", headers=HEADERS)
     assert resposta.status_code == 404
+
+
+# --- Rotas /admin/materias/* ---------------------------------------------------
+
+def test_listar_materias_sem_chave_devolve_401(cliente):
+    resposta = cliente.get("/admin/materias")
+    assert resposta.status_code == 401
+
+
+def test_listar_materias_vazio(cliente):
+    resposta = cliente.get("/admin/materias", headers=HEADERS)
+    assert resposta.status_code == 200
+    assert resposta.json() == []
+
+
+def test_listar_materias_ordenado_por_nome(cliente):
+    _criar_materia("Quimica")
+    _criar_materia("Biologia")
+
+    resposta = cliente.get("/admin/materias", headers=HEADERS)
+
+    assert resposta.status_code == 200
+    assert [m["nome"] for m in resposta.json()] == ["Biologia", "Quimica"]
+
+
+def test_criar_materia_ok(cliente):
+    resposta = cliente.post("/admin/materias", headers=HEADERS, json={"nome": "Biologia"})
+
+    assert resposta.status_code == 201
+    id_materia = resposta.json()["id"]
+    with banco.get_connection() as conn:
+        linha = conn.execute("SELECT nome FROM materias WHERE id = ?", (id_materia,)).fetchone()
+    assert linha["nome"] == "Biologia"
+
+
+def test_criar_materia_nome_vazio_devolve_422(cliente):
+    resposta = cliente.post("/admin/materias", headers=HEADERS, json={"nome": "   "})
+    assert resposta.status_code == 422
+
+
+def test_criar_materia_duplicada_devolve_422(cliente):
+    _criar_materia("Biologia")
+    resposta = cliente.post("/admin/materias", headers=HEADERS, json={"nome": "biologia"})
+    assert resposta.status_code == 422
+
+
+def test_editar_materia_ok(cliente):
+    id_materia = _criar_materia("Biolgia")
+
+    resposta = cliente.put(
+        f"/admin/materias/{id_materia}", headers=HEADERS, json={"nome": "Biologia"}
+    )
+
+    assert resposta.status_code == 200
+    with banco.get_connection() as conn:
+        linha = conn.execute("SELECT nome FROM materias WHERE id = ?", (id_materia,)).fetchone()
+    assert linha["nome"] == "Biologia"
+
+
+def test_editar_materia_inexistente_devolve_404(cliente):
+    resposta = cliente.put("/admin/materias/999", headers=HEADERS, json={"nome": "X"})
+    assert resposta.status_code == 404
+
+
+def test_editar_materia_nome_vazio_devolve_422(cliente):
+    id_materia = _criar_materia("Biologia")
+    resposta = cliente.put(f"/admin/materias/{id_materia}", headers=HEADERS, json={"nome": ""})
+    assert resposta.status_code == 422
+
+
+def test_excluir_materia_ok(cliente):
+    id_materia = _criar_materia("Biologia")
+
+    resposta = cliente.delete(f"/admin/materias/{id_materia}", headers=HEADERS)
+
+    assert resposta.status_code == 200
+    assert resposta.json() == {"id": id_materia, "nome": "Biologia"}
+    with banco.get_connection() as conn:
+        assert conn.execute(
+            "SELECT 1 FROM materias WHERE id = ?", (id_materia,)
+        ).fetchone() is None
+
+
+def test_excluir_materia_em_uso_devolve_409(cliente):
+    """Materia vinculada a uma aula nao pode sumir por baixo dela."""
+    tid = _criar_turma()
+    id_materia = _criar_materia("Biologia")
+    _criar_aula(tid, materia_id=id_materia)
+
+    resposta = cliente.delete(f"/admin/materias/{id_materia}", headers=HEADERS)
+
+    assert resposta.status_code == 409
+    assert resposta.json()["detail"] == {"nome": "Biologia", "total_aulas": 1}
+
+
+def test_excluir_materia_inexistente_devolve_404(cliente):
+    resposta = cliente.delete("/admin/materias/999", headers=HEADERS)
+    assert resposta.status_code == 404
+
+
+def test_excluir_materia_sem_chave_devolve_401(cliente):
+    resposta = cliente.delete("/admin/materias/1")
+    assert resposta.status_code == 401
+
+
+# --- Rotas /admin/turmas/{id}/aulas e /admin/aulas/{id} ------------------------
+
+def test_listar_aulas_da_turma_sem_chave_devolve_401(cliente):
+    resposta = cliente.get("/admin/turmas/1/aulas")
+    assert resposta.status_code == 401
+
+
+def test_listar_aulas_da_turma_vazio(cliente):
+    tid = _criar_turma()
+    resposta = cliente.get(f"/admin/turmas/{tid}/aulas", headers=HEADERS)
+    assert resposta.status_code == 200
+    assert resposta.json() == []
+
+
+def test_listar_aulas_da_turma_traz_materia_e_dia(cliente):
+    tid = _criar_turma()
+    id_materia = _criar_materia("Biologia")
+    aid = _criar_aula(tid, dia_semana=1, materia_id=id_materia)
+
+    resposta = cliente.get(f"/admin/turmas/{tid}/aulas", headers=HEADERS)
+
+    assert resposta.status_code == 200
+    aulas = resposta.json()
+    assert len(aulas) == 1
+    assert aulas[0]["id"] == aid
+    assert aulas[0]["materia_nome"] == "Biologia"
+    assert aulas[0]["dia_semana_nome"] == "segunda"
+
+
+def test_listar_aulas_da_turma_inclui_aula_sem_materia(cliente):
+    """LEFT JOIN: aula sem materia continua na lista, so' com materia_nome None."""
+    tid = _criar_turma()
+    _criar_aula(tid)
+
+    resposta = cliente.get(f"/admin/turmas/{tid}/aulas", headers=HEADERS)
+
+    assert resposta.status_code == 200
+    assert resposta.json()[0]["materia_nome"] is None
+
+
+def test_criar_aula_ok(cliente):
+    tid = _criar_turma()
+
+    resposta = cliente.post(
+        f"/admin/turmas/{tid}/aulas",
+        headers=HEADERS,
+        json={"dia_semana": 3, "hora_inicio": "09:00", "hora_fim": "09:45"},
+    )
+
+    assert resposta.status_code == 201
+    aid = resposta.json()["id"]
+    with banco.get_connection() as conn:
+        linha = conn.execute("SELECT * FROM aulas WHERE id = ?", (aid,)).fetchone()
+    assert linha["turma_id"] == tid
+    assert linha["hora_inicio"] == "09:00"
+    assert linha["materia_id"] is None
+
+
+def test_criar_aula_com_materia_ok(cliente):
+    tid = _criar_turma()
+    id_materia = _criar_materia("Biologia")
+
+    resposta = cliente.post(
+        f"/admin/turmas/{tid}/aulas",
+        headers=HEADERS,
+        json={
+            "dia_semana": 3,
+            "hora_inicio": "09:00",
+            "hora_fim": "09:45",
+            "materia_id": id_materia,
+        },
+    )
+
+    assert resposta.status_code == 201
+    with banco.get_connection() as conn:
+        linha = conn.execute(
+            "SELECT materia_id FROM aulas WHERE id = ?", (resposta.json()["id"],)
+        ).fetchone()
+    assert linha["materia_id"] == id_materia
+
+
+def test_criar_aula_normaliza_horario_sem_zero(cliente):
+    """A normalizacao mora no gestao/aulas.py — a API so' repassa o que recebeu."""
+    tid = _criar_turma()
+
+    resposta = cliente.post(
+        f"/admin/turmas/{tid}/aulas",
+        headers=HEADERS,
+        json={"dia_semana": 3, "hora_inicio": "9:00", "hora_fim": "9:45"},
+    )
+
+    assert resposta.status_code == 201
+    with banco.get_connection() as conn:
+        linha = conn.execute(
+            "SELECT hora_inicio, hora_fim FROM aulas WHERE id = ?", (resposta.json()["id"],)
+        ).fetchone()
+    assert linha["hora_inicio"] == "09:00" and linha["hora_fim"] == "09:45"
+
+
+def test_criar_aula_conflito_devolve_409(cliente):
+    """Mesma sala + mesmo dia com horario sobreposto (turmas diferentes) -> 409."""
+    _criar_turma(nome="A", sala_id="SALA-1")
+    tid_b = _criar_turma(nome="B", sala_id="SALA-1")
+    with banco.get_connection() as conn:
+        tid_a = conn.execute("SELECT id FROM turmas WHERE nome = 'A'").fetchone()["id"]
+    _criar_aula(tid_a, dia_semana=1, hora_inicio="08:00", hora_fim="10:00")
+
+    resposta = cliente.post(
+        f"/admin/turmas/{tid_b}/aulas",
+        headers=HEADERS,
+        json={"dia_semana": 1, "hora_inicio": "09:00", "hora_fim": "11:00"},
+    )
+
+    assert resposta.status_code == 409
+    assert resposta.json()["detail"] == {"nome": "A"}
+
+
+def test_criar_aula_dia_invalido_devolve_422(cliente):
+    tid = _criar_turma()
+    resposta = cliente.post(
+        f"/admin/turmas/{tid}/aulas",
+        headers=HEADERS,
+        json={"dia_semana": 9, "hora_inicio": "08:00", "hora_fim": "09:00"},
+    )
+    assert resposta.status_code == 422
+
+
+def test_criar_aula_hora_invalida_devolve_422(cliente):
+    tid = _criar_turma()
+    resposta = cliente.post(
+        f"/admin/turmas/{tid}/aulas",
+        headers=HEADERS,
+        json={"dia_semana": 1, "hora_inicio": "25:00", "hora_fim": "09:00"},
+    )
+    assert resposta.status_code == 422
+
+
+def test_criar_aula_fim_antes_do_inicio_devolve_422(cliente):
+    tid = _criar_turma()
+    resposta = cliente.post(
+        f"/admin/turmas/{tid}/aulas",
+        headers=HEADERS,
+        json={"dia_semana": 1, "hora_inicio": "09:40", "hora_fim": "08:00"},
+    )
+    assert resposta.status_code == 422
+
+
+def test_criar_aula_turma_inexistente_devolve_422(cliente):
+    resposta = cliente.post(
+        "/admin/turmas/999/aulas",
+        headers=HEADERS,
+        json={"dia_semana": 1, "hora_inicio": "08:00", "hora_fim": "09:00"},
+    )
+    assert resposta.status_code == 422
+
+
+def test_criar_aula_materia_inexistente_devolve_422(cliente):
+    tid = _criar_turma()
+    resposta = cliente.post(
+        f"/admin/turmas/{tid}/aulas",
+        headers=HEADERS,
+        json={"dia_semana": 1, "hora_inicio": "08:00", "hora_fim": "09:00", "materia_id": 999},
+    )
+    assert resposta.status_code == 422
+
+
+def test_criar_aula_sem_chave_devolve_401(cliente):
+    resposta = cliente.post(
+        "/admin/turmas/1/aulas",
+        json={"dia_semana": 1, "hora_inicio": "08:00", "hora_fim": "09:00"},
+    )
+    assert resposta.status_code == 401
+
+
+def test_editar_aula_ok(cliente):
+    tid = _criar_turma()
+    aid = _criar_aula(tid, dia_semana=1, hora_inicio="08:00", hora_fim="09:40")
+
+    resposta = cliente.put(
+        f"/admin/aulas/{aid}",
+        headers=HEADERS,
+        json={"dia_semana": 4, "hora_inicio": "13:00", "hora_fim": "14:00"},
+    )
+
+    assert resposta.status_code == 200
+    with banco.get_connection() as conn:
+        linha = conn.execute("SELECT * FROM aulas WHERE id = ?", (aid,)).fetchone()
+    assert linha["dia_semana"] == 4
+    assert linha["hora_inicio"] == "13:00" and linha["hora_fim"] == "14:00"
+
+
+def test_editar_aula_sem_materia_id_limpa_a_materia(cliente):
+    """PINA o comportamento de PUT como substituicao TOTAL do recurso.
+
+    materia_id omitido no corpo cai no default None do model e LIMPA a materia
+    da aula. Isso e' intencional (decisao de 25/07/2026): o front tem que
+    reenviar a materia atual junto no PUT. O teste existe pra um refactor
+    futuro nao mudar isso por acidente — se ele quebrar, foi mudanca de
+    contrato, nao bug do teste.
+    """
+    tid = _criar_turma()
+    id_materia = _criar_materia("Biologia")
+    aid = _criar_aula(tid, materia_id=id_materia)
+
+    resposta = cliente.put(
+        f"/admin/aulas/{aid}",
+        headers=HEADERS,
+        json={"dia_semana": 1, "hora_inicio": "08:00", "hora_fim": "09:40"},
+    )
+
+    assert resposta.status_code == 200
+    with banco.get_connection() as conn:
+        linha = conn.execute("SELECT materia_id FROM aulas WHERE id = ?", (aid,)).fetchone()
+    assert linha["materia_id"] is None
+
+
+def test_editar_aula_conflito_devolve_409(cliente):
+    tid_a = _criar_turma(nome="A", sala_id="SALA-1")
+    tid_b = _criar_turma(nome="B", sala_id="SALA-1")
+    _criar_aula(tid_a, dia_semana=1, hora_inicio="08:00", hora_fim="10:00")
+    # Aula de B encostada, sem sobrepor — vai ser editada pra dentro do intervalo de A.
+    aid_b = _criar_aula(tid_b, dia_semana=1, hora_inicio="10:00", hora_fim="12:00")
+
+    resposta = cliente.put(
+        f"/admin/aulas/{aid_b}",
+        headers=HEADERS,
+        json={"dia_semana": 1, "hora_inicio": "09:00", "hora_fim": "11:00"},
+    )
+
+    assert resposta.status_code == 409
+    assert resposta.json()["detail"] == {"nome": "A"}
+
+
+def test_editar_aula_nao_conflita_com_ela_mesma(cliente):
+    """A propria aula e' ignorada na checagem de conflito (senao editar travaria)."""
+    tid = _criar_turma()
+    aid = _criar_aula(tid, dia_semana=1, hora_inicio="08:00", hora_fim="10:00")
+
+    resposta = cliente.put(
+        f"/admin/aulas/{aid}",
+        headers=HEADERS,
+        json={"dia_semana": 1, "hora_inicio": "08:30", "hora_fim": "10:30"},
+    )
+
+    assert resposta.status_code == 200
+
+
+def test_editar_aula_inexistente_devolve_404(cliente):
+    resposta = cliente.put(
+        "/admin/aulas/999",
+        headers=HEADERS,
+        json={"dia_semana": 1, "hora_inicio": "08:00", "hora_fim": "09:00"},
+    )
+    assert resposta.status_code == 404
+
+
+def test_editar_aula_dia_invalido_devolve_422(cliente):
+    tid = _criar_turma()
+    aid = _criar_aula(tid)
+    resposta = cliente.put(
+        f"/admin/aulas/{aid}",
+        headers=HEADERS,
+        json={"dia_semana": 9, "hora_inicio": "08:00", "hora_fim": "09:00"},
+    )
+    assert resposta.status_code == 422
+
+
+def test_editar_aula_materia_inexistente_devolve_422(cliente):
+    tid = _criar_turma()
+    aid = _criar_aula(tid)
+    resposta = cliente.put(
+        f"/admin/aulas/{aid}",
+        headers=HEADERS,
+        json={"dia_semana": 1, "hora_inicio": "08:00", "hora_fim": "09:00", "materia_id": 999},
+    )
+    assert resposta.status_code == 422
+
+
+def test_editar_aula_sem_chave_devolve_401(cliente):
+    resposta = cliente.put(
+        "/admin/aulas/1",
+        json={"dia_semana": 1, "hora_inicio": "08:00", "hora_fim": "09:00"},
+    )
+    assert resposta.status_code == 401
+
+
+def test_excluir_aula_ok(cliente):
+    tid = _criar_turma()
+    aid = _criar_aula(tid)
+
+    resposta = cliente.delete(f"/admin/aulas/{aid}", headers=HEADERS)
+
+    assert resposta.status_code == 200
+    assert resposta.json() == {"id": aid}
+    with banco.get_connection() as conn:
+        assert conn.execute("SELECT 1 FROM aulas WHERE id = ?", (aid,)).fetchone() is None
+
+
+def test_excluir_aula_solta_sessao_sem_apagar(cliente):
+    """Sessao que rodou na aula fica com aula_id NULL — o dado real da aula
+    (chamada/engajamento) nunca e' apagado junto com a grade."""
+    tid = _criar_turma()
+    aid = _criar_aula(tid)
+    sessao_id = _criar_sessao(tid)
+    with banco.get_connection() as conn:
+        conn.execute("UPDATE sessoes SET aula_id = ? WHERE id = ?", (aid, sessao_id))
+
+    resposta = cliente.delete(f"/admin/aulas/{aid}", headers=HEADERS)
+
+    assert resposta.status_code == 200
+    with banco.get_connection() as conn:
+        linha = conn.execute("SELECT aula_id FROM sessoes WHERE id = ?", (sessao_id,)).fetchone()
+    assert linha["aula_id"] is None
+
+
+def test_excluir_aula_inexistente_devolve_404(cliente):
+    resposta = cliente.delete("/admin/aulas/999", headers=HEADERS)
+    assert resposta.status_code == 404
+
+
+def test_excluir_aula_sem_chave_devolve_401(cliente):
+    resposta = cliente.delete("/admin/aulas/1")
+    assert resposta.status_code == 401
 
 
 # --- Rotas /camera/* (ciclo de vida da captura) --------------------------------

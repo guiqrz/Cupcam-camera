@@ -7,10 +7,21 @@ SCHEMA = """
 CREATE TABLE IF NOT EXISTS turmas (
     id          INTEGER PRIMARY KEY AUTOINCREMENT,
     nome        TEXT NOT NULL,
-    sala_id     TEXT NOT NULL,
+    sala_id     TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS materias (
+    id   INTEGER PRIMARY KEY AUTOINCREMENT,
+    nome TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS aulas (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    turma_id    INTEGER NOT NULL REFERENCES turmas(id),
     dia_semana  INTEGER NOT NULL,
     hora_inicio TEXT NOT NULL,
-    hora_fim    TEXT NOT NULL
+    hora_fim    TEXT NOT NULL,
+    materia_id  INTEGER REFERENCES materias(id)
 );
 
 CREATE TABLE IF NOT EXISTS alunos (
@@ -27,6 +38,7 @@ CREATE TABLE IF NOT EXISTS faces_cadastradas (
 CREATE TABLE IF NOT EXISTS sessoes (
     id           INTEGER PRIMARY KEY AUTOINCREMENT,
     turma_id     INTEGER NOT NULL REFERENCES turmas(id),
+    aula_id      INTEGER REFERENCES aulas(id),
     iniciada_em  TEXT NOT NULL,
     encerrada_em TEXT
 );
@@ -88,22 +100,168 @@ def _migrar_coluna_foto_thumb(conn):
         conn.execute("ALTER TABLE alunos ADD COLUMN foto_thumb BLOB")
 
 
+def _migrar_coluna_aula_id(conn):
+    """Adiciona sessoes.aula_id num banco antigo que ainda nao a tenha.
+
+    Mesma tecnica de _migrar_coluna_foto_thumb: SQLite nao tem 'ADD COLUMN IF NOT
+    EXISTS', entao checamos o PRAGMA antes. NULL nas sessoes antigas (elas nao
+    tinham aula vinculada — o site mostra so' a turma nesses casos)."""
+    colunas = {r["name"] for r in conn.execute("PRAGMA table_info(sessoes)").fetchall()}
+    if "aula_id" not in colunas:
+        conn.execute("ALTER TABLE sessoes ADD COLUMN aula_id INTEGER REFERENCES aulas(id)")
+
+
+# Normaliza 'H:MM' -> 'HH:MM' em SQL puro, pra migracao copiar horario antigo ja'
+# arrumado. O printf('%02d:%02d') poe o zero a' esquerda que faltava; o substr/
+# instr parte a string no ':' e o CAST joga fora zero a mais ou espaco em volta.
+#
+# Por que em SQL e nao chamando _validar_hora do gestao/aulas.py (a fonte unica da
+# verdade pra horario digitado): a dependencia do projeto e' gestao -> persistencia,
+# nunca o contrario. Importar gestao aqui inverteria as camadas e criaria import
+# circular (aulas.py importa deste modulo). Como aqui e' copia de dado que JA' foi
+# validado quando entrou, normalizar a forma basta — nao ha' entrada nova pra
+# rejeitar.
+#
+# Nao valida: hora impossivel ('25:00') passa. Ela nao existe no banco antigo,
+# porque cadastrar_turma valida desde 11/07/2026 (Fase 8).
+_SQL_HORA_NORMALIZADA = (
+    "printf('%02d:%02d',"
+    " CAST(substr({coluna}, 1, instr({coluna}, ':') - 1) AS INTEGER),"
+    " CAST(substr({coluna}, instr({coluna}, ':') + 1) AS INTEGER))"
+)
+
+
+def _migrar_turma_aula(conn):
+    """Converte um banco no schema antigo (turmas carregam horario, sessoes sem
+    aula_id) pro novo (turma = nome+sala; aulas separadas; sessoes.aula_id).
+
+    SQLite nao tem 'DROP COLUMN' confiavel em versoes antigas, entao pra tirar as
+    colunas de horario de turmas usamos o padrao seguro: cria uma turmas_nova,
+    copia id/nome/sala_id, dropa a velha e renomeia. Antes disso, cada turma
+    antiga vira 1 aula com o horario que ela tinha (materia_id NULL), com o
+    horario normalizado pra 'HH:MM' na copia (ver _SQL_HORA_NORMALIZADA).
+
+    Atomicidade — a garantia real: quem da' a atomicidade aqui e' o BEGIN/COMMIT
+    EXPLICITO abaixo, NAO o 'with get_connection()' de inicializar_banco. Motivo:
+    o driver sqlite3 do Python (isolation_level = '', modo implicito legado) so'
+    abre transacao sozinho antes de INSERT/UPDATE/DELETE — DDL (CREATE/DROP/
+    ALTER) roda em autocommit, ou seja, fora de qualquer transacao. Sem o BEGIN
+    explicito, matar o processo no meio deixava um DROP TABLE turmas ja' gravado
+    em disco e uma turmas_nova orfa'; com ele, ou o banco migra inteiro ou fica
+    exatamente como estava (medido: ROLLBACK desfaz o CREATE/DROP/RENAME tambem).
+
+    Idempotente: se turmas ja NAO tem hora_inicio (banco novo ou ja migrado),
+    retorna sem tocar em nada. E resistente a reentrada: o INSERT em aulas mora
+    dentro da mesma transacao da recriacao de turmas, entao uma tentativa que
+    falhou no meio nao deixa aula duplicada pra proxima tentativa.
+    """
+    colunas_turmas = {r["name"] for r in conn.execute("PRAGMA table_info(turmas)").fetchall()}
+    if "hora_inicio" not in colunas_turmas:
+        return  # ja migrado (ou banco novo criado direto no schema novo)
+
+    # PRAGMA foreign_keys fica ligado em toda conexao (get_connection); como
+    # alunos/aulas/sessoes referenciam turmas(id), o DROP TABLE la' embaixo
+    # estoura IntegrityError com FK ativa. Precisamos desligar so' durante esse
+    # trecho, e o PRAGMA e' IGNORADO em silencio dentro de uma transacao aberta —
+    # por isso a ordem e' obrigatoriamente: commit() (fecha qualquer transacao
+    # implicita pendente) -> PRAGMA OFF (ai' sim pega) -> BEGIN (a FK continua
+    # desligada dentro dele) -> trabalho -> COMMIT -> PRAGMA ON.
+    conn.commit()
+    conn.execute("PRAGMA foreign_keys = OFF")
+    try:
+        conn.execute("BEGIN")
+
+        # Residuo de uma tentativa anterior interrompida: sem esse DROP, o CREATE
+        # abaixo estouraria 'table turmas_nova already exists' pra sempre e o
+        # sistema inteiro pararia de iniciar (inicializar_banco roda no main.py e
+        # em toda funcao de gestao). Com ele, retentar e' sempre possivel.
+        conn.execute("DROP TABLE IF EXISTS turmas_nova")
+
+        # 1) Cada turma antiga -> 1 aula com o horario que ela tinha (materia NULL).
+        # O horario e' NORMALIZADO na copia (ver _SQL_HORA_NORMALIZADA): banco
+        # antigo pode ter '9:00' gravado como texto, e horario aqui e' comparado
+        # como STRING no SQL — '9:00' <= '09:05' e' False, entao a aula ficaria
+        # invisivel pra buscar_aula_atual e a chamada automatica nunca ligaria
+        # naquela turma, em silencio.
+        conn.execute(
+            f"""
+            INSERT INTO aulas (turma_id, dia_semana, hora_inicio, hora_fim, materia_id)
+            SELECT id,
+                   dia_semana,
+                   {_SQL_HORA_NORMALIZADA.format(coluna="hora_inicio")},
+                   {_SQL_HORA_NORMALIZADA.format(coluna="hora_fim")},
+                   NULL
+            FROM turmas
+            """
+        )
+
+        # 2) Recria turmas sem as colunas de horario (copia id/nome/sala_id).
+        conn.execute(
+            """
+            CREATE TABLE turmas_nova (
+                id      INTEGER PRIMARY KEY AUTOINCREMENT,
+                nome    TEXT NOT NULL,
+                sala_id TEXT NOT NULL
+            )
+            """
+        )
+        conn.execute(
+            "INSERT INTO turmas_nova (id, nome, sala_id) SELECT id, nome, sala_id FROM turmas"
+        )
+        conn.execute("DROP TABLE turmas")
+        conn.execute("ALTER TABLE turmas_nova RENAME TO turmas")
+        conn.execute("COMMIT")
+    except BaseException:
+        # Qualquer erro (inclusive KeyboardInterrupt) desfaz a migracao inteira.
+        conn.execute("ROLLBACK")
+        raise
+    finally:
+        # No 'finally' porque deixar a conexao com FK desligada apos um erro faz
+        # ela aceitar linha orfa em silencio — religar tem que acontecer nos dois
+        # caminhos, sucesso e excecao.
+        conn.execute("PRAGMA foreign_keys = ON")
+
+
 def inicializar_banco():
     with get_connection() as conn:
         conn.executescript(SCHEMA)
         _migrar_coluna_foto_thumb(conn)
+        _migrar_coluna_aula_id(conn)
+        _migrar_turma_aula(conn)
 
 
-def buscar_turma_atual(sala_id):
-    """Cruza sala + dia da semana + horario atual pra achar a turma ativa agora."""
+def buscar_aula_atual(sala_id):
+    """Cruza sala + dia + horario atual pra achar a AULA em curso agora.
+
+    Substitui buscar_turma_atual: a agenda vive nas aulas agora. Junta aulas +
+    turmas (a sala e' da turma) + materias (nome, opcional). Devolve a Row com a
+    aula e o contexto da turma/materia, ou None se nao ha aula agendada pra esta
+    sala/horario. O main usa turma_id pra abrir a sessao e grava aula_id nela.
+    """
     with get_connection() as conn:
         return conn.execute(
             """
-            SELECT * FROM turmas
-            WHERE sala_id = ?
-              AND dia_semana = CAST(strftime('%w', 'now', 'localtime') AS INTEGER)
-              AND hora_inicio <= strftime('%H:%M', 'now', 'localtime')
-              AND hora_fim    >  strftime('%H:%M', 'now', 'localtime')
+            SELECT a.id AS aula_id,
+                   a.turma_id AS turma_id,
+                   t.nome AS turma_nome,
+                   t.sala_id AS sala_id,
+                   a.dia_semana AS dia_semana,
+                   a.hora_inicio AS hora_inicio,
+                   a.hora_fim AS hora_fim,
+                   a.materia_id AS materia_id,
+                   m.nome AS materia_nome
+            FROM aulas a
+            JOIN turmas t ON t.id = a.turma_id
+            LEFT JOIN materias m ON m.id = a.materia_id
+            WHERE t.sala_id = ?
+              AND a.dia_semana = CAST(strftime('%w', 'now', 'localtime') AS INTEGER)
+              AND a.hora_inicio <= strftime('%H:%M', 'now', 'localtime')
+              AND a.hora_fim    >  strftime('%H:%M', 'now', 'localtime')
+            -- Duas aulas na mesma sala/dia/horario nao passam por cadastrar_aula
+            -- (_conflito_de_horario bloqueia), mas dado editado na mao no banco
+            -- faria o LIMIT 1 escolher uma linha diferente a cada consulta. Com
+            -- o ORDER BY a escolha e' sempre a mesma.
+            ORDER BY a.hora_inicio, a.id
             LIMIT 1
             """,
             (sala_id,),
@@ -114,8 +272,9 @@ def buscar_turma_por_id(turma_id):
     """Busca uma turma pelo id, ou None se nao existe.
 
     Serve a selecao manual de turma (o professor escolhe qual turma iniciar
-    pela tela de Camera, pra apresentar). Devolve a mesma Row de buscar_turma_atual
-    pra o main.py tratar os dois caminhos igual (usa turma["id"]/turma["nome"]).
+    pela tela de Camera, pra apresentar). Devolve a Row da turma (id/nome/sala_id);
+    o caminho automatico usa buscar_aula_atual, que devolve as colunas da AULA mais
+    o contexto da turma — quem chama trata as duas formas (ver main.py).
     """
     with get_connection() as conn:
         return conn.execute(
@@ -124,16 +283,21 @@ def buscar_turma_por_id(turma_id):
         ).fetchone()
 
 
-def iniciar_sessao(turma_id):
+def iniciar_sessao(turma_id, aula_id=None):
     """Cria a sessao e ja marca todos os alunos da turma como ausentes por padrao.
 
     Assim, quem nunca for detectado durante a aula fica com presente=0 explicito
     (faltou) em vez de simplesmente nao ter linha nenhuma na chamada.
+
+    aula_id (opcional): a aula em curso quando a captura ligou automatico. Fica
+    NULL na selecao manual sem aula agendada — a sessao vale pela turma escolhida,
+    so' nao carrega materia/horario de uma aula especifica.
     """
     with get_connection() as conn:
         cursor = conn.execute(
-            "INSERT INTO sessoes (turma_id, iniciada_em) VALUES (?, datetime('now', 'localtime'))",
-            (turma_id,),
+            "INSERT INTO sessoes (turma_id, aula_id, iniciada_em) "
+            "VALUES (?, ?, datetime('now', 'localtime'))",
+            (turma_id, aula_id),
         )
         sessao_id = cursor.lastrowid
 

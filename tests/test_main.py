@@ -47,8 +47,8 @@ def test_turma_escolhida_id_existente_devolve_a_turma(banco_temporario, monkeypa
 
     with banco.get_connection() as conn:
         cursor = conn.execute(
-            "INSERT INTO turmas (nome, sala_id, dia_semana, hora_inicio, hora_fim) VALUES (?, ?, ?, ?, ?)",
-            ("3B - Historia", "sala_32A", 1, "08:00", "09:40"),
+            "INSERT INTO turmas (nome, sala_id) VALUES (?, ?)",
+            ("3B - Historia", "sala_32A"),
         )
         turma_id = cursor.lastrowid
 
@@ -166,12 +166,31 @@ def _mockar_painel(monkeypatch, pedir_saida=False):
     return PainelFalso.instancias
 
 
-def _mockar_banco(monkeypatch, turma=None, sessao_id=1):
-    """Por padrao simula 'nenhuma turma agendada' — testes que nao mexem com
-    chamada nao precisam se preocupar com Reconhecedor nem com o banco real."""
+def _mockar_banco(monkeypatch, turma=None, sessao_id=1, aula_id=99):
+    """Por padrao simula 'nenhuma aula em curso' — testes que nao mexem com
+    chamada nao precisam se preocupar com Reconhecedor nem com o banco real.
+
+    `turma` aqui representa a turma da AULA encontrada (nao selecao manual):
+    o main busca a aula em curso via buscar_aula_atual, entao simulamos essa
+    funcao devolvendo uma Row-like com as colunas que ela realmente tem
+    (aula_id/turma_id/turma_nome/sala_id) montada a partir do dict de turma
+    passado pelo teste. `aula_id` deixa o teste conferir que ele chega em
+    iniciar_sessao sem precisar repetir o valor toda vez.
+    """
     monkeypatch.setattr(m, "inicializar_banco", lambda: None)
-    monkeypatch.setattr(m, "buscar_turma_atual", lambda sala_id: turma)
-    monkeypatch.setattr(m, "iniciar_sessao", lambda turma_id: sessao_id)
+    aula = (
+        {
+            "aula_id": aula_id,
+            "turma_id": turma["id"],
+            "turma_nome": turma["nome"],
+            "sala_id": turma.get("sala_id"),
+        }
+        if turma is not None
+        else None
+    )
+    monkeypatch.setattr(m, "buscar_aula_atual", lambda sala_id: aula)
+    monkeypatch.setattr(m, "buscar_turma_por_id", lambda turma_id: turma)
+    monkeypatch.setattr(m, "iniciar_sessao", lambda turma_id, aula_id=None: sessao_id)
     monkeypatch.setattr(m, "encerrar_sessao", lambda sessao_id: None)
     monkeypatch.setattr(m, "marcar_presenca", lambda sessao_id, ra: None)
     monkeypatch.setattr(m, "registrar_engajamento", lambda sala_id, media, percentuais: None)
@@ -292,6 +311,7 @@ def test_turma_ativa_marca_presenca_uma_vez_por_aluno(monkeypatch, capsys, relog
             return [{"ra": "32TB-01", "similaridade": 0.9, "ra_candidato": "32TB-01"}]
 
     presencas_marcadas = []
+    chamadas_iniciar_sessao = []
 
     # Avanca o relogio 2s a cada frame lido, garantindo que o throttle de
     # reconhecimento (ATUALIZACAO_AGREGACAO_SEGUNDOS) libere nos dois frames.
@@ -316,14 +336,31 @@ def test_turma_ativa_marca_presenca_uma_vez_por_aluno(monkeypatch, capsys, relog
         m, "marcar_presenca", lambda sessao_id, ra: presencas_marcadas.append((sessao_id, ra))
     )
     monkeypatch.setattr(m, "inicializar_banco", lambda: None)
-    monkeypatch.setattr(m, "buscar_turma_atual", lambda sala_id: {"id": 1, "nome": "32TB - Biologia"})
-    monkeypatch.setattr(m, "iniciar_sessao", lambda turma_id: 7)
+    # buscar_aula_atual devolve a Row da AULA (nao da turma) — a selecao
+    # automatica passa a resolver a aula em curso e usar a turma dela.
+    monkeypatch.setattr(
+        m,
+        "buscar_aula_atual",
+        lambda sala_id: {"aula_id": 42, "turma_id": 1, "turma_nome": "32TB - Biologia", "sala_id": sala_id},
+    )
+    monkeypatch.setattr(
+        m, "buscar_turma_por_id", lambda turma_id: {"id": 1, "nome": "32TB - Biologia", "sala_id": None}
+    )
+
+    def iniciar_sessao_falso(turma_id, aula_id=None):
+        chamadas_iniciar_sessao.append((turma_id, aula_id))
+        return 7
+
+    monkeypatch.setattr(m, "iniciar_sessao", iniciar_sessao_falso)
     monkeypatch.setattr(m, "encerrar_sessao", lambda sessao_id: None)
     monkeypatch.setattr(m, "gerar_insights_da_sessao", lambda sessao_id: [])
     mqtt_falso = _mockar_mqtt(monkeypatch)
 
     m.main()
 
+    # A aula em curso (aula_id 42) tem que chegar em iniciar_sessao — e' assim
+    # que a sessao fica sabendo de qual aula ela veio.
+    assert chamadas_iniciar_sessao == [(1, 42)]
     assert presencas_marcadas == [(7, "32TB-01")]  # so marcou uma vez, mesmo com 2 frames
     assert "presenca confirmada: 32TB-01" in capsys.readouterr().out
 
@@ -692,8 +729,15 @@ def test_debug_identidade_so_aparece_no_frame_em_que_reconhecimento_rodou(monkey
     monkeypatch.setattr(m, "Agregador", AgregadorFalso)
     monkeypatch.setattr(m, "Reconhecedor", ReconhecedorFalso)
     monkeypatch.setattr(m, "inicializar_banco", lambda: None)
-    monkeypatch.setattr(m, "buscar_turma_atual", lambda sala_id: {"id": 1, "nome": "32TB - Biologia"})
-    monkeypatch.setattr(m, "iniciar_sessao", lambda turma_id: 7)
+    monkeypatch.setattr(
+        m,
+        "buscar_aula_atual",
+        lambda sala_id: {"aula_id": 42, "turma_id": 1, "turma_nome": "32TB - Biologia", "sala_id": sala_id},
+    )
+    monkeypatch.setattr(
+        m, "buscar_turma_por_id", lambda turma_id: {"id": 1, "nome": "32TB - Biologia", "sala_id": None}
+    )
+    monkeypatch.setattr(m, "iniciar_sessao", lambda turma_id, aula_id=None: 7)
     monkeypatch.setattr(m, "encerrar_sessao", lambda sessao_id: None)
     monkeypatch.setattr(m, "marcar_presenca", lambda sessao_id, ra: None)
     monkeypatch.setattr(m, "registrar_engajamento", lambda sala_id, media, percentuais: None)

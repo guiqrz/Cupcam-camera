@@ -22,12 +22,12 @@ def test_carregar_roster_filtra_por_turma(banco_temporario):
 
     with banco.get_connection() as conn:
         conn.execute(
-            "INSERT INTO turmas (nome, sala_id, dia_semana, hora_inicio, hora_fim) VALUES (?, ?, ?, ?, ?)",
-            ("32TB - Biologia", "sala_32A", 1, "08:00", "09:40"),
+            "INSERT INTO turmas (nome, sala_id) VALUES (?, ?)",
+            ("32TB - Biologia", "sala_32A"),
         )
         conn.execute(
-            "INSERT INTO turmas (nome, sala_id, dia_semana, hora_inicio, hora_fim) VALUES (?, ?, ?, ?, ?)",
-            ("Outra Turma", "sala_99Z", 2, "10:00", "11:40"),
+            "INSERT INTO turmas (nome, sala_id) VALUES (?, ?)",
+            ("Outra Turma", "sala_99Z"),
         )
         conn.execute("INSERT INTO alunos (ra, nome, turma_id) VALUES (?, ?, ?)", ("32TB-01", "Ana", 1))
         conn.execute("INSERT INTO alunos (ra, nome, turma_id) VALUES (?, ?, ?)", ("99ZZ-01", "Outro", 2))
@@ -53,8 +53,8 @@ def test_atualizar_roster_pega_aluno_cadastrado_apos_a_criacao(banco_temporario)
     sem precisar recriar o Reconhecedor (que reinicia o cupcam.main inteiro)."""
     with banco.get_connection() as conn:
         conn.execute(
-            "INSERT INTO turmas (nome, sala_id, dia_semana, hora_inicio, hora_fim) VALUES (?, ?, ?, ?, ?)",
-            ("32TB - Biologia", "sala_32A", 1, "08:00", "09:40"),
+            "INSERT INTO turmas (nome, sala_id) VALUES (?, ?)",
+            ("32TB - Biologia", "sala_32A"),
         )
         conn.execute("INSERT INTO alunos (ra, nome, turma_id) VALUES (?, ?, ?)", ("32TB-01", "Ana", 1))
         conn.execute(

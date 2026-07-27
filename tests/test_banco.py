@@ -3,6 +3,9 @@ import json
 
 import pytest
 
+import cupcam.gestao.aulas as gestao_aulas
+import cupcam.gestao.materias as gestao_materias
+import cupcam.gestao.turmas as gestao_turmas
 import cupcam.persistencia.banco as banco
 
 
@@ -11,7 +14,8 @@ def test_inicializar_banco_cria_todas_as_tabelas(banco_temporario):
         tabelas = {
             r["name"] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")
         }
-    assert {"turmas", "alunos", "faces_cadastradas", "sessoes", "chamada", "engajamento"} <= tabelas
+    assert {"turmas", "alunos", "faces_cadastradas", "sessoes", "chamada",
+            "engajamento", "materias", "aulas"} <= tabelas
 
 
 def test_pragmas_ativos(banco_temporario):
@@ -29,11 +33,17 @@ def test_chave_estrangeira_invalida_e_bloqueada(banco_temporario):
             )
 
 
-def _criar_turma(dia_semana, hora_inicio, hora_fim, sala_id="sala_32A"):
+def _criar_turma(sala_id="sala_32A"):
+    """Cria so' a turma (nome+sala). A agenda vive nas aulas agora.
+
+    A maioria dos testes deste arquivo so' precisa de uma turma_id valida pra
+    testar sessao/chamada/insight — nenhum horario envolvido. Quem precisa de
+    horario usa _criar_turma_com_aula.
+    """
     with banco.get_connection() as conn:
         cursor = conn.execute(
-            "INSERT INTO turmas (nome, sala_id, dia_semana, hora_inicio, hora_fim) VALUES (?, ?, ?, ?, ?)",
-            ("32TB - Biologia", sala_id, dia_semana, hora_inicio, hora_fim),
+            "INSERT INTO turmas (nome, sala_id) VALUES (?, ?)",
+            ("32TB - Biologia", sala_id),
         )
         return cursor.lastrowid
 
@@ -44,9 +54,9 @@ def _janela_de_hoje_em_volta_de_agora():
 
     O calculo ingenuo (agora - 5min / agora + 30min) quebrava rodando a suite
     perto da meia-noite: hora_fim virava "00:0X" do dia seguinte, e como
-    buscar_turma_atual compara os horarios como texto, "00:0X" < hora_inicio e
-    a turma nunca era encontrada (bug real de flakiness, visto em 10/07/2026).
-    Turma cruzando a meia-noite tambem e' invalida no sistema (cadastrar_turma
+    buscar_aula_atual compara os horarios como texto, "00:0X" < hora_inicio e
+    a aula nunca era encontrada (bug real de flakiness, visto em 10/07/2026).
+    Aula cruzando a meia-noite tambem e' invalida no sistema (cadastrar_aula
     rejeita) — o teste agora fixa os limites no proprio dia.
 
     Limitacao conhecida: exatamente as 23:59 nao existe janela valida no mesmo
@@ -61,24 +71,75 @@ def _janela_de_hoje_em_volta_de_agora():
     return int(agora.strftime("%w")), hora_inicio, hora_fim
 
 
-def test_buscar_turma_atual_encontra_turma_no_horario_certo(banco_temporario):
+def _criar_turma_com_aula(dia_semana, hora_inicio, hora_fim, sala_id="sala_32A", nome="32TB - Biologia"):
+    """Cria turma + 1 aula naquele horario. Devolve (turma_id, aula_id)."""
+    turma_id = gestao_turmas.cadastrar_turma(nome, sala_id)
+    aula_id = gestao_aulas.cadastrar_aula(turma_id, dia_semana, hora_inicio, hora_fim)
+    return turma_id, aula_id
+
+
+def test_buscar_aula_atual_encontra_aula_no_horario_certo(banco_temporario):
     dia_semana, hora_inicio, hora_fim = _janela_de_hoje_em_volta_de_agora()
-    _criar_turma(dia_semana, hora_inicio, hora_fim)
+    _criar_turma_com_aula(dia_semana, hora_inicio, hora_fim)
 
-    turma = banco.buscar_turma_atual("sala_32A")
-    assert turma is not None
-    assert turma["nome"] == "32TB - Biologia"
+    aula = banco.buscar_aula_atual("sala_32A")
+    assert aula is not None
+    assert aula["turma_nome"] == "32TB - Biologia"
+    assert aula["aula_id"] is not None
 
 
-def test_buscar_turma_atual_nao_encontra_sala_diferente(banco_temporario):
+def test_buscar_aula_atual_none_fora_do_horario(banco_temporario):
+    _criar_turma_com_aula(3, "00:00", "00:01", sala_id="sala_vazia")
+    # sala inexistente pra hora atual -> None
+    assert banco.buscar_aula_atual("sala_que_nao_existe") is None
+
+
+def test_buscar_aula_atual_nao_encontra_sala_diferente(banco_temporario):
+    """A aula existe no horario certo, mas em OUTRA sala — a busca e' por sala."""
     dia_semana, hora_inicio, hora_fim = _janela_de_hoje_em_volta_de_agora()
-    _criar_turma(dia_semana, hora_inicio, hora_fim, sala_id="sala_32A")
+    _criar_turma_com_aula(dia_semana, hora_inicio, hora_fim, sala_id="sala_32A")
 
-    assert banco.buscar_turma_atual("sala_99Z") is None
+    assert banco.buscar_aula_atual("sala_99Z") is None
+
+
+def test_buscar_aula_atual_traz_materia_quando_a_aula_tem(banco_temporario):
+    """materia_nome vem do LEFT JOIN; sem materia fica None (sessao manual/sem materia)."""
+    dia_semana, hora_inicio, hora_fim = _janela_de_hoje_em_volta_de_agora()
+    turma_id = gestao_turmas.cadastrar_turma("32TB - Biologia", "sala_32A")
+    materia_id = gestao_materias.cadastrar_materia("Biologia")
+    gestao_aulas.cadastrar_aula(turma_id, dia_semana, hora_inicio, hora_fim, materia_id=materia_id)
+
+    aula = banco.buscar_aula_atual("sala_32A")
+    assert aula is not None
+    assert aula["materia_id"] == materia_id
+    assert aula["materia_nome"] == "Biologia"
+
+
+def test_iniciar_sessao_grava_aula_id_quando_informado(banco_temporario):
+    """O caminho automatico passa a aula em curso; a sessao guarda o vinculo."""
+    dia_semana, hora_inicio, hora_fim = _janela_de_hoje_em_volta_de_agora()
+    turma_id, aula_id = _criar_turma_com_aula(dia_semana, hora_inicio, hora_fim)
+
+    sessao_id = banco.iniciar_sessao(turma_id, aula_id)
+
+    with banco.get_connection() as conn:
+        sessao = conn.execute("SELECT * FROM sessoes WHERE id = ?", (sessao_id,)).fetchone()
+    assert sessao["aula_id"] == aula_id
+
+
+def test_iniciar_sessao_sem_aula_id_deixa_null(banco_temporario):
+    """Selecao manual sem aula agendada: a sessao vale pela turma, aula_id fica NULL."""
+    turma_id = _criar_turma()
+
+    sessao_id = banco.iniciar_sessao(turma_id)
+
+    with banco.get_connection() as conn:
+        sessao = conn.execute("SELECT * FROM sessoes WHERE id = ?", (sessao_id,)).fetchone()
+    assert sessao["aula_id"] is None
 
 
 def test_buscar_turma_por_id_encontra(banco_temporario):
-    turma_id = _criar_turma(1, "08:00", "09:40")
+    turma_id = _criar_turma()
 
     turma = banco.buscar_turma_por_id(turma_id)
     assert turma is not None
@@ -91,7 +152,7 @@ def test_buscar_turma_por_id_inexistente_devolve_none(banco_temporario):
 
 
 def test_iniciar_e_encerrar_sessao(banco_temporario):
-    turma_id = _criar_turma(1, "08:00", "09:40")
+    turma_id = _criar_turma()
 
     sessao_id = banco.iniciar_sessao(turma_id)
     with banco.get_connection() as conn:
@@ -105,7 +166,7 @@ def test_iniciar_e_encerrar_sessao(banco_temporario):
 
 
 def test_marcar_presenca_insere_uma_vez_e_nao_duplica(banco_temporario):
-    turma_id = _criar_turma(1, "08:00", "09:40")
+    turma_id = _criar_turma()
     with banco.get_connection() as conn:
         conn.execute("INSERT INTO alunos (ra, nome, turma_id) VALUES (?, ?, ?)", ("32TB-01", "Ana", turma_id))
     sessao_id = banco.iniciar_sessao(turma_id)
@@ -125,7 +186,7 @@ def test_marcar_presenca_cria_linha_se_aluno_entrou_na_turma_apos_a_sessao_comec
     """Fase 6: aluno cadastrado/movido pra turma depois de iniciar_sessao() nao tem
     linha pre-criada na chamada — marcar_presenca precisa criar em vez de so tentar
     um UPDATE que não acharia nada (e falharia em silencio, sem erro nenhum)."""
-    turma_id = _criar_turma(1, "08:00", "09:40")
+    turma_id = _criar_turma()
     with banco.get_connection() as conn:
         conn.execute("INSERT INTO alunos (ra, nome, turma_id) VALUES (?, ?, ?)", ("32TB-01", "Ana", turma_id))
 
@@ -148,7 +209,7 @@ def test_marcar_presenca_cria_linha_se_aluno_entrou_na_turma_apos_a_sessao_comec
 
 
 def test_aluno_nunca_detectado_fica_marcado_como_ausente(banco_temporario):
-    turma_id = _criar_turma(1, "08:00", "09:40")
+    turma_id = _criar_turma()
     with banco.get_connection() as conn:
         conn.execute("INSERT INTO alunos (ra, nome, turma_id) VALUES (?, ?, ?)", ("32TB-01", "Ana", turma_id))
         conn.execute("INSERT INTO alunos (ra, nome, turma_id) VALUES (?, ?, ?)", ("32TB-02", "Bruno", turma_id))
@@ -196,7 +257,7 @@ def test_registrar_insight_grava_e_le_de_volta(banco_temporario):
     """Grava um insight e confirma que o payload volta desserializado, com gerado_em."""
     # insights.sessao_id tem FK pra sessoes(id) e o PRAGMA foreign_keys esta ligado,
     # entao a sessao precisa existir de verdade (em producao ela sempre existe).
-    turma_id = _criar_turma(1, "08:00", "09:40")
+    turma_id = _criar_turma()
     sessao_id = banco.iniciar_sessao(turma_id)
 
     payload = {"recomendacoes": ["variar o formato"], "baseado_em": "dados coletivos"}
@@ -214,7 +275,7 @@ def test_registrar_insight_grava_e_le_de_volta(banco_temporario):
 
 def test_registrar_insight_preserva_acentos_no_json(banco_temporario):
     """ensure_ascii=False: o texto pro professor deve ficar legivel, nao \\uXXXX."""
-    turma_id = _criar_turma(1, "08:00", "09:40")
+    turma_id = _criar_turma()
     sessao_id = banco.iniciar_sessao(turma_id)
 
     banco.registrar_insight("sala_32A", sessao_id, "recomendacao", {"texto": "atenção estável"})

@@ -1,4 +1,5 @@
 import json
+import logging
 
 import cv2
 import numpy as np
@@ -38,8 +39,8 @@ class _AppFalso:
 def _criar_turma(nome="32TB - Biologia", sala_id="sala_32A"):
     with banco.get_connection() as conn:
         cursor = conn.execute(
-            "INSERT INTO turmas (nome, sala_id, dia_semana, hora_inicio, hora_fim) VALUES (?, ?, ?, ?, ?)",
-            (nome, sala_id, 1, "08:00", "09:40"),
+            "INSERT INTO turmas (nome, sala_id) VALUES (?, ?)",
+            (nome, sala_id),
         )
         return cursor.lastrowid
 
@@ -76,13 +77,91 @@ def test_cadastrar_turma_via_entrada_sucesso(pasta_entrada, banco_temporario):
     assert (pasta_entrada / "processados" / "cadastrar_turma__turma1.json").exists()
 
 
-def test_cadastrar_turma_via_entrada_erro_vai_pra_pasta_de_erros(pasta_entrada, banco_temporario):
+def test_cadastrar_turma_via_entrada_ignora_campos_de_horario_antigos(pasta_entrada, banco_temporario):
+    """`.json` no formato antigo (com dia/hora) ainda cadastra a turma.
+
+    Dia e horario viraram AULA nesta feature; os campos extras sao ignorados em
+    vez de virar erro, pra nao quebrar arquivo ja pronto na fila de quem usa a
+    pasta entrada/.
+    """
     processar_entrada()
 
     dados = {
-        "nome": "Turma invalida", "sala_id": "sala_32A",
-        "dia_semana": 9, "hora_inicio": "08:00", "hora_fim": "09:40",  # dia_semana invalido
+        "nome": "Turma Antiga", "sala_id": "sala_32A",
+        "dia_semana": 1, "hora_inicio": "08:00", "hora_fim": "09:40",
     }
+    arquivo = pasta_entrada / "cadastrar_turma" / "turma_antiga.json"
+    arquivo.write_text(json.dumps(dados), encoding="utf-8")
+
+    processar_entrada()
+
+    with banco.get_connection() as conn:
+        turma = conn.execute("SELECT * FROM turmas WHERE nome = ?", ("Turma Antiga",)).fetchone()
+    assert turma is not None
+    assert turma["sala_id"] == "sala_32A"
+
+
+def test_cadastrar_turma_via_entrada_avisa_no_log_ao_ignorar_horario(pasta_entrada, banco_temporario, caplog):
+    """Ignorar o horario e' silencioso demais sem aviso — este teste pina o rastro.
+
+    Sem ele, um .json antigo criaria turma SEM aula nenhuma e o log so' diria
+    "turma cadastrada": ninguem descobre ate a camera nao achar turma. O aviso
+    nao pode virar erro (a turma tem que cadastrar mesmo assim).
+    """
+    processar_entrada()
+
+    dados = {
+        "nome": "Turma Com Horario", "sala_id": "sala_32A",
+        "dia_semana": 1, "hora_inicio": "08:00", "hora_fim": "09:40",
+    }
+    arquivo = pasta_entrada / "cadastrar_turma" / "turma_horario.json"
+    arquivo.write_text(json.dumps(dados), encoding="utf-8")
+
+    with caplog.at_level(logging.WARNING, logger="cupcam"):
+        processar_entrada()
+
+    avisos = [registro.getMessage() for registro in caplog.records if registro.levelno == logging.WARNING]
+    assert any("turma_horario.json" in mensagem for mensagem in avisos)
+    # Os tres campos antigos precisam ser NOMEADOS, senao o aviso nao diz o que
+    # foi descartado e quem le o log nao sabe o que refazer.
+    aviso = next(mensagem for mensagem in avisos if "turma_horario.json" in mensagem)
+    for campo in ("dia_semana", "hora_inicio", "hora_fim"):
+        assert campo in aviso
+
+    # Avisar nao pode ter custado o cadastro: a turma existe e o arquivo foi
+    # pra processados/, nao pra erros/.
+    with banco.get_connection() as conn:
+        assert conn.execute("SELECT * FROM turmas WHERE nome = ?", ("Turma Com Horario",)).fetchone() is not None
+    assert (pasta_entrada / "processados" / "cadastrar_turma__turma_horario.json").exists()
+    assert not (pasta_entrada / "erros" / "cadastrar_turma__turma_horario.json").exists()
+
+
+def test_cadastrar_turma_via_entrada_nao_avisa_sem_campo_antigo(pasta_entrada, banco_temporario, caplog):
+    """`.json` no formato novo (so nome+sala) nao pode gerar aviso nenhum.
+
+    Prova que o aviso e' condicional de verdade — um warning em todo cadastro
+    treinaria quem le o log a ignorar a mensagem.
+    """
+    processar_entrada()
+
+    dados = {"nome": "Turma Nova", "sala_id": "sala_32A"}
+    arquivo = pasta_entrada / "cadastrar_turma" / "turma_nova.json"
+    arquivo.write_text(json.dumps(dados), encoding="utf-8")
+
+    with caplog.at_level(logging.WARNING, logger="cupcam"):
+        processar_entrada()
+
+    assert [registro.getMessage() for registro in caplog.records if registro.levelno == logging.WARNING] == []
+    with banco.get_connection() as conn:
+        assert conn.execute("SELECT * FROM turmas WHERE nome = ?", ("Turma Nova",)).fetchone() is not None
+
+
+def test_cadastrar_turma_via_entrada_erro_vai_pra_pasta_de_erros(pasta_entrada, banco_temporario):
+    processar_entrada()
+
+    # Sala vazia: a turma so' valida nome/sala agora (dia/hora viraram aula, e
+    # um dia_semana invalido no .json nem chega mais na validacao — e' ignorado).
+    dados = {"nome": "Turma invalida", "sala_id": "   "}
     arquivo = pasta_entrada / "cadastrar_turma" / "turma_ruim.json"
     arquivo.write_text(json.dumps(dados), encoding="utf-8")
 

@@ -1,33 +1,32 @@
-from cupcam.gestao.turmas import DIAS_SEMANA, cadastrar_turma
+"""Wrapper interativo de cadastro de turma (conveniencia de desenvolvimento).
+
+A turma virou so' IDENTIDADE (nome + sala): dia e horario sairam daqui e viraram
+AULAS (cupcam/gestao/aulas.py), que uma turma tem varias ao longo da semana.
+Este script cadastra so' a turma; montar a grade de aulas e' feito pela tela
+Coordenacao do site (POST /admin/turmas/{id}/aulas) — deliberadamente NAO
+duplicado aqui pra este wrapper continuar fino.
+"""
+
+from cupcam.gestao.turmas import cadastrar_turma
 
 
 def _obter_dados():
     nome = input("Nome da turma (ex.: 32TB - Biologia): ").strip()
     sala_id = input("ID da sala (ex.: sala_32A): ").strip()
-    dia_semana = input("Dia da semana (0=domingo ... 6=sabado): ").strip()
-    hora_inicio = input("Hora de inicio (HH:MM): ").strip()
-    hora_fim = input("Hora de fim (HH:MM): ").strip()
-    return nome, sala_id, dia_semana, hora_inicio, hora_fim
+    return nome, sala_id
 
 
 def main():
-    nome, sala_id, dia_semana_texto, hora_inicio, hora_fim = _obter_dados()
-
-    if not dia_semana_texto.isdigit():
-        print("Erro: dia da semana deve ser um numero de 0 (domingo) a 6 (sabado).")
-        return
-    dia_semana = int(dia_semana_texto)
+    nome, sala_id = _obter_dados()
 
     try:
-        turma_id = cadastrar_turma(nome, sala_id, dia_semana, hora_inicio, hora_fim)
+        turma_id = cadastrar_turma(nome, sala_id)
     except ValueError as erro:
         print(f"Erro: {erro}")
         return
 
-    print(
-        f"Turma '{nome}' cadastrada (id={turma_id}) — sala {sala_id}, "
-        f"{DIAS_SEMANA[dia_semana]}, {hora_inicio} as {hora_fim}."
-    )
+    print(f"Turma '{nome}' cadastrada (id={turma_id}) — sala {sala_id}.")
+    print("Cadastre as aulas (dia + horario + materia) pela tela Coordenacao do site.")
 
 
 if __name__ == "__main__":

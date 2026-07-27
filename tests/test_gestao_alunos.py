@@ -165,9 +165,10 @@ def test_face_analysis_e_cacheado_por_det_size(monkeypatch):
 
 
 def _criar_turma(conn, nome, sala_id="sala_32A"):
+    """Turma e' so' identidade agora (nome + sala) — a agenda vive em `aulas`."""
     cursor = conn.execute(
-        "INSERT INTO turmas (nome, sala_id, dia_semana, hora_inicio, hora_fim) VALUES (?, ?, ?, ?, ?)",
-        (nome, sala_id, 1, "08:00", "09:40"),
+        "INSERT INTO turmas (nome, sala_id) VALUES (?, ?)",
+        (nome, sala_id),
     )
     return cursor.lastrowid
 
@@ -359,7 +360,7 @@ def _thumb(ra):
 
 def test_cadastrar_aluno_sem_foto_nao_cria_face(banco_temporario):
     inicializar_banco()
-    tid = cadastrar_turma("T1", "SALA-1", 1, "08:00", "09:00")
+    tid = cadastrar_turma("T1", "SALA-1")
     cadastrar_aluno_por_id("111", "Ana", tid, embedding=None, thumb=None)
     assert not _tem_face("111")
     assert _thumb("111") is None
@@ -367,7 +368,7 @@ def test_cadastrar_aluno_sem_foto_nao_cria_face(banco_temporario):
 
 def test_cadastrar_aluno_com_foto_cria_face_e_thumb(banco_temporario):
     inicializar_banco()
-    tid = cadastrar_turma("T1", "SALA-1", 1, "08:00", "09:00")
+    tid = cadastrar_turma("T1", "SALA-1")
     cadastrar_aluno_por_id("222", "Bia", tid, embedding=b"emb", thumb=b"thumbjpeg")
     assert _tem_face("222")
     assert _thumb("222") == b"thumbjpeg"
@@ -375,8 +376,8 @@ def test_cadastrar_aluno_com_foto_cria_face_e_thumb(banco_temporario):
 
 def test_editar_aluno_manter_foto_muda_so_nome_e_turma(banco_temporario):
     inicializar_banco()
-    t1 = cadastrar_turma("T1", "SALA-1", 1, "08:00", "09:00")
-    t2 = cadastrar_turma("T2", "SALA-2", 2, "08:00", "09:00")
+    t1 = cadastrar_turma("T1", "SALA-1")
+    t2 = cadastrar_turma("T2", "SALA-2")
     cadastrar_aluno_por_id("333", "Carla", t1, embedding=b"emb", thumb=b"thumb1")
     editar_aluno("333", "Carla Nova", t2, acao_foto="manter")
     with get_connection() as conn:
@@ -387,7 +388,7 @@ def test_editar_aluno_manter_foto_muda_so_nome_e_turma(banco_temporario):
 
 def test_editar_aluno_remover_foto_apaga_face_e_thumb(banco_temporario):
     inicializar_banco()
-    t1 = cadastrar_turma("T1", "SALA-1", 1, "08:00", "09:00")
+    t1 = cadastrar_turma("T1", "SALA-1")
     cadastrar_aluno_por_id("444", "Duda", t1, embedding=b"emb", thumb=b"thumb1")
     editar_aluno("444", "Duda", t1, acao_foto="remover")
     assert not _tem_face("444") and _thumb("444") is None
@@ -395,7 +396,7 @@ def test_editar_aluno_remover_foto_apaga_face_e_thumb(banco_temporario):
 
 def test_editar_aluno_nova_foto_troca_embedding_e_thumb(banco_temporario):
     inicializar_banco()
-    t1 = cadastrar_turma("T1", "SALA-1", 1, "08:00", "09:00")
+    t1 = cadastrar_turma("T1", "SALA-1")
     cadastrar_aluno_por_id("555", "Edu", t1, embedding=b"velho", thumb=b"thumbvelho")
     editar_aluno("555", "Edu", t1, embedding=b"novo", thumb=b"thumbnovo", acao_foto="nova")
     with get_connection() as conn:
@@ -413,7 +414,7 @@ def test_editar_aluno_acao_foto_invalida_levanta_valueerror(banco_temporario):
     """acao_foto fora do conjunto conhecido nao pode virar "manter" em silencio: um typo
     numa remocao de biometria retornaria sucesso com a foto intacta."""
     inicializar_banco()
-    t1 = cadastrar_turma("T1", "SALA-1", 1, "08:00", "09:00")
+    t1 = cadastrar_turma("T1", "SALA-1")
     cadastrar_aluno_por_id("556", "Edu", t1, embedding=b"emb", thumb=b"thumb")
 
     with pytest.raises(ValueError, match="acao_foto"):
@@ -427,7 +428,7 @@ def test_cadastrar_aluno_por_id_recadastro_sem_foto_preserva_thumb(banco_tempora
     gravada. O INSERT OR REPLACE substitui a linha inteira, entao passar thumb=None
     zerava a coluna silenciosamente — atinge o fluxo diario da pasta entrada/."""
     inicializar_banco()
-    t1 = cadastrar_turma("T1", "SALA-1", 1, "08:00", "09:00")
+    t1 = cadastrar_turma("T1", "SALA-1")
     cadastrar_aluno_por_id("557", "Edu", t1, embedding=b"emb", thumb=b"thumbvelha")
 
     cadastrar_aluno_por_id("557", "Eduardo", t1)
@@ -442,7 +443,7 @@ def test_cadastrar_aluno_recadastro_preserva_thumb(banco_temporario):
     """Mesmo caso pelo caminho por nome de turma (tools/ e pasta entrada/), que passa
     thumb=None fixo."""
     inicializar_banco()
-    t1 = cadastrar_turma("T1", "SALA-1", 1, "08:00", "09:00")
+    t1 = cadastrar_turma("T1", "SALA-1")
     cadastrar_aluno_por_id("558", "Edu", t1, embedding=b"emb", thumb=b"thumbvelha")
 
     cadastrar_aluno("558", "Eduardo", "T1", b"embedding-novo")

@@ -11,6 +11,12 @@ logger = logging.getLogger("cupcam")
 _SUBPASTAS = ("cadastrar_turma", "cadastrar_aluno", "mudar_turma", "deletar_aluno", "processados", "erros")
 _EXTENSOES_FOTO = (".jpg", ".jpeg", ".png")
 
+# Campos que a turma tinha ANTES de aula virar entidade propria. Um .json escrito
+# no formato antigo ainda e' aceito (a fila de quem ja tinha arquivo pronto nao
+# pode quebrar), mas o horario que ele pede nao tem mais onde ser gravado pela
+# pasta entrada/ — quem cria aula agora e' a tela Coordenacao do site.
+_CAMPOS_DE_HORARIO_ANTIGOS = ("dia_semana", "hora_inicio", "hora_fim")
+
 
 def _garantir_estrutura(pasta_entrada):
     for subpasta in _SUBPASTAS:
@@ -59,14 +65,34 @@ def _registrar_erro(caminho_json, mensagem, pasta_entrada):
     logger.warning(f"[entrada] {caminho_json.name} rejeitado: {mensagem}")
 
 
+def _avisar_campos_de_horario_ignorados(caminho_json, dados):
+    """Loga um aviso quando o .json traz horario no formato antigo de turma.
+
+    Nao levanta erro: o cadastro segue normalmente e o arquivo vai pra
+    processados/. O objetivo e' so' deixar rastro no cupcam.log de que o
+    agendamento pedido nao foi criado, pra quem escreveu o arquivo saber que
+    ainda precisa cadastrar a aula pela tela Coordenacao.
+    """
+    presentes = [campo for campo in _CAMPOS_DE_HORARIO_ANTIGOS if campo in dados]
+    if presentes:
+        logger.warning(
+            f"[entrada] {caminho_json.name}: campo(s) {', '.join(presentes)} ignorado(s) — "
+            "horario agora e' uma AULA, cadastre a aula da turma pela tela Coordenacao"
+        )
+
+
 def _processar_cadastrar_turma(pasta_entrada):
     for caminho in sorted((pasta_entrada / "cadastrar_turma").glob("*.json")):
         try:
             dados = json.loads(caminho.read_text(encoding="utf-8"))
-            turma_id = cadastrar_turma(
-                dados["nome"], dados["sala_id"], int(dados["dia_semana"]),
-                dados["hora_inicio"], dados["hora_fim"],
-            )
+            # A turma virou so' identidade (nome + sala): dia/hora sairam dela e
+            # viraram AULAS. Um .json antigo que ainda traga dia_semana/hora_*
+            # continua sendo aceito (rejeitar mandaria toda a fila pre-existente
+            # pra erros/), mas o horario e' DESCARTADO — sem o aviso abaixo, a
+            # turma nasceria sem aula nenhuma e ninguem perceberia ate a camera
+            # nao achar turma em buscar_aula_atual.
+            _avisar_campos_de_horario_ignorados(caminho, dados)
+            turma_id = cadastrar_turma(dados["nome"], dados["sala_id"])
             _registrar_sucesso(caminho, f"turma '{dados['nome']}' cadastrada (id={turma_id})", pasta_entrada)
         except Exception as erro:
             # Excecao generica de proposito: uma falha inesperada num arquivo (ex.:
