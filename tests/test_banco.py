@@ -1,5 +1,6 @@
 import datetime
 import json
+import sqlite3
 
 import pytest
 
@@ -337,3 +338,41 @@ def test_inicializar_banco_e_idempotente_com_coluna_existente(banco_temporario):
     with banco.get_connection() as conn:
         colunas = {linha["name"] for linha in conn.execute("PRAGMA table_info(alunos)").fetchall()}
     assert "foto_thumb" in colunas
+
+
+def test_with_get_connection_fecha_a_conexao(banco_temporario):
+    """O `with` tem que FECHAR a conexao, nao so' commitar.
+
+    O sqlite3 do Python usa o `with` pra transacao (commit/rollback) e deixa a
+    conexao ABERTA no fim do bloco. Como todo o projeto escreve
+    `with get_connection() as conn:`, isso vazava um handle por chamada, liberado
+    so' quando o coletor de lixo passasse. No Windows, handle aberto trava
+    rename/delete do arquivo — foi o que atrapalhou a troca do banco em 27/07.
+    """
+    with banco.get_connection() as conn:
+        conn.execute("SELECT 1")
+
+    with pytest.raises(sqlite3.ProgrammingError, match="closed"):
+        conn.execute("SELECT 1")
+
+
+def test_with_get_connection_commita_antes_de_fechar(banco_temporario):
+    """Fechar no fim do bloco nao pode custar o commit que o `with` ja garantia."""
+    with banco.get_connection() as conn:
+        conn.execute("INSERT INTO turmas (nome, sala_id) VALUES (?, ?)", ("3B", "sala_3B"))
+
+    with banco.get_connection() as conn:
+        nomes = {linha["nome"] for linha in conn.execute("SELECT nome FROM turmas")}
+    assert "3B" in nomes
+
+
+def test_with_get_connection_desfaz_a_transacao_quando_da_erro(banco_temporario):
+    """Erro dentro do bloco continua fazendo rollback, e a conexao fecha do mesmo jeito."""
+    with pytest.raises(ValueError):
+        with banco.get_connection() as conn:
+            conn.execute("INSERT INTO turmas (nome, sala_id) VALUES (?, ?)", ("9Z", "sala_9Z"))
+            raise ValueError("falha no meio da transacao")
+
+    with banco.get_connection() as conn:
+        nomes = {linha["nome"] for linha in conn.execute("SELECT nome FROM turmas")}
+    assert "9Z" not in nomes

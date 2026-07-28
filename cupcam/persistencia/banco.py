@@ -1,3 +1,4 @@
+import contextlib
 import json
 import sqlite3
 
@@ -83,12 +84,29 @@ CREATE TABLE IF NOT EXISTS insights (
 """
 
 
+@contextlib.contextmanager
 def get_connection():
+    """Conexao com o banco, pra usar sempre como `with get_connection() as conn:`.
+
+    No fim do bloco a transacao e' fechada (commit, ou rollback se subiu excecao)
+    e a conexao e' FECHADA de verdade.
+
+    O detalhe que exige este wrapper: usar o `with` direto num sqlite3.Connection
+    cuida da transacao mas deixa a conexao ABERTA — `with sqlite3.connect(...)`
+    nao e' `with open(...)`. Como o projeto inteiro escreve
+    `with get_connection() as conn:`, cada chamada vazava um handle ate o coletor
+    de lixo passar. No Windows, um handle aberto trava rename/delete do arquivo,
+    e o -wal so' e' integrado ao .db quando a ultima conexao fecha.
+    """
     conn = sqlite3.connect(DB_PATH)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
     conn.execute("PRAGMA journal_mode = WAL")
-    return conn
+    try:
+        with conn:  # commit no sucesso, rollback se o bloco levantar
+            yield conn
+    finally:
+        conn.close()
 
 
 def _migrar_coluna_foto_thumb(conn):
