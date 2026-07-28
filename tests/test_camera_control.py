@@ -3,6 +3,7 @@ import os
 import signal
 import subprocess
 import sys
+import time
 
 import pytest
 
@@ -138,6 +139,49 @@ def test_desligar_fallback_sigterm_se_nao_morre(caminhos, monkeypatch):
     assert resultado == {"parado": True}
     assert sinais == [(999, signal.CTRL_BREAK_EVENT), (999, signal.SIGTERM)]
     assert not caminhos["pid"].exists()
+
+
+def test_pid_vivo_detecta_processo_ja_encerrado(caminhos):
+    """Processo REAL que ja terminou tem que ser lido como morto.
+
+    Sem mock de proposito: o bug so' aparece contra o SO. No Windows,
+    os.kill(pid, 0) sozinho nao serve — um processo encerrado cujo handle ainda
+    exista responde como vivo, e o PID demora a ser reciclado. E' o que fazia
+    desligar() esperar os 10s inteiros mesmo quando a camera ja tinha encerrado
+    direitinho.
+    """
+    processo = subprocess.Popen([sys.executable, "-c", "pass"])
+    processo.wait()
+
+    assert cc._pid_vivo(processo.pid) is False
+
+
+def test_pid_vivo_detecta_processo_rodando():
+    """Contraprova do teste acima: processo de verdade vivo continua dando True."""
+    processo = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+    try:
+        assert cc._pid_vivo(processo.pid) is True
+    finally:
+        processo.kill()
+        processo.wait()
+
+
+def test_esperar_morte_retorna_logo_quando_o_processo_ja_morreu(caminhos):
+    """_esperar_morte nao pode gastar o timeout inteiro com um processo ja morto.
+
+    Mede o tempo de parede: antes do fix, o zumbi era lido como vivo e a funcao
+    so' voltava depois do timeout completo. O limite generoso (2s pra um timeout
+    de 10s) evita teste instavel em maquina lenta e ainda reprova o bug.
+    """
+    processo = subprocess.Popen([sys.executable, "-c", "pass"])
+    processo.wait()
+
+    inicio = time.monotonic()
+    resultado = cc._esperar_morte(processo.pid, timeout=10.0)
+    decorrido = time.monotonic() - inicio
+
+    assert resultado is True
+    assert decorrido < 2.0, f"gastou {decorrido:.1f}s esperando um processo ja morto"
 
 
 def test_desligar_tolera_processo_que_morreu_durante_a_espera(caminhos, monkeypatch):

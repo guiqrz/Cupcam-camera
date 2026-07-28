@@ -33,9 +33,18 @@ import time
 
 from cupcam.config import CAMERA_PID_PATH, ESTADO_CAMERA_PATH
 
+if sys.platform == "win32":
+    import ctypes
+
 _FRESCOR_MAXIMO_SEGUNDOS = 3.0
 _TIMEOUT_PARADA_SEGUNDOS = 10.0
 _FORMATO_TIMESTAMP = "%Y-%m-%dT%H:%M:%S"
+
+# Constantes do Win32 usadas por _pid_vivo. GetExitCodeProcess devolve
+# STILL_ACTIVE enquanto o processo roda; PROCESS_QUERY_LIMITED_INFORMATION e' o
+# direito minimo pra consultar isso.
+_STILL_ACTIVE = 259
+_PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 
 
 class CameraJaRodando(Exception):
@@ -43,19 +52,40 @@ class CameraJaRodando(Exception):
 
 
 def _pid_vivo(pid):
-    """True se existe um processo com esse PID. os.kill(pid, 0) nao mata —
-    so' testa: sem erro = vivo, ProcessLookupError/OSError = morto.
+    """True se o processo com esse PID ainda esta em execucao.
 
-    Cuidado no Windows: um processo que ja encerrou mas cujo handle continua
-    aberto (zumbi) ainda responde aqui como vivo, porque o PID so' some de vez
-    quando o ultimo handle fecha. Por isso _esperar_morte pode estourar o
-    timeout mesmo com o encerramento tendo funcionado — ver o tratamento do
-    SIGTERM em desligar()."""
-    try:
-        os.kill(pid, 0)
-    except OSError:
+    No Windows perguntamos o codigo de saida direto ao SO: STILL_ACTIVE (259)
+    significa rodando, qualquer outro valor significa que ja terminou. E' preciso
+    porque os.kill(pid, 0) nao serve pra isso aqui — um processo ENCERRADO cujo
+    handle ainda exista em algum lugar continua respondendo como vivo, e era isso
+    que fazia _esperar_morte gastar os 10s inteiros (e ainda concluir errado) toda
+    vez que a camera encerrava normalmente.
+
+    Fora do Windows vale o os.kill(pid, 0) de sempre: sem erro = vivo,
+    ProcessLookupError/OSError = morto.
+    """
+    if sys.platform != "win32":
+        try:
+            os.kill(pid, 0)
+        except OSError:
+            return False
+        return True
+
+    kernel32 = ctypes.windll.kernel32
+    # PROCESS_QUERY_LIMITED_INFORMATION: o direito minimo pra ler o codigo de
+    # saida. Nao permite mexer no processo, so' perguntar como ele esta.
+    handle = kernel32.OpenProcess(_PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+    if not handle:
+        # Sem handle nao ha processo consultavel (PID inexistente ou sem acesso):
+        # nos dois casos nao e' a nossa camera rodando.
         return False
-    return True
+    try:
+        codigo = ctypes.c_ulong()
+        if not kernel32.GetExitCodeProcess(handle, ctypes.byref(codigo)):
+            return False
+        return codigo.value == _STILL_ACTIVE
+    finally:
+        kernel32.CloseHandle(handle)
 
 
 def _estado_fresco(estado):
@@ -144,19 +174,17 @@ def desligar():
         return {"parado": False}
     os.kill(pid, signal.CTRL_BREAK_EVENT)
     if not _esperar_morte(pid, _TIMEOUT_PARADA_SEGUNDOS):
-        # Ultimo recurso, para um processo que travou e nao respondeu ao
-        # CTRL_BREAK. No Windows, SIGTERM vira TerminateProcess: mata na hora,
+        # Ultimo recurso, para um processo que travou de verdade e nao respondeu
+        # ao CTRL_BREAK. No Windows, SIGTERM vira TerminateProcess: mata na hora,
         # SEM rodar o finally do main — a sessao fica sem encerrada_em e sem
         # insights. Nao corrompe o banco (o WAL cobre isso), so' perde o
         # fechamento limpo.
         #
-        # O PermissionError e' esperado e nao e' erro: os.kill(pid, 0) do
-        # _pid_vivo so' falha quando o PID sumiu de vez, entao um processo que
-        # JA encerrou direitinho mas ainda tem handle aberto (zumbi) e' lido
-        # como vivo e faz _esperar_morte estourar o timeout a toa. O SIGTERM
-        # cai num processo morto e o Windows recusa com 'Acesso negado'. Antes
-        # isso subia e virava HTTP 500 no botao "Desligar" com a camera ja
-        # parada.
+        # O except cobre a corrida: entre _esperar_morte desistir e o sinal sair,
+        # o processo pode ter terminado sozinho. Ai o Windows recusa o SIGTERM
+        # com PermissionError, ou o PID ja sumiu (ProcessLookupError) — nos dois
+        # casos o processo nao esta mais rodando, que era o objetivo. Sem isso a
+        # excecao subia e virava HTTP 500 no botao "Desligar".
         try:
             os.kill(pid, signal.SIGTERM)
         except OSError:
