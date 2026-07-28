@@ -16,6 +16,11 @@ def caminhos(tmp_path, monkeypatch):
     pid = tmp_path / "camera.pid"
     monkeypatch.setattr(cc, "ESTADO_CAMERA_PATH", str(estado))
     monkeypatch.setattr(cc, "CAMERA_PID_PATH", str(pid))
+    # ligar() reconcilia sessoes orfas antes de subir o processo. Estes testes
+    # nao usam banco_temporario, entao sem o stub a chamada iria no cupcam.db
+    # de verdade. Quem testa a reconciliacao em si e' test_banco.py; aqui so'
+    # nos importa que ligar() a invoque (ver test_ligar_reconcilia_*).
+    monkeypatch.setattr(cc, "reconciliar_sessoes_abertas", lambda: [])
     return {"estado": estado, "pid": pid}
 
 
@@ -63,7 +68,8 @@ def test_ligar_dispara_processo_e_grava_pid(caminhos, monkeypatch):
     monkeypatch.setattr(cc, "_camera_ativa", lambda: False)
 
     resultado = cc.ligar()
-    assert resultado == {"iniciando": True}
+    assert resultado["iniciando"] is True
+    assert resultado["sessoes_reconciliadas"] == []
     assert caminhos["pid"].read_text(encoding="utf-8").strip() == "4242"
 
     # Reforco (item 3 do review): o FakePopen acima engole *a/**k, entao um cwd
@@ -105,6 +111,41 @@ def test_ligar_recusa_se_ja_rodando(caminhos, monkeypatch):
     monkeypatch.setattr(cc, "_camera_ativa", lambda: True)
     with pytest.raises(cc.CameraJaRodando):
         cc.ligar()
+
+
+def test_ligar_reconcilia_sessoes_orfas_antes_de_subir(caminhos, monkeypatch):
+    """A limpeza roda ANTES do Popen: a sessao nova nunca nasce com uma antiga aberta."""
+    ordem = []
+
+    class FakePopen:
+        def __init__(self, *a, **k):
+            ordem.append("popen")
+            self.pid = 4244
+
+    monkeypatch.setattr(cc.subprocess, "Popen", FakePopen)
+    monkeypatch.setattr(cc, "_camera_ativa", lambda: False)
+    monkeypatch.setattr(
+        cc, "reconciliar_sessoes_abertas", lambda: ordem.append("reconciliar") or [10]
+    )
+
+    resultado = cc.ligar()
+
+    assert ordem == ["reconciliar", "popen"]
+    assert resultado["sessoes_reconciliadas"] == [10]
+
+
+def test_ligar_nao_reconcilia_com_camera_ativa(caminhos, monkeypatch):
+    """Guard central: com a camera viva, uma sessao aberta esta LEGITIMAMENTE em
+    andamento e nao pode ser fechada. Como a recusa vem antes da reconciliacao,
+    o caminho de limpeza nunca e' alcancado."""
+    chamou = []
+    monkeypatch.setattr(cc, "_camera_ativa", lambda: True)
+    monkeypatch.setattr(cc, "reconciliar_sessoes_abertas", lambda: chamou.append(True) or [])
+
+    with pytest.raises(cc.CameraJaRodando):
+        cc.ligar()
+
+    assert chamou == []
 
 
 def test_desligar_sem_processo_e_idempotente(caminhos):

@@ -17,6 +17,11 @@ no Windows e' TerminateProcess: mata na hora, SEM rodar o finally. A sessao fica
 sem encerrada_em e sem insights; o banco nao corrompe (o WAL cobre isso). E' so'
 pra processo travado de verdade.
 
+Essa sessao meio-aberta (que tambem sobra de crash ou queda de energia) e'
+recuperada no ligar() seguinte, por reconciliar_sessoes_abertas: sem camera em
+execucao, nenhuma sessao aberta pode estar legitimamente em andamento. Os
+insights daquela sessao continuam perdidos — so' o `finally` os gera.
+
 Tradeoff aceito: existe uma janela TOCTOU minima entre checar _pid_vivo e
 enviar o sinal, onde o PID poderia em teoria ja ter sido reciclado pelo SO
 pra outro processo — aceitavel de proposito por ser app local single-user,
@@ -32,6 +37,7 @@ import sys
 import time
 
 from cupcam.config import CAMERA_PID_PATH, ESTADO_CAMERA_PATH
+from cupcam.persistencia.banco import reconciliar_sessoes_abertas
 
 if sys.platform == "win32":
     import ctypes
@@ -147,6 +153,16 @@ def ligar(turma_id=None):
     """
     if _camera_ativa():
         raise CameraJaRodando("uma camera ja esta em execucao")
+
+    # Daqui pra baixo nao ha camera em execucao, entao NENHUMA sessao aberta no
+    # banco pode estar legitimamente em andamento: o que sobrou e' orfao de um
+    # processo morto sem rodar o finally (ver reconciliar_sessoes_abertas). Este
+    # e' o unico ponto do sistema onde essa garantia existe de graca — por isso
+    # a limpeza mora aqui, e nao na subida da API, que pode ocorrer com a camera
+    # ja rodando. Fechar antes do Popen tambem evita a sessao nova nascer com
+    # uma antiga ainda aberta, que era o que acontecia no banco real.
+    reconciliadas = reconciliar_sessoes_abertas()
+
     # Ambiente do filho: herda o nosso e, se veio turma escolhida, injeta o id.
     # So' setamos quando ha escolha — sem a var, o main cai no automatico.
     ambiente = os.environ.copy()
@@ -163,7 +179,9 @@ def ligar(turma_id=None):
     )
     with open(CAMERA_PID_PATH, "w", encoding="utf-8") as arquivo:
         arquivo.write(str(processo.pid))
-    return {"iniciando": True}
+    # sessoes_reconciliadas: ids das sessoes orfas fechadas nesta chamada. Quase
+    # sempre vazia; quando nao esta, houve um encerramento sujo antes.
+    return {"iniciando": True, "sessoes_reconciliadas": reconciliadas}
 
 
 def desligar():
