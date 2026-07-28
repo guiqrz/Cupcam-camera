@@ -140,6 +140,32 @@ def test_desligar_fallback_sigterm_se_nao_morre(caminhos, monkeypatch):
     assert not caminhos["pid"].exists()
 
 
+def test_desligar_tolera_processo_que_morreu_durante_a_espera(caminhos, monkeypatch):
+    """O CTRL_BREAK funcionou e o processo morreu, mas _esperar_morte nao percebeu.
+
+    No Windows, os.kill(pid, 0) so' falha se o PID nao existir mais: um processo
+    ja encerrado cujo handle ainda esta aberto (zumbi) continua respondendo como
+    vivo, entao _esperar_morte estoura o timeout mesmo com o encerramento tendo
+    dado certo. O SIGTERM de ultimo recurso cai num processo morto e o Windows
+    devolve PermissionError(13, 'Acesso negado') — que subia sem tratamento e
+    virava HTTP 500 no botao "Desligar" do app, mesmo com a camera ja parada.
+    """
+    caminhos["pid"].write_text("555", encoding="utf-8")
+    monkeypatch.setattr(cc, "_pid_vivo", lambda pid: True)
+    monkeypatch.setattr(cc, "_esperar_morte", lambda pid, timeout: False)
+
+    def kill_que_recusa(pid, sig):
+        if sig == signal.SIGTERM:
+            raise PermissionError(13, "Acesso negado")
+
+    monkeypatch.setattr(cc.os, "kill", kill_que_recusa)
+
+    resultado = cc.desligar()
+
+    assert resultado == {"parado": True}
+    assert not caminhos["pid"].exists(), "o PID precisa ser limpo mesmo nesse caminho"
+
+
 def test_ler_estado_parada_com_json_velho_no_disco(caminhos):
     """Item 2 do review: processo morreu, mas o estado_camera.json de uma sessao
     anterior ainda esta no disco com timestamp antigo. _estado_fresco roda de

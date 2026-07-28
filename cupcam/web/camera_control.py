@@ -8,9 +8,14 @@ Instancia unica: a webcam e' exclusiva. ligar() recusa se ja ha camera viva,
 detectada por PID vivo OU estado_camera.json fresco (cobre camera ligada por um
 `py -m cupcam.main` manual, sem pid nosso).
 
-Parada limpa: CTRL_BREAK_EVENT equivale ao Ctrl+C do terminal — o finally do
-main encerra a sessao, gera insights e libera a camera. terminate() so' se
-travar (aqui sem insights, caso de processo pendurado).
+Parada limpa: CTRL_BREAK_EVENT chega no main como SIGBREAK, que la' esta
+registrado pra levantar KeyboardInterrupt (ver cupcam/main.py) — o finally
+encerra a sessao, gera insights e libera a camera.
+
+Se o processo nao morrer dentro de _TIMEOUT_PARADA_SEGUNDOS, vem o SIGTERM, que
+no Windows e' TerminateProcess: mata na hora, SEM rodar o finally. A sessao fica
+sem encerrada_em e sem insights; o banco nao corrompe (o WAL cobre isso). E' so'
+pra processo travado de verdade.
 
 Tradeoff aceito: existe uma janela TOCTOU minima entre checar _pid_vivo e
 enviar o sinal, onde o PID poderia em teoria ja ter sido reciclado pelo SO
@@ -39,7 +44,13 @@ class CameraJaRodando(Exception):
 
 def _pid_vivo(pid):
     """True se existe um processo com esse PID. os.kill(pid, 0) nao mata —
-    so' testa: sem erro = vivo, ProcessLookupError/OSError = morto."""
+    so' testa: sem erro = vivo, ProcessLookupError/OSError = morto.
+
+    Cuidado no Windows: um processo que ja encerrou mas cujo handle continua
+    aberto (zumbi) ainda responde aqui como vivo, porque o PID so' some de vez
+    quando o ultimo handle fecha. Por isso _esperar_morte pode estourar o
+    timeout mesmo com o encerramento tendo funcionado — ver o tratamento do
+    SIGTERM em desligar()."""
     try:
         os.kill(pid, 0)
     except OSError:
@@ -133,7 +144,26 @@ def desligar():
         return {"parado": False}
     os.kill(pid, signal.CTRL_BREAK_EVENT)
     if not _esperar_morte(pid, _TIMEOUT_PARADA_SEGUNDOS):
-        os.kill(pid, signal.SIGTERM)  # ultimo recurso: processo travado, sem insights
+        # Ultimo recurso, para um processo que travou e nao respondeu ao
+        # CTRL_BREAK. No Windows, SIGTERM vira TerminateProcess: mata na hora,
+        # SEM rodar o finally do main — a sessao fica sem encerrada_em e sem
+        # insights. Nao corrompe o banco (o WAL cobre isso), so' perde o
+        # fechamento limpo.
+        #
+        # O PermissionError e' esperado e nao e' erro: os.kill(pid, 0) do
+        # _pid_vivo so' falha quando o PID sumiu de vez, entao um processo que
+        # JA encerrou direitinho mas ainda tem handle aberto (zumbi) e' lido
+        # como vivo e faz _esperar_morte estourar o timeout a toa. O SIGTERM
+        # cai num processo morto e o Windows recusa com 'Acesso negado'. Antes
+        # isso subia e virava HTTP 500 no botao "Desligar" com a camera ja
+        # parada.
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except OSError:
+            # Cobre PermissionError (processo zumbi) e ProcessLookupError (PID
+            # ja sumiu): nos dois casos o processo nao esta mais rodando, que e'
+            # justamente o que desligar() queria.
+            pass
     _limpar_pid()
     return {"parado": True}
 
