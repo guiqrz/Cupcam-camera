@@ -1,6 +1,7 @@
 import json
 import pytest
 
+from cupcam import modos
 from cupcam.web.estado_camera import montar_estado, escrever_estado
 
 
@@ -63,3 +64,61 @@ def test_escrever_estado_gera_json_lido_de_volta(tmp_path):
     lido = json.loads(caminho.read_text(encoding="utf-8"))
     assert lido["pid"] == 9
     assert lido["turma"]["nome"] == "A"
+
+
+# --- modo da camera no estado ao vivo ----------------------------------------
+
+
+def test_estado_sem_modo_explicito_e_aula():
+    """Compatibilidade: chamada antiga (sem `modo`) segue valendo como Aula."""
+    estado = montar_estado(
+        pid=1, turma=None, sessao_id=None, presentes=0, total=0,
+        resultado=_resultado(), fps=8.0, mqtt=False,
+    )
+    assert estado["modo"] == modos.AULA
+    assert estado["mede_atencao"] is True
+
+
+@pytest.mark.parametrize("modo", [modos.DESCANSO, modos.PROVA])
+def test_modo_sem_engajamento_marca_que_nao_mede(modo):
+    """O site precisa distinguir '0% disperso' de 'nao estamos medindo'."""
+    estado = montar_estado(
+        pid=1, turma=None, sessao_id=None, presentes=0, total=0,
+        resultado={}, fps=8.0, mqtt=False, modo=modo,
+    )
+    assert estado["modo"] == modo
+    assert estado["mede_atencao"] is False
+    assert estado["pct_desatento"] == 0.0
+
+
+def test_modo_sem_engajamento_nunca_dispara_alerta():
+    """Sem medir atencao, o zero e' ausencia de dado — nao pode virar 'turma dispersa'.
+
+    Passa percentuais altos de proposito: mesmo assim o alerta fica desligado,
+    porque naquele modo esses numeros seriam sobra da ultima leitura em Aula.
+    """
+    estado = montar_estado(
+        pid=1, turma=None, sessao_id=None, presentes=0, total=0,
+        resultado=_resultado(desatento=0.9, atento=0.1), fps=8.0, mqtt=False,
+        modo=modos.DESCANSO,
+    )
+    assert estado["alerta_atencao"] is False
+
+
+def test_modo_aula_continua_disparando_alerta():
+    estado = montar_estado(
+        pid=1, turma=None, sessao_id=None, presentes=0, total=0,
+        resultado=_resultado(desatento=0.9, atento=0.1), fps=8.0, mqtt=False,
+        modo=modos.AULA,
+    )
+    assert estado["alerta_atencao"] is True
+
+
+def test_resultado_vazio_nao_estoura():
+    """Nos modos sem pose o agregador nunca fica pronto: o estado e' montado com {}."""
+    estado = montar_estado(
+        pid=1, turma=None, sessao_id=None, presentes=0, total=0,
+        resultado={}, fps=None, mqtt=False, modo=modos.PROVA,
+    )
+    assert estado["media_pessoas"] == 0.0
+    assert estado["fps"] is None

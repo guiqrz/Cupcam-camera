@@ -6,6 +6,7 @@ import sys
 import time
 from logging.handlers import RotatingFileHandler
 
+from cupcam import modos
 from cupcam.analytics.aggregator import Agregador
 from cupcam.analytics.celular import aplicar_deteccao_celular
 from cupcam.analytics.classifier import Classificador
@@ -21,11 +22,13 @@ from cupcam.persistencia.banco import (
     iniciar_sessao,
     marcar_presenca,
     registrar_engajamento,
+    registrar_modo,
 )
 from cupcam.reconhecimento.reconhecedor import Reconhecedor
 from cupcam.vision.detector import Detector
 from cupcam.vision.landmarks import ExtractorLandmarks
 from cupcam.visualizacao.painel import Painel
+from cupcam.web.comando_modo import ler_modo
 from cupcam.web.estado_camera import escrever_estado, montar_estado
 from cupcam.config import (
     ATUALIZACAO_AGREGACAO_SEGUNDOS,
@@ -94,6 +97,43 @@ def _turma_escolhida():
     except ValueError:
         return None
     return buscar_turma_por_id(turma_id)
+
+
+def _modo_inicial():
+    """Modo escolhido a mao pela API via CUPCAM_MODO_INICIAL, ou o PADRAO.
+
+    A tela de Camera deixa o professor escolher o modo junto com a turma antes
+    de ligar (ex.: subir ja em Descanso pra uma aula livre). Vale so' pro
+    disparo manual: quando a camera sobe sozinha por horario, a var nao existe
+    e cai no padrao (Aula), porque cruzar sala + horario significa justamente
+    que ha uma aula normal agendada ali.
+
+    Valor invalido cai no padrao em vez de estourar — a captura nunca pode
+    deixar de subir por causa de um modo escrito errado.
+    """
+    return modos.normalizar(os.environ.get("CUPCAM_MODO_INICIAL", "").strip())
+
+
+def _registrar_modo_seguro(sessao_id, modo):
+    """Grava o periodo de modo sem deixar uma falha derrubar a captura.
+
+    O periodo e' um registro pro relatorio explicar trechos sem engajamento —
+    util, mas secundario. Uma falha ao grava-lo (banco travado por outro
+    processo, disco cheio) nunca pode interromper a chamada ou a aula, mesmo
+    padrao ja usado pelo estado ao vivo e pelos insights.
+
+    Sem sessao (sala sem turma no horario) nao ha o que registrar.
+    """
+    if sessao_id is None:
+        return
+    try:
+        registrar_modo(sessao_id, modo)
+    except Exception as erro:
+        # getLogger em vez do `logger` do main(): aquele e' variavel local
+        # daquela funcao. Este e' o mesmo logger, ja configurado la'.
+        logging.getLogger("cupcam").warning(
+            f"[modo] falha ao registrar o periodo de modo: {erro!r}"
+        )
 
 
 def limpar_estado_camera():
@@ -200,6 +240,11 @@ def main():
         ras_presentes = set()
         ultimo_reconhecimento = time.monotonic()
         ultima_verificacao_entrada = time.monotonic()
+        # Modo de operacao (ver cupcam/modos.py). Comeca no escolhido a mao pela
+        # tela de Camera, ou em Aula; dali em diante o professor troca ao vivo e
+        # o main le o pedido no ritmo do agregador, nunca por frame.
+        modo_atual = _modo_inicial()
+        ultima_leitura_modo = time.monotonic()
 
         ultimo_resultado = None  # ultimo resultado do agregador (pro painel)
         ultimo_resultado_texto = "Turma: aguardando dados..."
@@ -210,7 +255,13 @@ def main():
             reconhecedor = Reconhecedor(turma_atual["id"])
             aula_id = aula_atual["aula_id"] if aula_atual is not None else None
             sessao_id = iniciar_sessao(turma_atual["id"], aula_id)
-            logger.info(f"Chamada ativa: turma '{turma_atual['nome']}' (sessao {sessao_id})")
+            # Abre o primeiro periodo de modo junto com a sessao, pra o
+            # relatorio ter a linha do tempo completa desde o segundo zero.
+            _registrar_modo_seguro(sessao_id, modo_atual)
+            logger.info(
+                f"Chamada ativa: turma '{turma_atual['nome']}' (sessao {sessao_id}) "
+                f"| modo {modo_atual}"
+            )
             mqtt_bus.publicar(
                 "sessao",
                 {
@@ -242,19 +293,43 @@ def main():
 
             try:
                 boxes, boxes_celulares = detector.detectar_pessoas_e_celulares(frame)
-                landmarks = extrator.extrair(frame, boxes)
-                rotulos_pose = classificador.classificar_lote(landmarks)
-                rotulos = aplicar_deteccao_celular(rotulos_pose, boxes, landmarks, boxes_celulares)
 
-                if boxes_celulares:
-                    logger.debug(
-                        f"[debug celular] {len(boxes_celulares)} celular(es) detectado(s) "
-                        f"| pose sozinha dizia: {rotulos_pose} | com celular: {rotulos}"
+                # Pose e' a etapa mais cara depois do YOLO (MediaPipe + o
+                # classificador do .pkl). Fora do modo Aula ela e' pulada
+                # inteira: "atento"/"desatento" nao significa nada em aula livre
+                # nem numa prova (aluno olhando pra baixo esta escrevendo), e
+                # medir isso ali sujaria a media historica da turma. A CPU que
+                # sobra vai pro reconhecimento facial, que continua em todos os
+                # modos porque a presenca importa sempre.
+                if modos.grava_engajamento(modo_atual):
+                    landmarks = extrator.extrair(frame, boxes)
+                    rotulos_pose = classificador.classificar_lote(landmarks)
+                    rotulos = aplicar_deteccao_celular(
+                        rotulos_pose, boxes, landmarks, boxes_celulares
                     )
+                    agregador.adicionar(rotulos)
+
+                    if boxes_celulares:
+                        logger.debug(
+                            f"[debug celular] {len(boxes_celulares)} celular(es) detectado(s) "
+                            f"| pose sozinha dizia: {rotulos_pose} | com celular: {rotulos}"
+                        )
+                else:
+                    # Sem pose nao ha rotulo por pessoa pra agregar, entao o
+                    # agregador fica parado e nenhum engajamento e' gravado.
+                    # O painel mostra o ultimo resultado com o modo ao lado, em
+                    # vez de zerar (zero significaria "turma 100% desatenta").
+                    landmarks = []
+                    rotulos = []
 
                 # "eventos" e' pra transicoes pontuais (celular apareceu/sumiu), nao o estado
                 # a cada frame — sem isso, um celular parado na mesa publicaria a 15Hz.
-                celular_presente_agora = bool(boxes_celulares)
+                #
+                # No modo Descanso nao ha o que fiscalizar (a aula esta livre),
+                # entao o evento nem chega a ser publicado; o `and` abaixo zera
+                # o estado e a transicao "sumiu" dispara uma vez na entrada do
+                # modo, sem ficar pendurada.
+                celular_presente_agora = bool(boxes_celulares) and modos.detecta_celular(modo_atual)
                 if celular_presente_agora and not celular_presente_anteriormente:
                     mqtt_bus.publicar(
                         "eventos",
@@ -274,8 +349,6 @@ def main():
                         },
                     )
                 celular_presente_anteriormente = celular_presente_agora
-
-                agregador.adicionar(rotulos)
 
                 reconhecimentos = None
                 # Reconhecimento facial e mais pesado que a classificacao de pose, entao
@@ -314,7 +387,12 @@ def main():
                     ultima_verificacao_entrada = time.monotonic()
                     processar_entrada()
 
-                resultado = agregador.calcular_se_pronto()
+                # A checagem de modo aqui e' redundante na pratica (sem pose
+                # ninguem alimenta o agregador, entao ele nao fecha janela), mas
+                # explicita: gravar engajamento e' justamente o que o modo
+                # decide, e nao pode depender de um efeito colateral de outra
+                # etapa pra acontecer.
+                resultado = agregador.calcular_se_pronto() if modos.grava_engajamento(modo_atual) else None
                 if resultado is not None:
                     ultimo_resultado = resultado  # guarda pro painel (barras de percentual)
                     ultimo_resultado_texto = _formatar_resultado(resultado)
@@ -323,8 +401,40 @@ def main():
                     # com N pessoas no arquivo, sem poluir o INFO a cada leitura.
                     logger.debug(f"[desempenho] fps medio ~= {fps:.1f}" if fps is not None else "[desempenho] fps medio ~= --")
                     registrar_engajamento(sala_ativa, resultado["media_pessoas_por_frame"], resultado["percentuais"])
-                    # Estado ao vivo pro site ler via API (Task 5) — reusa os mesmos
-                    # valores que ja estao em maos neste ciclo, sem recalcular nada.
+                    mqtt_bus.publicar(
+                        "engajamento",
+                        {
+                            "timestamp": _agora_iso(),
+                            "media_pessoas_por_frame": resultado["media_pessoas_por_frame"],
+                            "percentuais": resultado["percentuais"],
+                        },
+                    )
+
+                # Modo e estado ao vivo andam pelo RELOGIO, nao pelo agregador.
+                # Fora do modo Aula o agregador nunca fica pronto (ninguem chama
+                # adicionar), entao deixar estas duas coisas dentro do `if
+                # resultado is not None` faria a camera parar de escrever o
+                # estado — e a API, que considera viva so' uma camera com estado
+                # de menos de 3s, concluiria que ela morreu. O painel ficaria
+                # certo e o site diria "parada".
+                if time.monotonic() - ultima_leitura_modo >= ATUALIZACAO_AGREGACAO_SEGUNDOS:
+                    ultima_leitura_modo = time.monotonic()
+
+                    modo_pedido = ler_modo()
+                    if modo_pedido != modo_atual:
+                        logger.info(f"[modo] {modo_atual} -> {modo_pedido}")
+                        modo_atual = modo_pedido
+                        _registrar_modo_seguro(sessao_id, modo_atual)
+                        # Zera a agregacao pendente na troca: pedacos de janela
+                        # medidos no modo anterior nao podem entrar na primeira
+                        # leitura do modo novo.
+                        agregador.reiniciar()
+
+                    # Estado ao vivo pro site ler via API (Task 5) — reusa os
+                    # valores que ja estao em maos neste ciclo, sem recalcular.
+                    # `ultimo_resultado or {}` cobre o modo sem engajamento e os
+                    # primeiros segundos antes da primeira janela fechar:
+                    # montar_estado usa .get com default em tudo que le dali.
                     try:
                         escrever_estado(
                             ESTADO_CAMERA_PATH,
@@ -338,23 +448,16 @@ def main():
                                 sessao_id=sessao_id,
                                 presentes=len(ras_presentes),
                                 total=(len(reconhecedor.roster) if reconhecedor is not None else 0),
-                                resultado=resultado,
+                                resultado=(ultimo_resultado or {}),
                                 fps=fps,
                                 mqtt=mqtt_conectado,
+                                modo=modo_atual,
                             ),
                         )
                     except Exception as erro:
                         # Estado ao vivo e secundario: falha ao grava-lo (disco cheio, permissao)
                         # nunca pode interromper a captura/chamada/engajamento da sessao.
                         logger.warning(f"[estado ao vivo] falha ao escrever estado_camera.json: {erro!r}")
-                    mqtt_bus.publicar(
-                        "engajamento",
-                        {
-                            "timestamp": _agora_iso(),
-                            "media_pessoas_por_frame": resultado["media_pessoas_por_frame"],
-                            "percentuais": resultado["percentuais"],
-                        },
-                    )
 
                 if painel is not None:
                     pedido_saida = painel.desenhar(
@@ -370,6 +473,7 @@ def main():
                             "fps": fps,
                             "mqtt_conectado": mqtt_conectado,
                             "modo_calibracao": MODO_CALIBRACAO,
+                            "modo": modo_atual,
                         },
                     )
                     if pedido_saida:

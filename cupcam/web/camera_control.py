@@ -27,6 +27,7 @@ import sys
 import time
 
 from cupcam.config import CAMERA_PID_PATH, ESTADO_CAMERA_PATH
+from cupcam.web.comando_modo import limpar_modo
 
 _FRESCOR_MAXIMO_SEGUNDOS = 3.0
 _TIMEOUT_PARADA_SEGUNDOS = 10.0
@@ -97,20 +98,31 @@ def _esperar_morte(pid, timeout):
     return not _pid_vivo(pid)
 
 
-def ligar(turma_id=None):
+def ligar(turma_id=None, modo=None):
     """Dispara cupcam.main como processo filho desacoplado. Recusa se ja rodando.
 
     turma_id (opcional): turma escolhida a mao na tela de Camera. Passada ao
     main via CUPCAM_TURMA_ID no ambiente. None = o main escolhe automatico por
     horario (comportamento padrao de producao).
+
+    modo (opcional): modo inicial da captura (ver cupcam/modos.py), tambem
+    escolhido a mao antes de ligar. None = o main sobe no padrao (Aula).
     """
     if _camera_ativa():
         raise CameraJaRodando("uma camera ja esta em execucao")
+
+    # Cada captura comeca do zero: um comando de modo deixado pela sessao
+    # anterior nao pode calar o engajamento da proxima aula. O modo inicial
+    # escolhido a mao vai por ambiente, nao por este arquivo.
+    limpar_modo()
+
     # Ambiente do filho: herda o nosso e, se veio turma escolhida, injeta o id.
     # So' setamos quando ha escolha — sem a var, o main cai no automatico.
     ambiente = os.environ.copy()
     if turma_id is not None:
         ambiente["CUPCAM_TURMA_ID"] = str(turma_id)
+    if modo is not None:
+        ambiente["CUPCAM_MODO_INICIAL"] = str(modo)
     # CREATE_NEW_PROCESS_GROUP: necessario pra depois enviar CTRL_BREAK_EVENT so'
     # a este processo. DETACHED nao — queremos que ele sobreviva se a API cair,
     # o que ja acontece por ser um processo separado sem esperar por ele.
@@ -130,11 +142,15 @@ def desligar():
     pid = _pid_gravado()
     if pid is None or not _pid_vivo(pid):
         _limpar_pid()
+        limpar_modo()
         return {"parado": False}
     os.kill(pid, signal.CTRL_BREAK_EVENT)
     if not _esperar_morte(pid, _TIMEOUT_PARADA_SEGUNDOS):
         os.kill(pid, signal.SIGTERM)  # ultimo recurso: processo travado, sem insights
     _limpar_pid()
+    # Sem camera rodando o comando nao tem quem o leia: deixa-lo pendurado so'
+    # criaria um arquivo enganoso ate' o proximo Ligar.
+    limpar_modo()
     return {"parado": True}
 
 

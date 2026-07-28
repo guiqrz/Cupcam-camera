@@ -7,6 +7,7 @@ import cupcam.gestao.aulas as gestao_aulas
 import cupcam.gestao.materias as gestao_materias
 import cupcam.gestao.turmas as gestao_turmas
 import cupcam.persistencia.banco as banco
+from cupcam import modos
 
 
 def test_inicializar_banco_cria_todas_as_tabelas(banco_temporario):
@@ -337,3 +338,93 @@ def test_inicializar_banco_e_idempotente_com_coluna_existente(banco_temporario):
     with banco.get_connection() as conn:
         colunas = {linha["name"] for linha in conn.execute("PRAGMA table_info(alunos)").fetchall()}
     assert "foto_thumb" in colunas
+
+
+# --- periodos de modo da sessao (sessao_modos) -------------------------------
+
+
+def test_registrar_modo_abre_periodo_em_aberto(banco_temporario):
+    turma_id = _criar_turma()
+    sessao_id = banco.iniciar_sessao(turma_id)
+
+    banco.registrar_modo(sessao_id, modos.AULA)
+
+    periodos = banco.listar_modos_da_sessao(sessao_id)
+    assert len(periodos) == 1
+    assert periodos[0]["modo"] == modos.AULA
+    assert periodos[0]["iniciado_em"] is not None
+    # Periodo corrente fica aberto ate' a troca ou o fim da sessao.
+    assert periodos[0]["encerrado_em"] is None
+
+
+def test_trocar_modo_fecha_o_periodo_anterior(banco_temporario):
+    """A linha do tempo nao pode ter dois periodos abertos ao mesmo tempo."""
+    turma_id = _criar_turma()
+    sessao_id = banco.iniciar_sessao(turma_id)
+
+    banco.registrar_modo(sessao_id, modos.AULA)
+    banco.registrar_modo(sessao_id, modos.DESCANSO)
+
+    periodos = banco.listar_modos_da_sessao(sessao_id)
+    assert [p["modo"] for p in periodos] == [modos.AULA, modos.DESCANSO]
+    assert periodos[0]["encerrado_em"] is not None
+    assert periodos[1]["encerrado_em"] is None
+
+
+def test_registrar_o_mesmo_modo_nao_duplica(banco_temporario):
+    """Comando reenviado pelo site nao pode virar duas linhas coladas."""
+    turma_id = _criar_turma()
+    sessao_id = banco.iniciar_sessao(turma_id)
+
+    banco.registrar_modo(sessao_id, modos.AULA)
+    banco.registrar_modo(sessao_id, modos.AULA)
+    banco.registrar_modo(sessao_id, modos.AULA)
+
+    assert len(banco.listar_modos_da_sessao(sessao_id)) == 1
+
+
+def test_voltar_pro_modo_anterior_abre_periodo_novo(banco_temporario):
+    """Aula -> Descanso -> Aula sao TRES periodos: o professor voltou, nao desfez."""
+    turma_id = _criar_turma()
+    sessao_id = banco.iniciar_sessao(turma_id)
+
+    banco.registrar_modo(sessao_id, modos.AULA)
+    banco.registrar_modo(sessao_id, modos.DESCANSO)
+    banco.registrar_modo(sessao_id, modos.AULA)
+
+    periodos = banco.listar_modos_da_sessao(sessao_id)
+    assert [p["modo"] for p in periodos] == [modos.AULA, modos.DESCANSO, modos.AULA]
+
+
+def test_encerrar_sessao_fecha_o_periodo_de_modo(banco_temporario):
+    """Sem isso o ultimo periodo ficaria aberto pra sempre, como a sessao orfa."""
+    turma_id = _criar_turma()
+    sessao_id = banco.iniciar_sessao(turma_id)
+    banco.registrar_modo(sessao_id, modos.PROVA)
+
+    banco.encerrar_sessao(sessao_id)
+
+    periodos = banco.listar_modos_da_sessao(sessao_id)
+    assert periodos[-1]["encerrado_em"] is not None
+
+
+def test_encerrar_sessao_sem_periodo_de_modo_nao_estoura(banco_temporario):
+    """Sessao antiga (anterior a feature) nao tem periodo nenhum registrado."""
+    turma_id = _criar_turma()
+    sessao_id = banco.iniciar_sessao(turma_id)
+
+    banco.encerrar_sessao(sessao_id)
+
+    assert banco.listar_modos_da_sessao(sessao_id) == []
+
+
+def test_periodos_de_sessoes_diferentes_nao_se_misturam(banco_temporario):
+    turma_id = _criar_turma()
+    primeira = banco.iniciar_sessao(turma_id)
+    segunda = banco.iniciar_sessao(turma_id)
+
+    banco.registrar_modo(primeira, modos.AULA)
+    banco.registrar_modo(segunda, modos.DESCANSO)
+
+    assert [p["modo"] for p in banco.listar_modos_da_sessao(primeira)] == [modos.AULA]
+    assert [p["modo"] for p in banco.listar_modos_da_sessao(segunda)] == [modos.DESCANSO]

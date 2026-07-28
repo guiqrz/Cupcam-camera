@@ -30,6 +30,10 @@ LOG_PATH = str(RAIZ_PROJETO / "cupcam.log")  # rotaciona automaticamente (ver _c
 ESTADO_CAMERA_PATH = str(RAIZ_PROJETO / "estado_camera.json")
 # PID do processo cupcam.main disparado pela API (controle de instancia unica).
 CAMERA_PID_PATH = str(RAIZ_PROJETO / "camera.pid")
+# Modo de operacao pedido pelo professor (aula/descanso/prova), escrito pela API
+# e lido pelo main uma vez por ciclo de agregacao — ver cupcam/web/comando_modo.py.
+# Efemero e apagado a cada Ligar: toda captura comeca no modo padrao.
+MODO_CAMERA_PATH = str(RAIZ_PROJETO / "modo_camera.json")
 # Alerta ao vivo quando (desatento + usando_celular) passa deste limite (0-1).
 LIMIAR_ALERTA_ATENCAO = 0.20
 MQTT_HOST = "localhost"

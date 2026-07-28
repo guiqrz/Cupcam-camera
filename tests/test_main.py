@@ -3,6 +3,7 @@ from pathlib import Path
 import pytest
 
 import cupcam.main as m
+from cupcam import modos
 
 
 def test_formatar_resultado_sem_pessoas():
@@ -104,6 +105,9 @@ class AgregadorFalso:
 
     def calcular_se_pronto(self):
         return None
+
+    def reiniciar(self):
+        """O main zera a janela na troca de modo (ver cupcam/modos.py)."""
 
 
 class MQTTFalso:
@@ -1023,3 +1027,208 @@ def test_falha_ao_gerar_insights_nao_impede_liberar_recursos(monkeypatch, capsys
     assert camera.liberada is True
     assert extrator.liberado is True
     assert mqtt_falso.desconectou is True
+
+
+# --- modos da camera no ciclo do main ----------------------------------------
+
+
+class _ExtratorContado:
+    """Extrator que conta quantas vezes a pose foi de fato extraida."""
+
+    def __init__(self):
+        self.chamadas = 0
+        self.liberado = False
+
+    def extrair(self, frame, boxes):
+        self.chamadas += 1
+        return [None] * len(boxes)
+
+    def liberar(self):
+        self.liberado = True
+
+
+def _preparar_ciclo_com_modo(monkeypatch, relogio, modo_inicial=None):
+    """Monta um main() de 2 frames com turma ativa, devolvendo o que foi gravado.
+
+    Isola tudo que toca banco/rede: aqui interessa so' o que o MODO liga e
+    desliga dentro do ciclo.
+    """
+    camera = CameraFalsa(["frame", "frame"])
+    extrator = _ExtratorContado()
+    engajamentos = []
+    modos_registrados = []
+
+    class DetectorComCelular:
+        def detectar_pessoas_e_celulares(self, frame):
+            # Sempre uma pessoa e um celular em cena: assim da' pra ver se o
+            # modo publica ou nao o evento de celular.
+            return [(0, 0, 10, 10)], [(1, 1, 5, 5)]
+
+    class ClassificadorFalso:
+        def classificar_lote(self, landmarks):
+            return ["atento"] * len(landmarks)
+
+    class AgregadorSemprePronto:
+        def __init__(self):
+            self.reinicios = 0
+
+        def adicionar(self, rotulos):
+            pass
+
+        def calcular_se_pronto(self):
+            return {"media_pessoas_por_frame": 1.0, "percentuais": {"atento": 1.0}}
+
+        def reiniciar(self):
+            self.reinicios += 1
+
+    frames_restantes = list(camera._frames)
+
+    def ler_frame_avancando_relogio():
+        if frames_restantes:
+            frames_restantes.pop(0)
+            relogio["agora"] += 2.0  # libera os throttles de 1s
+            return "frame"
+        return None
+
+    camera.ler_frame = ler_frame_avancando_relogio
+
+    monkeypatch.setattr(m, "Camera", lambda: camera)
+    monkeypatch.setattr(m, "Detector", DetectorComCelular)
+    monkeypatch.setattr(m, "ExtractorLandmarks", lambda: extrator)
+    monkeypatch.setattr(m, "Classificador", ClassificadorFalso)
+    monkeypatch.setattr(m, "Agregador", AgregadorSemprePronto)
+    # Sem painel: o frame aqui e' a string "frame", e o painel real chamaria
+    # cv2.rectangle nela. O que estes testes checam e' o ciclo, nao o desenho.
+    monkeypatch.setattr(m, "MOSTRAR_DEBUG", False)
+    monkeypatch.setattr(m, "inicializar_banco", lambda: None)
+    monkeypatch.setattr(
+        m,
+        "buscar_aula_atual",
+        lambda sala_id: {"aula_id": 42, "turma_id": 1, "turma_nome": "3B", "sala_id": sala_id},
+    )
+    monkeypatch.setattr(
+        m, "buscar_turma_por_id", lambda turma_id: {"id": 1, "nome": "3B", "sala_id": "sala_32A"}
+    )
+    monkeypatch.setattr(m, "Reconhecedor", lambda turma_id: _ReconhecedorVazio())
+    monkeypatch.setattr(m, "iniciar_sessao", lambda turma_id, aula_id=None: 7)
+    monkeypatch.setattr(m, "encerrar_sessao", lambda sessao_id: None)
+    monkeypatch.setattr(m, "marcar_presenca", lambda sessao_id, ra: None)
+    monkeypatch.setattr(m, "gerar_insights_da_sessao", lambda sessao_id: [])
+    monkeypatch.setattr(
+        m,
+        "registrar_engajamento",
+        lambda sala_id, media, percentuais: engajamentos.append(sala_id),
+    )
+    monkeypatch.setattr(
+        m, "registrar_modo", lambda sessao_id, modo: modos_registrados.append(modo)
+    )
+    if modo_inicial is not None:
+        monkeypatch.setenv("CUPCAM_MODO_INICIAL", modo_inicial)
+    mqtt_falso = _mockar_mqtt(monkeypatch)
+
+    return {
+        "extrator": extrator,
+        "engajamentos": engajamentos,
+        "modos_registrados": modos_registrados,
+        "mqtt": mqtt_falso,
+    }
+
+
+class _ReconhecedorVazio:
+    roster = []
+
+    def __init__(self, *args):
+        pass
+
+    def atualizar_roster(self):
+        pass
+
+    def reconhecer_lote_detalhado(self, frame, boxes):
+        return []
+
+
+def test_modo_aula_extrai_pose_e_grava_engajamento(monkeypatch, relogio):
+    ctx = _preparar_ciclo_com_modo(monkeypatch, relogio, modo_inicial=modos.AULA)
+    monkeypatch.setattr(m, "ler_modo", lambda: modos.AULA)
+
+    m.main()
+
+    assert ctx["extrator"].chamadas > 0
+    assert ctx["engajamentos"]  # gravou na tabela engajamento
+    assert ctx["modos_registrados"][0] == modos.AULA
+
+
+@pytest.mark.parametrize("modo", [modos.DESCANSO, modos.PROVA])
+def test_modo_sem_atencao_nao_extrai_pose_nem_grava(monkeypatch, relogio, modo):
+    """O ganho real da feature: a etapa mais cara do ciclo nem roda, e o
+    engajamento nao e' gravado — 'desatento' nao significaria nada ali."""
+    ctx = _preparar_ciclo_com_modo(monkeypatch, relogio, modo_inicial=modo)
+    monkeypatch.setattr(m, "ler_modo", lambda: modo)
+
+    m.main()
+
+    assert ctx["extrator"].chamadas == 0
+    assert ctx["engajamentos"] == []
+    assert ctx["modos_registrados"][0] == modo
+
+
+def test_modo_descanso_nao_publica_evento_de_celular(monkeypatch, relogio):
+    """Em aula livre nao ha o que fiscalizar."""
+    ctx = _preparar_ciclo_com_modo(monkeypatch, relogio, modo_inicial=modos.DESCANSO)
+    monkeypatch.setattr(m, "ler_modo", lambda: modos.DESCANSO)
+
+    m.main()
+
+    eventos = [dados for tipo, dados, _ in ctx["mqtt"].publicacoes if tipo == "eventos"]
+    assert eventos == []
+
+
+def test_modo_prova_ainda_publica_evento_de_celular(monkeypatch, relogio):
+    """Numa prova o celular e' justamente o que importa vigiar."""
+    ctx = _preparar_ciclo_com_modo(monkeypatch, relogio, modo_inicial=modos.PROVA)
+    monkeypatch.setattr(m, "ler_modo", lambda: modos.PROVA)
+
+    m.main()
+
+    eventos = [dados for tipo, dados, _ in ctx["mqtt"].publicacoes if tipo == "eventos"]
+    assert any(evento["tipo"] == "celular_detectado" for evento in eventos)
+
+
+def test_troca_de_modo_no_meio_da_sessao_e_registrada(monkeypatch, relogio):
+    """O professor troca ao vivo: o main le o comando e abre um periodo novo."""
+    ctx = _preparar_ciclo_com_modo(monkeypatch, relogio, modo_inicial=modos.AULA)
+
+    # 1o frame le Aula (sem troca), 2o le Descanso.
+    leituras = iter([modos.AULA, modos.DESCANSO])
+    monkeypatch.setattr(m, "ler_modo", lambda: next(leituras, modos.DESCANSO))
+
+    m.main()
+
+    assert ctx["modos_registrados"] == [modos.AULA, modos.DESCANSO]
+
+
+def test_modo_inicial_invalido_cai_no_padrao(monkeypatch, relogio):
+    """Env escrito errado nao pode impedir a captura de subir."""
+    ctx = _preparar_ciclo_com_modo(monkeypatch, relogio, modo_inicial="ferias")
+    monkeypatch.setattr(m, "ler_modo", lambda: modos.AULA)
+
+    m.main()
+
+    assert ctx["modos_registrados"][0] == modos.AULA
+
+
+def test_falha_ao_registrar_modo_nao_derruba_a_captura(monkeypatch, relogio, capsys):
+    """Registro de periodo e' secundario: nunca pode interromper a aula."""
+    ctx = _preparar_ciclo_com_modo(monkeypatch, relogio, modo_inicial=modos.AULA)
+
+    def registrar_quebrado(sessao_id, modo):
+        raise RuntimeError("banco travado")
+
+    monkeypatch.setattr(m, "registrar_modo", registrar_quebrado)
+    monkeypatch.setattr(m, "ler_modo", lambda: modos.AULA)
+
+    m.main()  # nao pode levantar
+
+    assert "[modo] falha ao registrar" in capsys.readouterr().out
+    # A captura seguiu: o engajamento do modo Aula continuou sendo gravado.
+    assert ctx["engajamentos"]

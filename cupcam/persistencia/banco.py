@@ -80,6 +80,23 @@ CREATE TABLE IF NOT EXISTS insights (
     payload_json TEXT NOT NULL,
     gerado_em    TEXT NOT NULL
 );
+
+-- Periodos em que cada modo da camera esteve ativo durante uma sessao
+-- (aula/descanso/prova — ver cupcam/modos.py). Existe pra o relatorio poder
+-- dizer "das 14h as 14h30 a turma estava em Descanso" em vez de mostrar um vao
+-- sem engajamento e sem explicacao: fora do modo Aula nao ha classificacao de
+-- pose, entao aquele trecho da aula simplesmente nao tem dado de atencao.
+--
+-- `encerrado_em` fica NULL no periodo corrente e e' preenchido quando o modo
+-- muda ou a sessao termina. Nao guarda nada por aluno — modo e' estado da
+-- captura, nao de pessoa.
+CREATE TABLE IF NOT EXISTS sessao_modos (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    sessao_id    INTEGER NOT NULL REFERENCES sessoes(id),
+    modo         TEXT NOT NULL,
+    iniciado_em  TEXT NOT NULL,
+    encerrado_em TEXT
+);
 """
 
 
@@ -336,6 +353,52 @@ def encerrar_sessao(sessao_id):
             "UPDATE sessoes SET encerrada_em = datetime('now', 'localtime') WHERE id = ?",
             (sessao_id,),
         )
+        _fechar_periodo_de_modo(conn, sessao_id)
+
+
+def _fechar_periodo_de_modo(conn, sessao_id):
+    """Fecha o periodo de modo em aberto da sessao, se houver. Idempotente."""
+    conn.execute(
+        "UPDATE sessao_modos SET encerrado_em = datetime('now', 'localtime') "
+        "WHERE sessao_id = ? AND encerrado_em IS NULL",
+        (sessao_id,),
+    )
+
+
+def registrar_modo(sessao_id, modo):
+    """Abre um periodo do `modo` nesta sessao e fecha o anterior.
+
+    Chamada na troca de modo e no inicio da sessao. O relatorio usa esses
+    periodos pra explicar por que um trecho da aula nao tem engajamento (fora
+    do modo Aula a atencao nao e' medida — ver cupcam/modos.py).
+
+    Nao grava periodo repetido: pedir o modo que ja esta ativo nao faz nada,
+    entao um comando reenviado pelo site nao vira duas linhas coladas.
+    """
+    with get_connection() as conn:
+        atual = conn.execute(
+            "SELECT modo FROM sessao_modos WHERE sessao_id = ? AND encerrado_em IS NULL",
+            (sessao_id,),
+        ).fetchone()
+        if atual is not None and atual["modo"] == modo:
+            return
+
+        _fechar_periodo_de_modo(conn, sessao_id)
+        conn.execute(
+            "INSERT INTO sessao_modos (sessao_id, modo, iniciado_em) "
+            "VALUES (?, ?, datetime('now', 'localtime'))",
+            (sessao_id, modo),
+        )
+
+
+def listar_modos_da_sessao(sessao_id):
+    """Periodos de modo da sessao, do mais antigo pro mais novo."""
+    with get_connection() as conn:
+        return conn.execute(
+            "SELECT modo, iniciado_em, encerrado_em FROM sessao_modos "
+            "WHERE sessao_id = ? ORDER BY id",
+            (sessao_id,),
+        ).fetchall()
 
 
 def marcar_presenca(sessao_id, aluno_ra):

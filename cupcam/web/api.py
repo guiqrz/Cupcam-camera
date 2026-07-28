@@ -27,6 +27,7 @@ from fastapi.responses import Response
 from pydantic import BaseModel
 from starlette.formparsers import MultiPartParser
 
+from cupcam import modos
 from cupcam.config import API_KEY
 from cupcam.gestao import aulas as gestao_aulas
 from cupcam.gestao import materias as gestao_materias
@@ -44,7 +45,7 @@ from cupcam.gestao.aulas import ConflitoDeHorario
 from cupcam.gestao.materias import MateriaEmUso
 from cupcam.gestao.turmas import TurmaComAlunos, TurmaComHistorico
 from cupcam.persistencia import banco, consultas
-from cupcam.web import camera_control
+from cupcam.web import camera_control, comando_modo
 from cupcam.web.camera_control import CameraJaRodando
 
 # Limite de tamanho da foto enviada por upload — protege memoria/tempo de resposta
@@ -238,14 +239,24 @@ class MudancaTurma(BaseModel):
 
 
 class LigarCamera(BaseModel):
-    """Corpo (opcional) do POST /camera/ligar: turma escolhida a mao.
+    """Corpo (opcional) do POST /camera/ligar: turma e modo escolhidos a mao.
 
     turma_id None (ou corpo ausente) = o main escolhe a turma automatico por
     horario. Com um id, liga forcando aquela turma — a tela de Camera usa isso
     pra o professor escolher qual turma iniciar na apresentacao.
+
+    modo None = a captura sobe no padrao (Aula). Com um modo, sobe direto nele
+    — util pra ja comecar em Descanso numa aula livre (ver cupcam/modos.py).
     """
 
     turma_id: int | None = None
+    modo: str | None = None
+
+
+class ModoCamera(BaseModel):
+    """Corpo do POST /camera/modo: modo pedido com a camera ja rodando."""
+
+    modo: str
 
 
 @app.get("/turmas")
@@ -675,16 +686,54 @@ def excluir_aula(id_aula: int):
 # (exigir_chave)] no FastAPI(...) acima) — sem trava adicional por rota.
 
 
+@app.get("/camera/modos")
+def modos_camera():
+    """Modos disponiveis, com rotulo e resumo — alimenta os cartoes da tela.
+
+    Vem do backend em vez de ficar escrito no frontend pra a descricao nunca
+    divergir do que a captura realmente faz (a fonte e' cupcam/modos.py).
+    """
+    return {
+        "padrao": modos.PADRAO,
+        "modos": [
+            {"id": modo, **modos.DESCRICOES[modo], "mede_atencao": modos.grava_engajamento(modo)}
+            for modo in modos.MODOS
+        ],
+    }
+
+
 @app.post("/camera/ligar")
 def ligar_camera(corpo: LigarCamera = LigarCamera()):
     """Liga a captura (dispara cupcam.main como processo filho). 409 se ja rodando.
 
     Corpo opcional: {"turma_id": N} forca aquela turma; ausente/None = automatico.
+    {"modo": "descanso"} sobe ja naquele modo; ausente/None = padrao (Aula).
     """
+    if corpo.modo is not None and not modos.valido(corpo.modo):
+        raise HTTPException(status_code=422, detail=f"modo desconhecido: {corpo.modo}")
     try:
-        return camera_control.ligar(turma_id=corpo.turma_id)
+        return camera_control.ligar(turma_id=corpo.turma_id, modo=corpo.modo)
     except CameraJaRodando:
         raise HTTPException(status_code=409, detail="uma camera ja esta em execucao")
+
+
+@app.post("/camera/modo")
+def trocar_modo_camera(corpo: ModoCamera):
+    """Troca o modo com a camera rodando (ver cupcam/modos.py).
+
+    Escreve um comando que o main le no proximo ciclo de agregacao, entao a
+    troca leva alguns segundos pra valer — o app confirma pelo polling do
+    /camera/estado, que devolve o modo em vigor de verdade.
+
+    Aceita mesmo com a camera parada: o comando fica gravado, e como Ligar
+    limpa o arquivo, ele simplesmente nao terá efeito. Recusar aqui exigiria
+    checar estado que muda no instante seguinte, sem ganho real.
+    """
+    try:
+        modo = comando_modo.escrever_modo(corpo.modo)
+    except ValueError as erro:
+        raise HTTPException(status_code=422, detail=str(erro))
+    return {"modo": modo, "aplicando": True}
 
 
 @app.post("/camera/desligar")

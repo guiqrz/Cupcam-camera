@@ -18,6 +18,8 @@ import time
 import cv2
 import numpy as np
 
+from cupcam import modos
+
 # --- Constantes de layout (nada de numero magico espalhado pelo desenho) ---
 
 LARGURA_LATERAL = 320  # largura, em pixels, da barra lateral ao lado do video
@@ -179,10 +181,27 @@ class Painel:
             y = self._linha(lateral, "MQTT: offline", y, cor=COR_INATIVO)
 
         y = self._linha(lateral, f"Pessoas agora: {len(dados['boxes'])}", y)
+
+        # Modo da camera (ver cupcam/modos.py). `.get` porque o painel tambem e'
+        # usado por testes/chamadas antigas que nao passam a chave.
+        modo = dados.get("modo", modos.PADRAO)
+        mede_atencao = modos.grava_engajamento(modo)
+        y = self._linha(
+            lateral,
+            f"Modo: {modos.DESCRICOES[modo]['rotulo']}",
+            y,
+            cor=COR_TEXTO if mede_atencao else COR_AVISO,
+        )
         y += 6
 
-        # Barras de percentual por classe (do ultimo resultado do agregador).
-        y = self._desenhar_barras(lateral, dados["resultado"], y)
+        if mede_atencao:
+            # Barras de percentual por classe (do ultimo resultado do agregador).
+            y = self._desenhar_barras(lateral, dados["resultado"], y)
+        else:
+            # Sem classificacao de pose nao ha percentual pra desenhar. Dizer
+            # isso e' melhor que mostrar as barras congeladas da ultima leitura
+            # do modo Aula, que pareceriam dado ao vivo.
+            y = self._linha(lateral, "Atencao nao medida", y, cor=COR_INATIVO)
         y += 6
 
         # Chamada — so' quando ha turma agendada (total_esperado nao e' None).
