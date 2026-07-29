@@ -29,8 +29,13 @@ from cupcam.config import (
     LIMIAR_STATUS_AULA_ALTO,
     LIMIAR_STATUS_AULA_MODERADO,
 )
+from cupcam import modos
 from cupcam.gestao.turmas import DIAS_SEMANA
-from cupcam.persistencia.banco import buscar_engajamento_da_sessao, get_connection
+from cupcam.persistencia.banco import (
+    buscar_engajamento_da_sessao,
+    get_connection,
+    listar_modos_da_sessao,
+)
 
 # Formato dos timestamps gravados no banco ("YYYY-MM-DD HH:MM:SS"). Mesmo valor
 # usado em analytics/insights.py — duplicado de proposito: persistencia nao deve
@@ -601,6 +606,27 @@ def montar_relatorio_da_sessao(sessao_id):
                     "pico_desatencao_pct": round(100.0 * janela["pico"]),
                 }
             )
+
+    # Trocas de modo (ver cupcam/modos.py). Sem elas, um trecho da aula sem
+    # engajamento parece dado faltando; com elas o professor le' "das 14h30 as
+    # 15h a turma estava em Descanso" e entende o vao.
+    #
+    # O modo Aula NAO entra: e' o padrao e mediu tudo normalmente, entao
+    # anuncia-lo so' encheria o feed de ruido. Aparecem as trocas PARA modos que
+    # nao medem atencao — que sao as que explicam a ausencia de dado.
+    for periodo in listar_modos_da_sessao(sessao_id):
+        if modos.grava_engajamento(periodo["modo"]):
+            continue
+        feed.append(
+            {
+                "tipo": f"modo_{periodo['modo']}",
+                "titulo": f"Modo {modos.DESCRICOES[periodo['modo']]['rotulo']} ativado",
+                # Timestamps crus: o site formata a hora no fuso/locale dele,
+                # como ja faz com iniciada_em/encerrada_em da sessao.
+                "iniciado_em": periodo["iniciado_em"],
+                "encerrado_em": periodo["encerrado_em"],
+            }
+        )
 
     chamada = montar_chamada_da_sessao(sessao_id)
 

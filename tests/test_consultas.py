@@ -680,6 +680,32 @@ def test_montar_relatorio_traduz_insights_gravados(banco_temporario):
     assert relatorio["variacao_vs_historico_pct"] == 10
 
 
+def test_montar_relatorio_anuncia_modos_que_nao_medem_atencao(banco_temporario):
+    """Trocas pra Descanso/Prova entram no feed; Aula nao.
+
+    Sem estes eventos o professor ve' um vao no engajamento e acha que o dado
+    se perdeu — o feed e' o que explica que ali a atencao nao estava sendo
+    medida de proposito (ver cupcam/modos.py).
+
+    Aula fica de fora porque e' o padrao e mediu tudo normalmente: anuncia-la
+    so' encheria o feed de ruido.
+    """
+    turma_id = _criar_turma()
+    sessao_id = _criar_sessao(turma_id)
+    banco.registrar_modo(sessao_id, "aula")
+    banco.registrar_modo(sessao_id, "descanso")
+    banco.registrar_modo(sessao_id, "prova")
+
+    feed = consultas.montar_relatorio_da_sessao(sessao_id)["feed_insights"]
+
+    assert [evento["tipo"] for evento in feed] == ["modo_descanso", "modo_prova"]
+    # Titulo sai do DESCRICOES do backend, nao de texto repetido aqui.
+    assert feed[0]["titulo"] == "Modo Descanso ativado"
+    # Periodo fechado tem fim; o ultimo, ainda aberto, vem com None.
+    assert feed[0]["encerrado_em"] is not None
+    assert feed[1]["encerrado_em"] is None
+
+
 def test_montar_relatorio_expoe_horario_e_materia_do_bloco_sessao(banco_temporario):
     """Mesmo vocabulario da tela de Chamada e do card de "Minhas Aulas"
     (hora_inicio/hora_fim/materia) dentro do bloco "sessao" do Relatorio. Com
