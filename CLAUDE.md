@@ -53,6 +53,13 @@
 - Câmera → nosso código → SQLite (fonte principal para o site) + MQTT (tempo real durante a aula).
 - O site consome o SQLite diretamente. O MQTT é gerenciado pelo próprio usuário do projeto.
 
+**NUNCA copiar o `cupcam.db` na mão (regra descoberta na marra em 27/07/2026):**
+- O banco roda em **modo WAL**, então o que foi gravado há pouco ainda vive no `cupcam.db-wal` até um checkpoint integrá-lo ao `.db`. Copiar só o `cupcam.db` (`copy`, `Move-Item`, arrastar no Explorer) **deixa esses dados para trás**; juntar um `.db` de um instante com um `-wal` de outro gera um arquivo inconsistente.
+- Foi exatamente assim que o banco corrompeu em 27/07/2026: a tabela `insights` ficou ilegível (`database disk image is malformed`) e turmas apareciam e sumiam entre duas leituras — não era o banco se degradando, eram leituras de arquivos diferentes. Reproduzido em teste: copiar o `.db` sozinho de um banco WAL ativo perdeu 500 linhas commitadas e a tabela inteira sumiu.
+- **Para fazer backup, use `py tools/backup_banco.py`** — copia pelo próprio SQLite (`Connection.backup()`), com as travas certas, incluindo o que está no `-wal`. Funciona com a câmera e a API rodando, confere `integrity_check` no resultado e nunca sobrescreve um arquivo existente.
+- Para recuperar um banco já corrompido: `py tools/recuperar_banco.py` (monta um arquivo novo ao lado, sem tocar no original). A troca é manual e **só com a API desligada**.
+- Sempre acessar o banco por `with get_connection() as conn:` — o context manager commita e **fecha** a conexão. Um handle aberto trava rename/delete do arquivo no Windows e adia o checkpoint do `-wal`.
+
 **Seleção de turma (automática):**
 - O `config.py` terá apenas o ID fixo da sala (cada câmera fica fisicamente em uma sala).
 - A escola cadastra no banco a grade horária: sala + dia + horário = turma.
@@ -110,3 +117,4 @@ Cada subpasta de `cupcam/` tem seu próprio `__init__.py`.
 - Adicionar dependência fora da lista aprovada sem avisar.
 - Iniciar dashboard, app, IoT, nuvem ou qualquer item de escalabilidade futura.
 - Criar arquivos fora de `cupcam/`, `models/` ou `tools/`, apagar arquivos ou mudar estrutura de pastas.
+- Copiar, mover, renomear ou substituir o `cupcam.db` — ver a regra do modo WAL acima. Trocar o arquivo exige a API e a câmera desligadas, e backup por `tools/backup_banco.py`, nunca por cópia manual.

@@ -3,6 +3,7 @@ import os
 import signal
 import subprocess
 import sys
+import time
 
 import pytest
 
@@ -15,6 +16,11 @@ def caminhos(tmp_path, monkeypatch):
     pid = tmp_path / "camera.pid"
     monkeypatch.setattr(cc, "ESTADO_CAMERA_PATH", str(estado))
     monkeypatch.setattr(cc, "CAMERA_PID_PATH", str(pid))
+    # ligar() reconcilia sessoes orfas antes de subir o processo. Estes testes
+    # nao usam banco_temporario, entao sem o stub a chamada iria no cupcam.db
+    # de verdade. Quem testa a reconciliacao em si e' test_banco.py; aqui so'
+    # nos importa que ligar() a invoque (ver test_ligar_reconcilia_*).
+    monkeypatch.setattr(cc, "reconciliar_sessoes_abertas", lambda: [])
     return {"estado": estado, "pid": pid}
 
 
@@ -62,7 +68,8 @@ def test_ligar_dispara_processo_e_grava_pid(caminhos, monkeypatch):
     monkeypatch.setattr(cc, "_camera_ativa", lambda: False)
 
     resultado = cc.ligar()
-    assert resultado == {"iniciando": True}
+    assert resultado["iniciando"] is True
+    assert resultado["sessoes_reconciliadas"] == []
     assert caminhos["pid"].read_text(encoding="utf-8").strip() == "4242"
 
     # Reforco (item 3 do review): o FakePopen acima engole *a/**k, entao um cwd
@@ -106,6 +113,41 @@ def test_ligar_recusa_se_ja_rodando(caminhos, monkeypatch):
         cc.ligar()
 
 
+def test_ligar_reconcilia_sessoes_orfas_antes_de_subir(caminhos, monkeypatch):
+    """A limpeza roda ANTES do Popen: a sessao nova nunca nasce com uma antiga aberta."""
+    ordem = []
+
+    class FakePopen:
+        def __init__(self, *a, **k):
+            ordem.append("popen")
+            self.pid = 4244
+
+    monkeypatch.setattr(cc.subprocess, "Popen", FakePopen)
+    monkeypatch.setattr(cc, "_camera_ativa", lambda: False)
+    monkeypatch.setattr(
+        cc, "reconciliar_sessoes_abertas", lambda: ordem.append("reconciliar") or [10]
+    )
+
+    resultado = cc.ligar()
+
+    assert ordem == ["reconciliar", "popen"]
+    assert resultado["sessoes_reconciliadas"] == [10]
+
+
+def test_ligar_nao_reconcilia_com_camera_ativa(caminhos, monkeypatch):
+    """Guard central: com a camera viva, uma sessao aberta esta LEGITIMAMENTE em
+    andamento e nao pode ser fechada. Como a recusa vem antes da reconciliacao,
+    o caminho de limpeza nunca e' alcancado."""
+    chamou = []
+    monkeypatch.setattr(cc, "_camera_ativa", lambda: True)
+    monkeypatch.setattr(cc, "reconciliar_sessoes_abertas", lambda: chamou.append(True) or [])
+
+    with pytest.raises(cc.CameraJaRodando):
+        cc.ligar()
+
+    assert chamou == []
+
+
 def test_desligar_sem_processo_e_idempotente(caminhos):
     assert cc.desligar() == {"parado": False}
 
@@ -138,6 +180,75 @@ def test_desligar_fallback_sigterm_se_nao_morre(caminhos, monkeypatch):
     assert resultado == {"parado": True}
     assert sinais == [(999, signal.CTRL_BREAK_EVENT), (999, signal.SIGTERM)]
     assert not caminhos["pid"].exists()
+
+
+def test_pid_vivo_detecta_processo_ja_encerrado(caminhos):
+    """Processo REAL que ja terminou tem que ser lido como morto.
+
+    Sem mock de proposito: o bug so' aparece contra o SO. No Windows,
+    os.kill(pid, 0) sozinho nao serve — um processo encerrado cujo handle ainda
+    exista responde como vivo, e o PID demora a ser reciclado. E' o que fazia
+    desligar() esperar os 10s inteiros mesmo quando a camera ja tinha encerrado
+    direitinho.
+    """
+    processo = subprocess.Popen([sys.executable, "-c", "pass"])
+    processo.wait()
+
+    assert cc._pid_vivo(processo.pid) is False
+
+
+def test_pid_vivo_detecta_processo_rodando():
+    """Contraprova do teste acima: processo de verdade vivo continua dando True."""
+    processo = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+    try:
+        assert cc._pid_vivo(processo.pid) is True
+    finally:
+        processo.kill()
+        processo.wait()
+
+
+def test_esperar_morte_retorna_logo_quando_o_processo_ja_morreu(caminhos):
+    """_esperar_morte nao pode gastar o timeout inteiro com um processo ja morto.
+
+    Mede o tempo de parede: antes do fix, o zumbi era lido como vivo e a funcao
+    so' voltava depois do timeout completo. O limite generoso (2s pra um timeout
+    de 10s) evita teste instavel em maquina lenta e ainda reprova o bug.
+    """
+    processo = subprocess.Popen([sys.executable, "-c", "pass"])
+    processo.wait()
+
+    inicio = time.monotonic()
+    resultado = cc._esperar_morte(processo.pid, timeout=10.0)
+    decorrido = time.monotonic() - inicio
+
+    assert resultado is True
+    assert decorrido < 2.0, f"gastou {decorrido:.1f}s esperando um processo ja morto"
+
+
+def test_desligar_tolera_processo_que_morreu_durante_a_espera(caminhos, monkeypatch):
+    """O CTRL_BREAK funcionou e o processo morreu, mas _esperar_morte nao percebeu.
+
+    No Windows, os.kill(pid, 0) so' falha se o PID nao existir mais: um processo
+    ja encerrado cujo handle ainda esta aberto (zumbi) continua respondendo como
+    vivo, entao _esperar_morte estoura o timeout mesmo com o encerramento tendo
+    dado certo. O SIGTERM de ultimo recurso cai num processo morto e o Windows
+    devolve PermissionError(13, 'Acesso negado') — que subia sem tratamento e
+    virava HTTP 500 no botao "Desligar" do app, mesmo com a camera ja parada.
+    """
+    caminhos["pid"].write_text("555", encoding="utf-8")
+    monkeypatch.setattr(cc, "_pid_vivo", lambda pid: True)
+    monkeypatch.setattr(cc, "_esperar_morte", lambda pid, timeout: False)
+
+    def kill_que_recusa(pid, sig):
+        if sig == signal.SIGTERM:
+            raise PermissionError(13, "Acesso negado")
+
+    monkeypatch.setattr(cc.os, "kill", kill_que_recusa)
+
+    resultado = cc.desligar()
+
+    assert resultado == {"parado": True}
+    assert not caminhos["pid"].exists(), "o PID precisa ser limpo mesmo nesse caminho"
 
 
 def test_ler_estado_parada_com_json_velho_no_disco(caminhos):

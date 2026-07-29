@@ -8,9 +8,19 @@ Instancia unica: a webcam e' exclusiva. ligar() recusa se ja ha camera viva,
 detectada por PID vivo OU estado_camera.json fresco (cobre camera ligada por um
 `py -m cupcam.main` manual, sem pid nosso).
 
-Parada limpa: CTRL_BREAK_EVENT equivale ao Ctrl+C do terminal — o finally do
-main encerra a sessao, gera insights e libera a camera. terminate() so' se
-travar (aqui sem insights, caso de processo pendurado).
+Parada limpa: CTRL_BREAK_EVENT chega no main como SIGBREAK, que la' esta
+registrado pra levantar KeyboardInterrupt (ver cupcam/main.py) — o finally
+encerra a sessao, gera insights e libera a camera.
+
+Se o processo nao morrer dentro de _TIMEOUT_PARADA_SEGUNDOS, vem o SIGTERM, que
+no Windows e' TerminateProcess: mata na hora, SEM rodar o finally. A sessao fica
+sem encerrada_em e sem insights; o banco nao corrompe (o WAL cobre isso). E' so'
+pra processo travado de verdade.
+
+Essa sessao meio-aberta (que tambem sobra de crash ou queda de energia) e'
+recuperada no ligar() seguinte, por reconciliar_sessoes_abertas: sem camera em
+execucao, nenhuma sessao aberta pode estar legitimamente em andamento. Os
+insights daquela sessao continuam perdidos — so' o `finally` os gera.
 
 Tradeoff aceito: existe uma janela TOCTOU minima entre checar _pid_vivo e
 enviar o sinal, onde o PID poderia em teoria ja ter sido reciclado pelo SO
@@ -27,11 +37,21 @@ import sys
 import time
 
 from cupcam.config import CAMERA_PID_PATH, ESTADO_CAMERA_PATH
+from cupcam.persistencia.banco import reconciliar_sessoes_abertas
 from cupcam.web.comando_modo import limpar_modo
+
+if sys.platform == "win32":
+    import ctypes
 
 _FRESCOR_MAXIMO_SEGUNDOS = 3.0
 _TIMEOUT_PARADA_SEGUNDOS = 10.0
 _FORMATO_TIMESTAMP = "%Y-%m-%dT%H:%M:%S"
+
+# Constantes do Win32 usadas por _pid_vivo. GetExitCodeProcess devolve
+# STILL_ACTIVE enquanto o processo roda; PROCESS_QUERY_LIMITED_INFORMATION e' o
+# direito minimo pra consultar isso.
+_STILL_ACTIVE = 259
+_PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 
 
 class CameraJaRodando(Exception):
@@ -39,13 +59,40 @@ class CameraJaRodando(Exception):
 
 
 def _pid_vivo(pid):
-    """True se existe um processo com esse PID. os.kill(pid, 0) nao mata —
-    so' testa: sem erro = vivo, ProcessLookupError/OSError = morto."""
-    try:
-        os.kill(pid, 0)
-    except OSError:
+    """True se o processo com esse PID ainda esta em execucao.
+
+    No Windows perguntamos o codigo de saida direto ao SO: STILL_ACTIVE (259)
+    significa rodando, qualquer outro valor significa que ja terminou. E' preciso
+    porque os.kill(pid, 0) nao serve pra isso aqui — um processo ENCERRADO cujo
+    handle ainda exista em algum lugar continua respondendo como vivo, e era isso
+    que fazia _esperar_morte gastar os 10s inteiros (e ainda concluir errado) toda
+    vez que a camera encerrava normalmente.
+
+    Fora do Windows vale o os.kill(pid, 0) de sempre: sem erro = vivo,
+    ProcessLookupError/OSError = morto.
+    """
+    if sys.platform != "win32":
+        try:
+            os.kill(pid, 0)
+        except OSError:
+            return False
+        return True
+
+    kernel32 = ctypes.windll.kernel32
+    # PROCESS_QUERY_LIMITED_INFORMATION: o direito minimo pra ler o codigo de
+    # saida. Nao permite mexer no processo, so' perguntar como ele esta.
+    handle = kernel32.OpenProcess(_PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+    if not handle:
+        # Sem handle nao ha processo consultavel (PID inexistente ou sem acesso):
+        # nos dois casos nao e' a nossa camera rodando.
         return False
-    return True
+    try:
+        codigo = ctypes.c_ulong()
+        if not kernel32.GetExitCodeProcess(handle, ctypes.byref(codigo)):
+            return False
+        return codigo.value == _STILL_ACTIVE
+    finally:
+        kernel32.CloseHandle(handle)
 
 
 def _estado_fresco(estado):
@@ -116,6 +163,15 @@ def ligar(turma_id=None, modo=None):
     # escolhido a mao vai por ambiente, nao por este arquivo.
     limpar_modo()
 
+    # Daqui pra baixo nao ha camera em execucao, entao NENHUMA sessao aberta no
+    # banco pode estar legitimamente em andamento: o que sobrou e' orfao de um
+    # processo morto sem rodar o finally (ver reconciliar_sessoes_abertas). Este
+    # e' o unico ponto do sistema onde essa garantia existe de graca — por isso
+    # a limpeza mora aqui, e nao na subida da API, que pode ocorrer com a camera
+    # ja rodando. Fechar antes do Popen tambem evita a sessao nova nascer com
+    # uma antiga ainda aberta, que era o que acontecia no banco real.
+    reconciliadas = reconciliar_sessoes_abertas()
+
     # Ambiente do filho: herda o nosso e, se veio turma escolhida, injeta o id.
     # So' setamos quando ha escolha — sem a var, o main cai no automatico.
     ambiente = os.environ.copy()
@@ -134,7 +190,9 @@ def ligar(turma_id=None, modo=None):
     )
     with open(CAMERA_PID_PATH, "w", encoding="utf-8") as arquivo:
         arquivo.write(str(processo.pid))
-    return {"iniciando": True}
+    # sessoes_reconciliadas: ids das sessoes orfas fechadas nesta chamada. Quase
+    # sempre vazia; quando nao esta, houve um encerramento sujo antes.
+    return {"iniciando": True, "sessoes_reconciliadas": reconciliadas}
 
 
 def desligar():
@@ -146,7 +204,24 @@ def desligar():
         return {"parado": False}
     os.kill(pid, signal.CTRL_BREAK_EVENT)
     if not _esperar_morte(pid, _TIMEOUT_PARADA_SEGUNDOS):
-        os.kill(pid, signal.SIGTERM)  # ultimo recurso: processo travado, sem insights
+        # Ultimo recurso, para um processo que travou de verdade e nao respondeu
+        # ao CTRL_BREAK. No Windows, SIGTERM vira TerminateProcess: mata na hora,
+        # SEM rodar o finally do main — a sessao fica sem encerrada_em e sem
+        # insights. Nao corrompe o banco (o WAL cobre isso), so' perde o
+        # fechamento limpo.
+        #
+        # O except cobre a corrida: entre _esperar_morte desistir e o sinal sair,
+        # o processo pode ter terminado sozinho. Ai o Windows recusa o SIGTERM
+        # com PermissionError, ou o PID ja sumiu (ProcessLookupError) — nos dois
+        # casos o processo nao esta mais rodando, que era o objetivo. Sem isso a
+        # excecao subia e virava HTTP 500 no botao "Desligar".
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except OSError:
+            # Cobre PermissionError (processo zumbi) e ProcessLookupError (PID
+            # ja sumiu): nos dois casos o processo nao esta mais rodando, que e'
+            # justamente o que desligar() queria.
+            pass
     _limpar_pid()
     # Sem camera rodando o comando nao tem quem o leia: deixa-lo pendurado so'
     # criaria um arquivo enganoso ate' o proximo Ligar.
