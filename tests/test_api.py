@@ -18,6 +18,7 @@ from fastapi.testclient import TestClient
 
 import cupcam.persistencia.banco as banco
 import cupcam.web.api as api
+from cupcam import modos
 from cupcam.web.api import LimitadorDeCorpo
 
 CHAVE_TESTE = "chave-de-teste"
@@ -1481,7 +1482,7 @@ def test_camera_estado_parada(cliente, monkeypatch):
 def test_camera_ligar_ja_rodando_devolve_409(cliente, monkeypatch):
     from cupcam.web.camera_control import CameraJaRodando
 
-    def _levanta(turma_id=None):
+    def _levanta(turma_id=None, modo=None):
         raise CameraJaRodando("uma camera ja esta em execucao")
 
     monkeypatch.setattr(api.camera_control, "ligar", _levanta)
@@ -1492,7 +1493,9 @@ def test_camera_ligar_ja_rodando_devolve_409(cliente, monkeypatch):
 
 
 def test_camera_ligar_ok(cliente, monkeypatch):
-    monkeypatch.setattr(api.camera_control, "ligar", lambda turma_id=None: {"iniciando": True})
+    monkeypatch.setattr(
+        api.camera_control, "ligar", lambda turma_id=None, modo=None: {"iniciando": True}
+    )
 
     resposta = cliente.post("/camera/ligar", headers=HEADERS)
 
@@ -1506,7 +1509,8 @@ def test_camera_ligar_sem_corpo_usa_turma_automatica(cliente, monkeypatch):
     monkeypatch.setattr(
         api.camera_control,
         "ligar",
-        lambda turma_id=None: recebido.update(turma_id=turma_id) or {"iniciando": True},
+        lambda turma_id=None, modo=None: recebido.update(turma_id=turma_id, modo=modo)
+        or {"iniciando": True},
     )
 
     resposta = cliente.post("/camera/ligar", headers=HEADERS)
@@ -1521,13 +1525,95 @@ def test_camera_ligar_com_turma_id_repassa_a_escolha(cliente, monkeypatch):
     monkeypatch.setattr(
         api.camera_control,
         "ligar",
-        lambda turma_id=None: recebido.update(turma_id=turma_id) or {"iniciando": True},
+        lambda turma_id=None, modo=None: recebido.update(turma_id=turma_id, modo=modo)
+        or {"iniciando": True},
     )
 
     resposta = cliente.post("/camera/ligar", headers=HEADERS, json={"turma_id": 7})
 
     assert resposta.status_code == 200
     assert recebido["turma_id"] == 7
+
+
+# --- modos da camera ---------------------------------------------------------
+
+
+def test_camera_modos_lista_os_tres(cliente):
+    """A tela monta os cartoes a partir daqui, pra texto e comportamento nao divergirem."""
+    resposta = cliente.get("/camera/modos", headers=HEADERS)
+
+    assert resposta.status_code == 200
+    corpo = resposta.json()
+    assert corpo["padrao"] == modos.AULA
+    assert [m["id"] for m in corpo["modos"]] == list(modos.MODOS)
+    for item in corpo["modos"]:
+        assert item["rotulo"] and item["resumo"]
+    # So' Aula mede atencao — o app usa isso pra explicar o cartao.
+    assert [m["mede_atencao"] for m in corpo["modos"]] == [True, False, False]
+
+
+def test_camera_ligar_com_modo_repassa_a_escolha(cliente, monkeypatch):
+    """O modo inicial escolhido antes de ligar chega ao camera_control."""
+    recebido = {}
+    monkeypatch.setattr(
+        api.camera_control,
+        "ligar",
+        lambda turma_id=None, modo=None: recebido.update(turma_id=turma_id, modo=modo)
+        or {"iniciando": True},
+    )
+
+    resposta = cliente.post(
+        "/camera/ligar", headers=HEADERS, json={"turma_id": 7, "modo": modos.DESCANSO}
+    )
+
+    assert resposta.status_code == 200
+    assert recebido["modo"] == modos.DESCANSO
+
+
+def test_camera_ligar_com_modo_invalido_devolve_422(cliente, monkeypatch):
+    """Modo desconhecido nao pode subir a captura em silencio no padrao."""
+    chamou = []
+    monkeypatch.setattr(
+        api.camera_control,
+        "ligar",
+        lambda turma_id=None, modo=None: chamou.append(True) or {"iniciando": True},
+    )
+
+    resposta = cliente.post("/camera/ligar", headers=HEADERS, json={"modo": "ferias"})
+
+    assert resposta.status_code == 422
+    assert chamou == []  # nem chegou a disparar o processo
+
+
+def test_camera_trocar_modo_escreve_comando(cliente, monkeypatch):
+    recebido = {}
+    monkeypatch.setattr(
+        api.comando_modo,
+        "escrever_modo",
+        lambda modo: recebido.update(modo=modo) or modo,
+    )
+
+    resposta = cliente.post("/camera/modo", headers=HEADERS, json={"modo": modos.PROVA})
+
+    assert resposta.status_code == 200
+    assert recebido["modo"] == modos.PROVA
+    corpo = resposta.json()
+    assert corpo["modo"] == modos.PROVA
+    # "aplicando": a troca so' vale no proximo ciclo do main, nao neste instante.
+    assert corpo["aplicando"] is True
+
+
+def test_camera_trocar_modo_invalido_devolve_422(cliente):
+    resposta = cliente.post("/camera/modo", headers=HEADERS, json={"modo": "ferias"})
+
+    assert resposta.status_code == 422
+
+
+def test_camera_trocar_modo_exige_chave(cliente):
+    """Trocar o modo muda o que vai pro banco — nao pode ficar aberto sem a chave."""
+    resposta = cliente.post("/camera/modo", json={"modo": modos.AULA})
+
+    assert resposta.status_code == 401
 
 
 def test_camera_desligar_ok(cliente, monkeypatch):

@@ -9,6 +9,7 @@ reinicios_automaticos.log
 # execucao, escrito por cupcam.main / camera_control. Nunca commitar.
 estado_camera.json
 camera.pid
+modo_camera.json
 
 # Fila de cadastro/gestao automatico (Fase 7) — dado de tempo de execucao,
 # criada sozinha por cupcam/gestao/entrada.py na primeira verificacao.

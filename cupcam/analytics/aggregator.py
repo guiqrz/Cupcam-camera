@@ -15,6 +15,20 @@ class Agregador:
         for rotulo in rotulos_do_frame:
             self._amostras.append((agora, rotulo))
 
+    def reiniciar(self):
+        """Descarta a janela acumulada e recomeca do zero.
+
+        Usado na troca de modo da camera (ver cupcam/modos.py): ao voltar pro
+        modo Aula, os segundos medidos ANTES da troca nao podem entrar na
+        primeira leitura depois dela — seriam de um periodo em que a turma nao
+        estava tendo aula. A janela e' deslizante por timestamp e expiraria
+        sozinha em JANELA_AGREGACAO_SEGUNDOS, mas ate' la' a primeira media
+        sairia contaminada.
+        """
+        self._amostras = []
+        self._frames = []
+        self._ultima_atualizacao = time.monotonic()
+
     def calcular_se_pronto(self):
         agora = time.monotonic()
         if agora - self._ultima_atualizacao < ATUALIZACAO_AGREGACAO_SEGUNDOS:
