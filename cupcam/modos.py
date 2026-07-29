@@ -30,22 +30,64 @@ PADRAO = AULA
 # Ordem de exibicao no site. Aula primeiro por ser o padrao.
 MODOS = (AULA, DESCANSO, PROVA)
 
-# Rotulo e explicacao de uma linha, na lingua do professor — o site consome
-# isto na tela de Camera em vez de repetir os textos no frontend, pra descricao
-# e comportamento nunca divergirem.
+# Textos na lingua do professor — o site consome isto na tela de Camera em vez
+# de repetir os textos no frontend, pra descricao e comportamento nunca
+# divergirem.
+#
+# Sao tres niveis, cada um com um papel:
+#   rotulo   — o nome no cartao.
+#   resumo   — uma linha CURTA, lida de relance abaixo do nome.
+#   detalhe  — o texto do balao de ajuda (o "?" do cartao), pra quem quer saber
+#              exatamente o que muda. E' o unico lugar onde cabe explicar o que
+#              deixa de ser gravado.
+#
+# ACENTUADO de proposito, ao contrario do resto do codigo: isto nao e' comentario
+# nem identificador, e' texto que aparece na tela do professor. "Presenca e
+# atencao" sem acento passaria por descuido pra quem le o app. A API ja responde
+# com ensure_ascii=False.
 DESCRICOES = {
     AULA: {
         "rotulo": "Aula",
-        "resumo": "Presenca e atencao da turma.",
+        "resumo": "Presença e atenção.",
+        "detalhe": (
+            "O modo normal de uma aula expositiva. A câmera marca a presença "
+            "e mede a atenção da turma, gerando o engajamento que aparece nos "
+            "relatórios."
+        ),
     },
     DESCANSO: {
         "rotulo": "Descanso",
-        "resumo": "So' a presenca. Para aula livre.",
+        "resumo": "Só a presença.",
+        "detalhe": (
+            "Para aula livre, trabalho em grupo ou intervalo — momentos em que "
+            "você não está passando conteúdo. A presença continua sendo "
+            "marcada, mas a atenção não é medida nem gravada, porque não "
+            "haveria aula para se distrair dela."
+        ),
     },
     PROVA: {
         "rotulo": "Prova",
-        "resumo": "Presenca e celular, sem medir atencao.",
+        "resumo": "Presença e celular.",
+        "detalhe": (
+            "Para avaliações. A presença é marcada e o celular continua sendo "
+            "detectado, mas a atenção não é medida: durante uma prova o aluno "
+            "olha para baixo porque está escrevendo, e isso seria contado "
+            "como distração."
+        ),
     },
+}
+
+# Cor de cada modo, como ID de paleta — nunca valor CSS. O site resolve o tom
+# exato em cada tema; aqui so' dizemos QUAL cor identifica o modo. Os ids sao
+# os MESMOS de CORES_MATERIA (cupcam/gestao/materias.py), pra o projeto ter um
+# vocabulario de cor so'.
+#
+# So' aparece no cartao ATIVO: tres cores fortes lado a lado competiriam entre
+# si e "qual esta valendo agora" e' a informacao mais importante da faixa.
+CORES = {
+    AULA: "roxo",
+    DESCANSO: "ambar",
+    PROVA: "azul",
 }
 
 # Modos que rodam a classificacao de pose e gravam engajamento. Fora deles a

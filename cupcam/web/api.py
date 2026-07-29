@@ -696,7 +696,12 @@ def modos_camera():
     return {
         "padrao": modos.PADRAO,
         "modos": [
-            {"id": modo, **modos.DESCRICOES[modo], "mede_atencao": modos.grava_engajamento(modo)}
+            {
+                "id": modo,
+                **modos.DESCRICOES[modo],
+                "cor": modos.CORES[modo],
+                "mede_atencao": modos.grava_engajamento(modo),
+            }
             for modo in modos.MODOS
         ],
     }
