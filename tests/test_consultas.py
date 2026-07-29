@@ -350,6 +350,92 @@ def test_pico_e_queda_de_atencao_acha_maior_e_menor():
     assert queda == {"minuto": 2, "horario": "08:02", "atencao_pct": 40}
 
 
+def _periodo(modo, iniciado_em, encerrado_em=None):
+    return {"modo": modo, "iniciado_em": iniciado_em, "encerrado_em": encerrado_em}
+
+
+def test_periodos_sem_medicao_sem_periodo_devolve_lista_vazia():
+    assert consultas.montar_periodos_sem_medicao([], "2026-07-10 08:00:00",
+                                                 "2026-07-10 09:40:00") == []
+
+
+def test_periodos_sem_medicao_ignora_modo_aula():
+    """Aula mede atencao, entao nao abre vao nenhum na linha do tempo."""
+    periodos = [_periodo("aula", "2026-07-10 08:00:00", "2026-07-10 09:40:00")]
+
+    assert consultas.montar_periodos_sem_medicao(
+        periodos, "2026-07-10 08:00:00", "2026-07-10 09:40:00"
+    ) == []
+
+
+def test_periodos_sem_medicao_converte_descanso_em_minutos_do_inicio():
+    """Minuto contado do inicio da aula, igual agrupar_atencao_por_minuto faz —
+    e' o que faz a faixa do grafico cair alinhada com os pontos da curva."""
+    periodos = [_periodo("descanso", "2026-07-10 08:20:00", "2026-07-10 08:50:00")]
+
+    assert consultas.montar_periodos_sem_medicao(
+        periodos, "2026-07-10 08:00:00", "2026-07-10 09:40:00"
+    ) == [
+        {
+            "modo": "descanso",
+            "rotulo": "Descanso",
+            "cor": "ambar",
+            "minuto_inicio": 20,
+            "minuto_fim": 50,
+            "horario_inicio": "08:20",
+            "horario_fim": "08:50",
+        }
+    ]
+
+
+def test_periodos_sem_medicao_periodo_aberto_fecha_no_fim_da_sessao():
+    """encerrado_em NULL = modo corrente. Fecha no fim da aula pro site nao
+    precisar decidir o que aquele None significa."""
+    periodos = [_periodo("prova", "2026-07-10 09:00:00")]
+
+    resultado = consultas.montar_periodos_sem_medicao(
+        periodos, "2026-07-10 08:00:00", "2026-07-10 09:40:00"
+    )
+
+    assert resultado[0]["minuto_inicio"] == 60
+    assert resultado[0]["minuto_fim"] == 100
+    assert resultado[0]["horario_fim"] == "09:40"
+    assert resultado[0]["cor"] == "azul"
+
+
+def test_periodos_sem_medicao_aula_inteira_em_descanso():
+    """Aula que subiu em Descanso e nunca trocou: um vao cobrindo tudo. A tela
+    troca o grafico por um estado vazio explicado neste caso."""
+    periodos = [_periodo("descanso", "2026-07-10 08:00:00", "2026-07-10 09:40:00")]
+
+    resultado = consultas.montar_periodos_sem_medicao(
+        periodos, "2026-07-10 08:00:00", "2026-07-10 09:40:00"
+    )
+
+    assert len(resultado) == 1
+    assert resultado[0]["minuto_inicio"] == 0
+    assert resultado[0]["minuto_fim"] == 100
+
+
+def test_periodos_sem_medicao_varios_periodos_mantem_a_ordem():
+    """Aula -> Descanso -> Aula -> Prova: sobram dois vaos, na ordem do tempo."""
+    periodos = [
+        _periodo("aula", "2026-07-10 08:00:00", "2026-07-10 08:20:00"),
+        _periodo("descanso", "2026-07-10 08:20:00", "2026-07-10 08:40:00"),
+        _periodo("aula", "2026-07-10 08:40:00", "2026-07-10 09:00:00"),
+        _periodo("prova", "2026-07-10 09:00:00", "2026-07-10 09:30:00"),
+    ]
+
+    resultado = consultas.montar_periodos_sem_medicao(
+        periodos, "2026-07-10 08:00:00", "2026-07-10 09:40:00"
+    )
+
+    assert [(p["modo"], p["minuto_inicio"], p["minuto_fim"]) for p in resultado] == [
+        ("descanso", 20, 40),
+        ("prova", 60, 90),
+    ]
+
+
 def test_tempo_de_foco_conta_minutos_no_limiar_ou_acima():
     pontos = [
         {"minuto": 0, "horario": "08:00", "atencao_pct": 70},  # exatamente no limiar: conta
@@ -675,6 +761,9 @@ def test_montar_relatorio_traduz_insights_gravados(banco_temporario):
         "minuto_inicio": 25,
         "minuto_fim": 30,
         "pico_desatencao_pct": 65,
+        # O site renderiza "descricao" direto; sem ela o item saia' com o
+        # subtitulo em branco na tela.
+        "descricao": "Entre os minutos 25 e 30, até 65% da turma dispersa.",
     }]
     # menos desatencao que o historico (0.2 < 0.3) = engajamento melhorou +10
     assert relatorio["variacao_vs_historico_pct"] == 10
@@ -704,6 +793,69 @@ def test_montar_relatorio_anuncia_modos_que_nao_medem_atencao(banco_temporario):
     # Periodo fechado tem fim; o ultimo, ainda aberto, vem com None.
     assert feed[0]["encerrado_em"] is not None
     assert feed[1]["encerrado_em"] is None
+
+
+def _registrar_periodo_de_modo(sessao_id, modo, iniciado_em, encerrado_em=None):
+    """Insere um periodo com horario CONTROLADO.
+
+    banco.registrar_modo usa datetime('now'), que nao serve pra checar minuto —
+    aqui o teste precisa de horarios fixos pra conferir a conversao.
+    """
+    with banco.get_connection() as conn:
+        conn.execute(
+            "INSERT INTO sessao_modos (sessao_id, modo, iniciado_em, encerrado_em) "
+            "VALUES (?, ?, ?, ?)",
+            (sessao_id, modo, iniciado_em, encerrado_em),
+        )
+
+
+def test_montar_relatorio_expoe_periodos_sem_medicao_em_minutos(banco_temporario):
+    """O grafico do site precisa dos minutos pra marcar a faixa e CORTAR a curva.
+
+    Sem isso a linha do tempo liga o ponto anterior ao Descanso com o posterior,
+    desenhando uma queda de atencao que nunca foi medida.
+    """
+    turma_id = _criar_turma()
+    sessao_id = _criar_sessao(turma_id, "2026-07-10 08:00:00", "2026-07-10 09:40:00")
+    _registrar_periodo_de_modo(sessao_id, "aula", "2026-07-10 08:00:00", "2026-07-10 08:20:00")
+    _registrar_periodo_de_modo(sessao_id, "descanso", "2026-07-10 08:20:00", "2026-07-10 08:50:00")
+
+    relatorio = consultas.montar_relatorio_da_sessao(sessao_id)
+
+    assert relatorio["periodos_sem_medicao"] == [
+        {
+            "modo": "descanso",
+            "rotulo": "Descanso",
+            "cor": "ambar",
+            "minuto_inicio": 20,
+            "minuto_fim": 50,
+            "horario_inicio": "08:20",
+            "horario_fim": "08:50",
+        }
+    ]
+
+
+def test_montar_relatorio_sem_troca_de_modo_nao_tem_periodo(banco_temporario):
+    """Aula normal: a chave existe (o site sempre itera) e vem vazia."""
+    turma_id = _criar_turma()
+    sessao_id = _criar_sessao(turma_id)
+
+    assert consultas.montar_relatorio_da_sessao(sessao_id)["periodos_sem_medicao"] == []
+
+
+def test_montar_relatorio_descreve_o_periodo_de_modo_no_feed(banco_temporario):
+    """O feed mostra "descricao" logo abaixo do titulo; sem ela o item aparecia
+    com o subtitulo em branco, escondendo justamente o horario do vao."""
+    turma_id = _criar_turma()
+    sessao_id = _criar_sessao(turma_id, "2026-07-10 08:00:00", "2026-07-10 09:40:00")
+    _registrar_periodo_de_modo(sessao_id, "descanso", "2026-07-10 08:20:00", "2026-07-10 08:50:00")
+    _registrar_periodo_de_modo(sessao_id, "prova", "2026-07-10 09:00:00")
+
+    feed = consultas.montar_relatorio_da_sessao(sessao_id)["feed_insights"]
+
+    assert feed[0]["descricao"] == "Das 08:20 às 08:50 a atenção não foi medida."
+    # Modo ainda em aberto muda o tempo do verbo em vez de mostrar meio intervalo.
+    assert feed[1]["descricao"] == "Desde as 09:00 a atenção não está sendo medida."
 
 
 def test_montar_relatorio_expoe_horario_e_materia_do_bloco_sessao(banco_temporario):
