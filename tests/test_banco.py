@@ -1,5 +1,6 @@
 import datetime
 import json
+import sqlite3
 
 import pytest
 
@@ -337,3 +338,152 @@ def test_inicializar_banco_e_idempotente_com_coluna_existente(banco_temporario):
     with banco.get_connection() as conn:
         colunas = {linha["name"] for linha in conn.execute("PRAGMA table_info(alunos)").fetchall()}
     assert "foto_thumb" in colunas
+
+
+def test_with_get_connection_fecha_a_conexao(banco_temporario):
+    """O `with` tem que FECHAR a conexao, nao so' commitar.
+
+    O sqlite3 do Python usa o `with` pra transacao (commit/rollback) e deixa a
+    conexao ABERTA no fim do bloco. Como todo o projeto escreve
+    `with get_connection() as conn:`, isso vazava um handle por chamada, liberado
+    so' quando o coletor de lixo passasse. No Windows, handle aberto trava
+    rename/delete do arquivo — foi o que atrapalhou a troca do banco em 27/07.
+    """
+    with banco.get_connection() as conn:
+        conn.execute("SELECT 1")
+
+    with pytest.raises(sqlite3.ProgrammingError, match="closed"):
+        conn.execute("SELECT 1")
+
+
+def test_with_get_connection_commita_antes_de_fechar(banco_temporario):
+    """Fechar no fim do bloco nao pode custar o commit que o `with` ja garantia."""
+    with banco.get_connection() as conn:
+        conn.execute("INSERT INTO turmas (nome, sala_id) VALUES (?, ?)", ("3B", "sala_3B"))
+
+    with banco.get_connection() as conn:
+        nomes = {linha["nome"] for linha in conn.execute("SELECT nome FROM turmas")}
+    assert "3B" in nomes
+
+
+def test_with_get_connection_desfaz_a_transacao_quando_da_erro(banco_temporario):
+    """Erro dentro do bloco continua fazendo rollback, e a conexao fecha do mesmo jeito."""
+    with pytest.raises(ValueError):
+        with banco.get_connection() as conn:
+            conn.execute("INSERT INTO turmas (nome, sala_id) VALUES (?, ?)", ("9Z", "sala_9Z"))
+            raise ValueError("falha no meio da transacao")
+
+    with banco.get_connection() as conn:
+        nomes = {linha["nome"] for linha in conn.execute("SELECT nome FROM turmas")}
+    assert "9Z" not in nomes
+
+
+# --- reconciliar_sessoes_abertas ---------------------------------------------
+
+
+def _criar_sessao_crua(turma_id, iniciada_em, encerrada_em=None):
+    """Insere a sessao com timestamps escolhidos, sem passar por iniciar_sessao.
+
+    iniciar_sessao usa datetime('now'), mas estes testes precisam de sessoes
+    antigas e de horarios exatos pra conferir o valor gravado.
+    """
+    with banco.get_connection() as conn:
+        cursor = conn.execute(
+            "INSERT INTO sessoes (turma_id, iniciada_em, encerrada_em) VALUES (?, ?, ?)",
+            (turma_id, iniciada_em, encerrada_em),
+        )
+        return cursor.lastrowid
+
+
+def _registrar_leitura(sala_id, registrado_em):
+    with banco.get_connection() as conn:
+        conn.execute(
+            "INSERT INTO engajamento (sala_id, registrado_em, media_pessoas_por_frame, "
+            "percentuais_json) VALUES (?, ?, ?, ?)",
+            (sala_id, registrado_em, 1.0, json.dumps({"atento": 1.0})),
+        )
+
+
+def _encerrada_em(sessao_id):
+    with banco.get_connection() as conn:
+        return conn.execute(
+            "SELECT encerrada_em FROM sessoes WHERE id = ?", (sessao_id,)
+        ).fetchone()["encerrada_em"]
+
+
+def test_reconciliar_usa_a_ultima_leitura_de_engajamento(banco_temporario):
+    """A sessao orfa fecha na ultima prova de camera viva, nao no horario de agora."""
+    turma_id = _criar_turma()
+    sessao_id = _criar_sessao_crua(turma_id, "2026-07-24 15:15:48")
+    for momento in ("2026-07-24 15:15:49", "2026-07-24 15:16:30", "2026-07-24 15:17:30"):
+        _registrar_leitura("sala_32A", momento)
+
+    assert banco.reconciliar_sessoes_abertas() == [sessao_id]
+    assert _encerrada_em(sessao_id) == "2026-07-24 15:17:30"
+
+
+def test_reconciliar_sem_leitura_nenhuma_cai_no_inicio(banco_temporario):
+    """Sessao que nao produziu dado vira duracao zero — nao inventamos horario."""
+    turma_id = _criar_turma()
+    sessao_id = _criar_sessao_crua(turma_id, "2026-07-24 15:15:48")
+
+    assert banco.reconciliar_sessoes_abertas() == [sessao_id]
+    assert _encerrada_em(sessao_id) == "2026-07-24 15:15:48"
+
+
+def test_reconciliar_ignora_leitura_de_sessao_posterior(banco_temporario):
+    """A mesma sala roda varias aulas: leitura da sessao seguinte nao estica a anterior."""
+    turma_id = _criar_turma()
+    orfa = _criar_sessao_crua(turma_id, "2026-07-24 15:15:48")
+    _criar_sessao_crua(turma_id, "2026-07-24 16:47:09", "2026-07-24 16:48:12")
+
+    _registrar_leitura("sala_32A", "2026-07-24 15:17:30")
+    _registrar_leitura("sala_32A", "2026-07-24 16:47:30")  # ja e' da sessao seguinte
+
+    assert banco.reconciliar_sessoes_abertas() == [orfa]
+    assert _encerrada_em(orfa) == "2026-07-24 15:17:30"
+
+
+def test_reconciliar_nao_toca_em_sessao_ja_encerrada(banco_temporario):
+    turma_id = _criar_turma()
+    fechada = _criar_sessao_crua(turma_id, "2026-07-24 15:15:48", "2026-07-24 15:17:30")
+
+    assert banco.reconciliar_sessoes_abertas() == []
+    assert _encerrada_em(fechada) == "2026-07-24 15:17:30"
+
+
+def test_reconciliar_ignora_leitura_de_outra_sala(banco_temporario):
+    """Duas salas gravam engajamento em paralelo; cada sessao so' olha a sua."""
+    turma_id = _criar_turma(sala_id="sala_32A")
+    sessao_id = _criar_sessao_crua(turma_id, "2026-07-24 15:15:48")
+    _registrar_leitura("sala_32A", "2026-07-24 15:17:30")
+    _registrar_leitura("sala_OUTRA", "2026-07-24 15:40:00")
+
+    banco.reconciliar_sessoes_abertas()
+    assert _encerrada_em(sessao_id) == "2026-07-24 15:17:30"
+
+
+def test_reconciliar_e_idempotente(banco_temporario):
+    """Rodar de novo nao acha nada nem remexe no que ja foi fechado."""
+    turma_id = _criar_turma()
+    sessao_id = _criar_sessao_crua(turma_id, "2026-07-24 15:15:48")
+    _registrar_leitura("sala_32A", "2026-07-24 15:17:30")
+
+    banco.reconciliar_sessoes_abertas()
+    primeiro = _encerrada_em(sessao_id)
+
+    assert banco.reconciliar_sessoes_abertas() == []
+    assert _encerrada_em(sessao_id) == primeiro
+
+
+def test_reconciliar_fecha_varias_orfas_de_uma_vez(banco_temporario):
+    turma_a = _criar_turma(sala_id="sala_A")
+    turma_b = _criar_turma(sala_id="sala_B")
+    orfa_a = _criar_sessao_crua(turma_a, "2026-07-20 08:00:00")
+    orfa_b = _criar_sessao_crua(turma_b, "2026-07-21 10:00:00")
+    _registrar_leitura("sala_A", "2026-07-20 08:45:00")
+    _registrar_leitura("sala_B", "2026-07-21 10:30:00")
+
+    assert banco.reconciliar_sessoes_abertas() == [orfa_a, orfa_b]
+    assert _encerrada_em(orfa_a) == "2026-07-20 08:45:00"
+    assert _encerrada_em(orfa_b) == "2026-07-21 10:30:00"

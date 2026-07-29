@@ -1,3 +1,4 @@
+import contextlib
 import sqlite3
 
 import pytest
@@ -178,7 +179,7 @@ def test_migracao_interrompida_no_meio_religa_fk_e_nao_duplica_aula(monkeypatch,
     _montar_schema_antigo(caminho)
     monkeypatch.setattr(banco, "DB_PATH", str(caminho))
 
-    conexoes_criadas = []
+    fk_ao_sair = []
     get_connection_original = banco.get_connection
 
     class ConexaoQueFalhaNoDrop:
@@ -186,8 +187,11 @@ def test_migracao_interrompida_no_meio_religa_fk_e_nao_duplica_aula(monkeypatch,
 
         Precisa ser um proxy porque sqlite3.Connection.execute e' somente-leitura
         (nao da' pra monkeypatchar o metodo direto no objeto). Tudo que nao for
-        'execute' cai no __getattr__ e vai pra conexao real; o 'with' tambem, pra
-        o 'with get_connection()' de inicializar_banco continuar funcionando igual.
+        'execute' cai no __getattr__ e vai pra conexao real.
+
+        get_connection() e' um context manager (fecha a conexao no fim do bloco),
+        entao o proxy embrulha a conexao ja aberta por ele e o gerenciamento de
+        transacao/fechamento fica com o original — aqui so' interceptamos o SQL.
         """
 
         def __init__(self, conn):
@@ -201,26 +205,23 @@ def test_migracao_interrompida_no_meio_religa_fk_e_nao_duplica_aula(monkeypatch,
         def __getattr__(self, nome):
             return getattr(self._conn, nome)
 
-        def __enter__(self):
-            self._conn.__enter__()
-            return self
-
-        def __exit__(self, *excecao):
-            return self._conn.__exit__(*excecao)
-
+    @contextlib.contextmanager
     def get_connection_que_falha():
-        conn = ConexaoQueFalhaNoDrop(get_connection_original())
-        conexoes_criadas.append(conn)
-        return conn
+        with get_connection_original() as conn_real:
+            proxy = ConexaoQueFalhaNoDrop(conn_real)
+            try:
+                yield proxy
+            finally:
+                # A conexao fecha ao sair deste bloco, entao o estado da FK e'
+                # lido agora — depois nao daria mais pra consultar o PRAGMA.
+                fk_ao_sair.append(conn_real.execute("PRAGMA foreign_keys").fetchone()[0])
 
     monkeypatch.setattr(banco, "get_connection", get_connection_que_falha)
     with pytest.raises(sqlite3.OperationalError, match="falha injetada"):
         banco.inicializar_banco()
 
-    # (1) FK religada na conexao da tentativa que falhou
-    conn_que_falhou = conexoes_criadas[0]
-    assert conn_que_falhou.execute("PRAGMA foreign_keys").fetchone()[0] == 1
-    conn_que_falhou.close()
+    # (1) FK religada na conexao da tentativa que falhou, lida antes de ela fechar
+    assert fk_ao_sair[0] == 1
 
     # (2) segunda tentativa (agora sem a falha injetada) completa sem duplicar
     monkeypatch.setattr(banco, "get_connection", get_connection_original)

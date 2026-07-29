@@ -1,3 +1,4 @@
+import contextlib
 import json
 import sqlite3
 
@@ -83,12 +84,29 @@ CREATE TABLE IF NOT EXISTS insights (
 """
 
 
+@contextlib.contextmanager
 def get_connection():
+    """Conexao com o banco, pra usar sempre como `with get_connection() as conn:`.
+
+    No fim do bloco a transacao e' fechada (commit, ou rollback se subiu excecao)
+    e a conexao e' FECHADA de verdade.
+
+    O detalhe que exige este wrapper: usar o `with` direto num sqlite3.Connection
+    cuida da transacao mas deixa a conexao ABERTA — `with sqlite3.connect(...)`
+    nao e' `with open(...)`. Como o projeto inteiro escreve
+    `with get_connection() as conn:`, cada chamada vazava um handle ate o coletor
+    de lixo passar. No Windows, um handle aberto trava rename/delete do arquivo,
+    e o -wal so' e' integrado ao .db quando a ultima conexao fecha.
+    """
     conn = sqlite3.connect(DB_PATH)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
     conn.execute("PRAGMA journal_mode = WAL")
-    return conn
+    try:
+        with conn:  # commit no sucesso, rollback se o bloco levantar
+            yield conn
+    finally:
+        conn.close()
 
 
 def _migrar_coluna_foto_thumb(conn):
@@ -336,6 +354,82 @@ def encerrar_sessao(sessao_id):
             "UPDATE sessoes SET encerrada_em = datetime('now', 'localtime') WHERE id = ?",
             (sessao_id,),
         )
+
+
+def reconciliar_sessoes_abertas():
+    """Fecha sessoes que ficaram sem `encerrada_em` porque o processo morreu.
+
+    O encerramento normal passa pelo `finally` do main, que chama
+    encerrar_sessao(). Quando a camera e' morta de repente — TerminateProcess
+    (o SIGTERM de ultimo recurso do desligar()), queda de energia, crash — esse
+    `finally` nao roda e a sessao fica aberta pra sempre. Como "em andamento" e'
+    definido por `encerrada_em IS NULL`, sem limite de tempo, o site mostra a
+    aula como AO VIVO indefinidamente: apareceu de verdade, com uma sessao de
+    24/07 ainda piscando "AO VIVO" no dia 28/07.
+
+    O horario de fechamento vem da ULTIMA LEITURA DE ENGAJAMENTO da sala dentro
+    da janela da sessao — a ultima prova de que a camera estava viva. Sem
+    nenhuma leitura (sessao que nao chegou a produzir dado), cai no proprio
+    `iniciada_em`, o que da duracao zero. Deliberadamente NAO usamos
+    datetime('now'): marcaria uma aula de dias atras como encerrada agora,
+    inventando uma sessao de varios dias e sujando toda a analise que le
+    duracao.
+
+    So' deve ser chamada quando NAO ha camera em execucao — uma sessao aberta
+    com o processo vivo esta legitimamente em andamento. Quem chama garante
+    isso (ver `ligar()` em cupcam/web/camera_control.py).
+
+    Devolve a lista de ids reconciliados (vazia quando nao havia nenhuma), pra
+    quem chama poder logar o que foi corrigido.
+    """
+    with get_connection() as conn:
+        abertas = conn.execute(
+            """
+            SELECT s.id, s.iniciada_em, t.sala_id
+            FROM sessoes s
+            JOIN turmas t ON t.id = s.turma_id
+            WHERE s.encerrada_em IS NULL
+            ORDER BY s.id
+            """
+        ).fetchall()
+
+        reconciliadas = []
+        for sessao in abertas:
+            # A leitura tem que ser DESTA sessao: da sala certa e depois do
+            # inicio. O limite superior e' o inicio da proxima sessao da mesma
+            # sala (quando existe), senao leituras de uma sessao posterior —
+            # normal, ja que a mesma sala roda varias aulas — entrariam aqui e
+            # esticariam o encerramento pra frente.
+            proxima = conn.execute(
+                """
+                SELECT MIN(s.iniciada_em) AS inicio
+                FROM sessoes s
+                JOIN turmas t ON t.id = s.turma_id
+                WHERE t.sala_id = ? AND s.iniciada_em > ?
+                """,
+                (sessao["sala_id"], sessao["iniciada_em"]),
+            ).fetchone()["inicio"]
+
+            if proxima is None:
+                ultima = conn.execute(
+                    "SELECT MAX(registrado_em) AS fim FROM engajamento "
+                    "WHERE sala_id = ? AND registrado_em >= ?",
+                    (sessao["sala_id"], sessao["iniciada_em"]),
+                ).fetchone()["fim"]
+            else:
+                ultima = conn.execute(
+                    "SELECT MAX(registrado_em) AS fim FROM engajamento "
+                    "WHERE sala_id = ? AND registrado_em >= ? AND registrado_em < ?",
+                    (sessao["sala_id"], sessao["iniciada_em"], proxima),
+                ).fetchone()["fim"]
+
+            conn.execute(
+                "UPDATE sessoes SET encerrada_em = ? WHERE id = ?",
+                (ultima or sessao["iniciada_em"], sessao["id"]),
+            )
+            reconciliadas.append(sessao["id"])
+
+        return reconciliadas
 
 
 def marcar_presenca(sessao_id, aluno_ra):
