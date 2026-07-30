@@ -42,3 +42,8 @@ comando_audio.json
 # Chave da API do Gemini e outros segredos. NUNCA versionar — o .env.example
 # do lado mostra quais variaveis existem, sem valor nenhum.
 .env
+
+# Modelo do Parakeet (~650 MB), baixado sozinho na primeira transcricao.
+# Os outros modelos em models/ SAO versionados de proposito (pra funcionar sem
+# internet numa apresentacao); este e' grande demais pro repositorio.
+/models/parakeet/
