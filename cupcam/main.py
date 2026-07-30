@@ -2,6 +2,7 @@ import datetime
 import logging
 import os
 import signal
+import subprocess
 import sys
 import time
 from logging.handlers import RotatingFileHandler
@@ -11,10 +12,13 @@ from cupcam.analytics.aggregator import Agregador
 from cupcam.analytics.celular import aplicar_deteccao_celular
 from cupcam.analytics.classifier import Classificador
 from cupcam.analytics.insights import gerar_insights_da_sessao
+from cupcam.audio.comando_audio import ler_comando_audio, limpar_comando_audio
+from cupcam.audio.gravacao import GravadorDeAudio
 from cupcam.capture.camera import Camera
 from cupcam.comunicacao.mqtt import CupcamMQTT
 from cupcam.gestao.entrada import processar_entrada
 from cupcam.persistencia.banco import (
+    apagar_transcricoes_expiradas,
     buscar_aula_atual,
     buscar_turma_por_id,
     encerrar_sessao,
@@ -32,12 +36,16 @@ from cupcam.web.comando_modo import ler_modo
 from cupcam.web.estado_camera import escrever_estado, montar_estado
 from cupcam.config import (
     ATUALIZACAO_AGREGACAO_SEGUNDOS,
+    AUDIO_ATIVO,
+    AUDIO_DIR,
+    COMANDO_AUDIO_PATH,
     ESTADO_CAMERA_PATH,
     FPS_ALVO,
     INTERVALO_VERIFICACAO_ENTRADA_SEGUNDOS,
     LOG_PATH,
     MODO_CALIBRACAO,
     MOSTRAR_DEBUG,
+    RAIZ_PROJETO,
     SALA_ID,
 )
 
@@ -136,6 +144,61 @@ def _registrar_modo_seguro(sessao_id, modo):
         )
 
 
+def disparar_pos_sessao(sessao_id, caminho_wav):
+    """Transcreve num processo SEPARADO, pra nao competir com a visao.
+
+    Usa subprocess em vez de thread por um motivo concreto: o modelo de ASR
+    carrega centenas de MB e o GIL nao ajuda em nada aqui — e quando o main
+    encerrar, a transcricao continua sozinha ate o fim.
+    """
+    subprocess.Popen(
+        [
+            sys.executable,
+            "-m",
+            "cupcam.audio.transcrever_sessao",
+            str(sessao_id),
+            caminho_wav,
+        ],
+        cwd=str(RAIZ_PROJETO),
+    )
+
+
+def _gravador_de_audio_seguro(sessao_id):
+    """Comeca a gravar o audio da aula, se o professor tiver pedido.
+
+    Devolve o gravador, ou None quando o audio esta desligado OU quando falhou.
+    Falha aqui nunca derruba a captura: audio e' secundario, chamada nao e' —
+    mesmo padrao de _registrar_modo_seguro.
+    """
+    if not (AUDIO_ATIVO or ler_comando_audio(COMANDO_AUDIO_PATH)):
+        return None
+    try:
+        gravador = GravadorDeAudio(sessao_id, AUDIO_DIR)
+        gravador.iniciar()
+        logging.getLogger("cupcam").info("[audio] gravando o audio da aula")
+        return gravador
+    except Exception as erro:
+        logging.getLogger("cupcam").warning(
+            f"[audio] falha ao iniciar a gravacao: {erro!r}"
+        )
+        return None
+
+
+def _parar_audio_seguro(gravador, sessao_id):
+    """Fecha o WAV e dispara a transcricao. Tolera gravador None ou quebrado."""
+    if gravador is None:
+        return
+    try:
+        caminho = gravador.parar()
+    except Exception as erro:
+        logging.getLogger("cupcam").warning(
+            f"[audio] falha ao encerrar a gravacao: {erro!r}"
+        )
+        return
+    if caminho is not None:
+        disparar_pos_sessao(sessao_id, caminho)
+
+
 def limpar_estado_camera():
     """Remove o estado_camera.json ao encerrar — arquivo ausente = camera parada.
 
@@ -197,6 +260,10 @@ def main():
     sessao_id = None
     mqtt_bus = None
     painel = None
+    # Fora do try junto das irmas: o finally le esta variavel, e uma falha na
+    # abertura da camera (antes da atribuicao la' dentro) viraria UnboundLocalError
+    # — mascarando o erro real do encerramento.
+    gravador_audio = None
 
     try:
         camera = Camera()
@@ -258,6 +325,19 @@ def main():
             # Abre o primeiro periodo de modo junto com a sessao, pra o
             # relatorio ter a linha do tempo completa desde o segundo zero.
             _registrar_modo_seguro(sessao_id, modo_atual)
+
+            # Limpeza dos 60 dias no gancho que ja existe: sem cron, sem
+            # processo extra. Falha nao pode impedir a aula de comecar.
+            try:
+                apagadas = apagar_transcricoes_expiradas()
+                if apagadas:
+                    logger.info(
+                        f"[audio] {apagadas} transcricao(oes) expirada(s) apagada(s)"
+                    )
+            except Exception as erro:
+                logger.warning(f"[audio] falha na limpeza de transcricoes: {erro!r}")
+
+            gravador_audio = _gravador_de_audio_seguro(sessao_id)
             logger.info(
                 f"Chamada ativa: turma '{turma_atual['nome']}' (sessao {sessao_id}) "
                 f"| modo {modo_atual}"
@@ -430,6 +510,16 @@ def main():
                         # leitura do modo novo.
                         agregador.reiniciar()
 
+                    # Microfone pode ser ligado/desligado com a aula rodando.
+                    # Lido no mesmo ritmo do modo (nao por frame) pra nao fazer
+                    # I/O na taxa de quadros.
+                    audio_pedido = AUDIO_ATIVO or ler_comando_audio(COMANDO_AUDIO_PATH)
+                    if audio_pedido and gravador_audio is None and sessao_id is not None:
+                        gravador_audio = _gravador_de_audio_seguro(sessao_id)
+                    elif not audio_pedido and gravador_audio is not None:
+                        _parar_audio_seguro(gravador_audio, sessao_id)
+                        gravador_audio = None
+
                     # Estado ao vivo pro site ler via API (Task 5) — reusa os
                     # valores que ja estao em maos neste ciclo, sem recalcular.
                     # `ultimo_resultado or {}` cobre o modo sem engajamento e os
@@ -500,6 +590,12 @@ def main():
         logger.info("Encerrando...")
 
     finally:
+        # Antes de encerrar_sessao: fecha o WAV e dispara a transcricao no
+        # processo separado. Fora do `if sessao_id` porque o gravador so' existe
+        # quando ha sessao — e uma falha aqui nao pode impedir o encerramento
+        # limpo da camera logo abaixo (a propria funcao ja engole excecao).
+        _parar_audio_seguro(gravador_audio, sessao_id)
+
         if sessao_id is not None:
             encerrar_sessao(sessao_id)
             # Insights (Fase 8) leem encerrada_em, entao rodam DEPOIS de encerrar.

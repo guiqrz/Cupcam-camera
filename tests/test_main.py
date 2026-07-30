@@ -1232,3 +1232,90 @@ def test_falha_ao_registrar_modo_nao_derruba_a_captura(monkeypatch, relogio, cap
     assert "[modo] falha ao registrar" in capsys.readouterr().out
     # A captura seguiu: o engajamento do modo Aula continuou sendo gravado.
     assert ctx["engajamentos"]
+
+
+def test_audio_desligado_nao_cria_gravador(monkeypatch):
+    """AUDIO_ATIVO False e sem comando: nenhuma gravacao acontece. Consentimento
+    e' o default, nao a excecao."""
+    monkeypatch.setattr(m, "AUDIO_ATIVO", False)
+    monkeypatch.setattr(m, "ler_comando_audio", lambda caminho: False)
+
+    assert m._gravador_de_audio_seguro(1) is None
+
+
+def test_comando_do_professor_liga_o_audio(monkeypatch, tmp_path):
+    monkeypatch.setattr(m, "AUDIO_ATIVO", False)
+    monkeypatch.setattr(m, "ler_comando_audio", lambda caminho: True)
+    monkeypatch.setattr(m, "AUDIO_DIR", str(tmp_path))
+
+    class GravadorFalso:
+        def __init__(self, *args, **kwargs):
+            self.iniciou = False
+
+        def iniciar(self):
+            self.iniciou = True
+
+    monkeypatch.setattr(m, "GravadorDeAudio", GravadorFalso)
+    gravador = m._gravador_de_audio_seguro(1)
+
+    assert gravador is not None
+    assert gravador.iniciou is True
+
+
+def test_falha_ao_iniciar_audio_nao_derruba_a_captura(monkeypatch):
+    """Mesma garantia de _registrar_modo_seguro: audio e' secundario, a aula nao
+    pode parar porque o microfone falhou."""
+    monkeypatch.setattr(m, "AUDIO_ATIVO", True)
+    monkeypatch.setattr(m, "ler_comando_audio", lambda caminho: True)
+
+    def gravador_quebrado(*args, **kwargs):
+        raise OSError("nenhum dispositivo de audio")
+
+    monkeypatch.setattr(m, "GravadorDeAudio", gravador_quebrado)
+
+    assert m._gravador_de_audio_seguro(1) is None  # nao levanta
+
+
+def test_parar_audio_dispara_o_pos_sessao(monkeypatch, tmp_path):
+    wav = tmp_path / "sessao-5.wav"
+    wav.write_bytes(b"audio")
+    chamadas = []
+
+    class GravadorFalso:
+        gravando = True
+
+        def parar(self):
+            return str(wav)
+
+    monkeypatch.setattr(
+        m, "disparar_pos_sessao",
+        lambda sessao_id, caminho: chamadas.append((sessao_id, caminho)),
+    )
+
+    m._parar_audio_seguro(GravadorFalso(), 5)
+
+    assert chamadas == [(5, str(wav))]
+
+
+def test_parar_audio_sem_gravador_nao_faz_nada(monkeypatch):
+    chamadas = []
+    monkeypatch.setattr(m, "disparar_pos_sessao", lambda *a: chamadas.append(a))
+
+    m._parar_audio_seguro(None, 5)
+
+    assert chamadas == []
+
+
+def test_falha_ao_parar_audio_nao_derruba_o_encerramento(monkeypatch):
+    chamadas = []
+    monkeypatch.setattr(m, "disparar_pos_sessao", lambda *a: chamadas.append(a))
+
+    class GravadorQuebrado:
+        gravando = True
+
+        def parar(self):
+            raise OSError("dispositivo sumiu")
+
+    m._parar_audio_seguro(GravadorQuebrado(), 5)  # nao levanta
+
+    assert chamadas == []
