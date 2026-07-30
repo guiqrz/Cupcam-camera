@@ -32,6 +32,8 @@ from cupcam.config import (
 from cupcam import modos
 from cupcam.gestao.turmas import DIAS_SEMANA
 from cupcam.persistencia.banco import (
+    ESTADO_FALHOU,
+    ESTADO_TRANSCREVENDO,
     buscar_engajamento_da_sessao,
     buscar_transcricao_da_sessao,
     get_connection,
@@ -42,6 +44,16 @@ from cupcam.persistencia.banco import (
 # usado em analytics/insights.py — duplicado de proposito: persistencia nao deve
 # importar de analytics (a dependencia entre camadas e' analytics -> persistencia).
 _FORMATO_TIMESTAMP = "%Y-%m-%d %H:%M:%S"
+
+# Quantas vezes a duracao do audio esperamos antes de considerar a transcricao
+# perdida. Medido em 30/07/2026: o Parakeet leva ~1/6 do tempo do audio, entao
+# 10x e' folga larga — uma maquina mais ocupada pode ser bem mais lenta, e
+# marcar como falha algo que ainda roda seria pior que esperar demais.
+FATOR_TIMEOUT_TRANSCRICAO = 10
+# Piso do prazo, em segundos. Cobre duracao_seg NULL (WAV ilegivel) e audios
+# curtos: sem ele, um audio de 3s daria 30s de prazo, e uma maquina lenta
+# carregando o modelo de 670 MB estouraria isso facil.
+TIMEOUT_MINIMO_TRANSCRICAO_SEG = 600
 
 
 def listar_turmas():
@@ -859,7 +871,8 @@ def montar_transcricao_da_sessao(sessao_id):
 
     Junta a identificacao da aula porque o chat precisa dela no prompt: "de que
     aula estamos falando" muda a resposta. None cobre os dois casos — sessao
-    inexistente e sessao sem audio — e o site trata os dois igual: nao ha chat.
+    inexistente e sessao sem audio — e o site trata os dois igual: nao ha
+    transcricao pra mostrar.
     """
     sessao = _buscar_sessao_com_turma(sessao_id)
     if sessao is None:
@@ -868,6 +881,8 @@ def montar_transcricao_da_sessao(sessao_id):
     transcricao = buscar_transcricao_da_sessao(sessao_id)
     if transcricao is None:
         return None
+
+    estado, erro = _estado_efetivo(transcricao)
 
     return {
         "sessao_id": sessao_id,
@@ -879,5 +894,34 @@ def montar_transcricao_da_sessao(sessao_id):
         "duracao_seg": transcricao["duracao_seg"],
         "gerada_em": transcricao["gerada_em"],
         "expira_em": transcricao["expira_em"],
+        "estado": estado,
+        "erro": erro,
         "trechos": transcricao["trechos"],
     }
+
+
+def _estado_efetivo(transcricao):
+    """Estado da transcricao, tratando a que ficou presa em 'transcrevendo'.
+
+    Devolve (estado, erro). O timeout e' DERIVADO aqui, nao gravado no banco: um
+    processo lento que termine depois ainda consegue gravar seu resultado, em vez
+    de encontrar a propria linha ja marcada como falha.
+    """
+    if transcricao["estado"] != ESTADO_TRANSCREVENDO:
+        return transcricao["estado"], transcricao["erro"]
+
+    prazo = max(
+        (transcricao["duracao_seg"] or 0) * FATOR_TIMEOUT_TRANSCRICAO,
+        TIMEOUT_MINIMO_TRANSCRICAO_SEG,
+    )
+    # gerada_em vem cru do banco: um texto corrompido/ilegivel nao pode derrubar
+    # a leitura inteira do relatorio. Melhor deixar o estado como esta do que
+    # inventar uma falha por causa de um timestamp que nao parseou.
+    try:
+        inicio = _para_datetime(transcricao["gerada_em"])
+    except (ValueError, TypeError):
+        return transcricao["estado"], transcricao["erro"]
+
+    if (datetime.datetime.now() - inicio).total_seconds() > prazo:
+        return ESTADO_FALHOU, "a transcricao nao terminou (processo interrompido)"
+    return transcricao["estado"], transcricao["erro"]

@@ -1070,3 +1070,70 @@ def test_montar_transcricao_de_sessao_sem_audio_devolve_none(banco_temporario):
 
 def test_montar_transcricao_de_sessao_inexistente_devolve_none(banco_temporario):
     assert consultas.montar_transcricao_da_sessao(9999) is None
+
+
+def test_transcricao_orfa_e_lida_como_falha(banco_temporario):
+    """Processo morto no meio (queda de energia) deixa a linha em
+    'transcrevendo' pra sempre. Passado o prazo, a leitura a apresenta como
+    falha reprocessavel — senao a tela ficaria "transcrevendo" eternamente."""
+    turma_id = _criar_turma()
+    sessao_id = _criar_sessao(turma_id)
+    transcricao_id = banco.iniciar_transcricao(sessao_id)
+    with banco.get_connection() as conn:
+        # 85s de audio x fator 10 = 850s de prazo. 2h atras esta muito vencido.
+        conn.execute(
+            "UPDATE transcricoes SET duracao_seg = 85, "
+            "gerada_em = datetime('now','localtime','-2 hours') WHERE id = ?",
+            (transcricao_id,),
+        )
+
+    resultado = consultas.montar_transcricao_da_sessao(sessao_id)
+
+    assert resultado["estado"] == banco.ESTADO_FALHOU
+    assert "nao terminou" in resultado["erro"]
+
+
+def test_transcricao_recem_iniciada_continua_transcrevendo(banco_temporario):
+    """Dentro do prazo, continua 'transcrevendo' — marcar como falha uma
+    transcricao que ainda esta rodando seria pior que esperar demais."""
+    turma_id = _criar_turma()
+    sessao_id = _criar_sessao(turma_id)
+    banco.iniciar_transcricao(sessao_id)
+
+    resultado = consultas.montar_transcricao_da_sessao(sessao_id)
+
+    assert resultado["estado"] == banco.ESTADO_TRANSCREVENDO
+
+
+def test_transcricao_pronta_nao_e_afetada_pelo_timeout(banco_temporario):
+    """Uma transcricao antiga e concluida continua pronta — o timeout so' vale
+    pra quem ficou preso em 'transcrevendo'."""
+    turma_id = _criar_turma()
+    sessao_id = _criar_sessao(turma_id)
+    transcricao_id = banco.iniciar_transcricao(sessao_id)
+    banco.concluir_transcricao(
+        transcricao_id, texto="aula antiga", modelo="parakeet", duracao_seg=85, trechos=[]
+    )
+    with banco.get_connection() as conn:
+        conn.execute(
+            "UPDATE transcricoes SET gerada_em = datetime('now','localtime','-30 days') "
+            "WHERE id = ?",
+            (transcricao_id,),
+        )
+
+    resultado = consultas.montar_transcricao_da_sessao(sessao_id)
+
+    assert resultado["estado"] == banco.ESTADO_PRONTA
+    assert resultado["texto"] == "aula antiga"
+
+
+def test_transcricao_sem_duracao_usa_prazo_minimo(banco_temporario):
+    """duracao_seg e' NULL enquanto a transcricao roda se o WAV nao pode ser
+    medido. Sem um piso, o prazo seria zero e TODA transcricao nasceria vencida."""
+    turma_id = _criar_turma()
+    sessao_id = _criar_sessao(turma_id)
+    banco.iniciar_transcricao(sessao_id)  # duracao_seg fica NULL
+
+    resultado = consultas.montar_transcricao_da_sessao(sessao_id)
+
+    assert resultado["estado"] == banco.ESTADO_TRANSCREVENDO
