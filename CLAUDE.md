@@ -32,7 +32,7 @@
 **Objetivo:** Capturar vídeo de sala de aula e gerar indicadores coletivos e anônimos de engajamento da turma.
 
 **Stack aprovada:** Python 3.10+, OpenCV, MediaPipe, YOLOv8 (Ultralytics), NumPy, paho-mqtt, SQLite, scikit-learn, pandas, pytest, insightface, onnxruntime, FastAPI  
-**Áudio e assistente (aprovado em 29/07/2026):** `sounddevice` (captura do microfone), Parakeet TDT 0.6B v3 via `onnxruntime` (ASR local — reusa o runtime que o insightface já traz), SDK do Gemini (`google-genai`, só pro chat sobre a aula)  
+**Áudio e assistente (aprovado em 29-30/07/2026):** `sounddevice` (captura do microfone), `onnx-asr` (roda o Parakeet TDT 0.6B v3 **int8** — pura Python, sem PyTorch/NeMo, reusa o `onnxruntime` que o insightface já traz), SDK do Gemini (`google-genai`, só pro chat sobre a aula — **ainda não instalado**)  
 **Outras dependências:** permitidas se houver necessidade técnica clara — ainda assim consultar o usuário antes de adicionar.
 
 **Privacidade (princípio orientador):**
@@ -49,7 +49,8 @@
 - Python 3.14.6 (via launcher `py`), VS Code com extensão Claude Code (conta Pro).
 - Bibliotecas instaladas: opencv-python 4.13.0, mediapipe 0.10.35, ultralytics 8.4.83, numpy 2.5.0, scikit-learn 1.9.0, pandas 3.0.3, pytest 9.1.1, insightface 1.0.1, onnxruntime 1.27.0.
 - Câmera disponível: apenas webcam de notebook Acer Nitro V15 — câmera definitiva (Logitech C920S) ainda não chegou.
-- **Máquina (verificado em 30/07/2026):** Acer Nitro V15 — Intel Core i7-13620H, 10 núcleos / 16 threads, 7,7 GB de RAM. A linha anterior dizia "notebook Acer (2013)", o que estava **errado** e invertia qualquer recomendação de modelo pesado: num i5 de 2010 o Whisper `small` roda ~3,6× **mais lento** que o tempo real (inviável); neste i7, ~6× mais rápido. Vale pra ASR, e vale pra qualquer decisão futura de modelo.
+- **Máquina (verificado em 30/07/2026):** Acer Nitro V15 — Intel Core i7-13620H, 10 núcleos / 16 threads, 7,7 GB de RAM, **NVIDIA RTX 3050 6 GB (Laptop)**. A linha anterior dizia "notebook Acer (2013)", o que estava **errado** e invertia qualquer recomendação de modelo pesado: num i5 de 2010 o Whisper `small` roda ~3,6× **mais lento** que o tempo real (inviável); neste i7, ~6× mais rápido — medido em 30/07 com o Parakeet.
+- **A GPU existe mas NÃO está em uso:** o `onnxruntime` instalado é a build **CPU-only** (só expõe `CPUExecutionProvider`). Usar a RTX exigiria trocar pelo `onnxruntime-gpu` — que é o mesmo pacote do `insightface`, em produção na chamada facial. Decisão adiada em 30/07/2026 por não valer o risco. Antes de propor GPU pra qualquer coisa, **verificar `ort.get_available_providers()`** em vez de assumir.
 - Atenção ao desempenho: o gargalo real não é a CPU, é a **RAM de 7,7 GB** com YOLO + MediaPipe + insightface já carregados. Por isso o modelo mais leve (yolov8n), resolução fixa em 640×480, e transcrição em **processo separado, depois da aula** — nunca disputando memória com a visão durante a captura. Revisitar quando a C920S chegar.
 
 **Fluxo de dados:**

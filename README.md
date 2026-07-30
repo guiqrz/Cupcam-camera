@@ -210,6 +210,7 @@ Cupcam/
 │   │   ├── comando_audio.py           ← canal API ↔ captura pra ligar/desligar o microfone (padrão seguro: desligado)
 │   │   ├── gravacao.py                ← GravadorDeAudio — WAV 16 kHz mono, backend injetável (teste roda sem microfone)
 │   │   ├── transcricao.py             ← interface trocável `transcrever()` (padrão Parakeet, escolhido por `CUPCAM_MODELO_ASR`)
+│   │   ├── parakeet_runtime.py        ← roda o Parakeet TDT 0.6B v3 (int8) via onnx-asr; agrupa os tempos por token em trechos
 │   │   ├── pos_sessao.py              ← transcreve → grava no banco → apaga o WAV; falha preserva o áudio pra nova tentativa
 │   │   └── transcrever_sessao.py      ← entrada do subprocess: `py -m cupcam.audio.transcrever_sessao <sessao_id> <wav>`
 │   └── ia/                            (chat sobre a aula — a única parte que fala com serviço externo)
@@ -611,6 +612,20 @@ transcreve → grava em transcricoes + transcricao_trechos → APAGA o WAV
 
 Se a transcrição falhar, o WAV **fica no lugar** pra tentar de novo. Só some no sucesso, ou quando o áudio não tinha fala nenhuma.
 
+### Instalando o transcritor
+
+```bash
+py -m pip install "onnx-asr[cpu,hub]"
+```
+
+Pura Python, sem PyTorch nem NeMo — reusa o `onnxruntime` que o projeto já tem por causa do `insightface`.
+
+O modelo (**670 MB**, int8) baixa sozinho na primeira transcrição, pra `models/parakeet/` (gitignorada — os outros modelos continuam versionados de propósito).
+
+> **Se o download travar:** o transporte novo do Hugging Face (`hf_xet`) pendura a conexão em algumas redes — aconteceu aqui em 30/07. Rode com `HF_HUB_DISABLE_XET=1` que ele volta pro HTTP comum, mais lento e estável. O progresso é preservado entre tentativas.
+
+Usamos a variante **int8** e não a fp32: são 670 MB contra **2,55 GB**, e a máquina tem 7,7 GB de RAM com YOLO + MediaPipe + insightface já carregados. Se um dia a precisão não bastar, `QUANTIZACAO = None` em `parakeet_runtime.py` volta pra fp32.
+
 ### Chave do Gemini (só pro chat)
 
 ```bash
@@ -635,11 +650,27 @@ O chat é sobre **uma aula**, não sobre o histórico: uma aula cabe inteira no 
 
 Os **trechos com timestamp** são gravados desde já mesmo sem nada consumi-los ainda: são eles que vão permitir cruzar "o que estava sendo dito" com a queda de atenção daquele minuto. Sem gravar agora, essa feature exigiria re-transcrever — e o áudio já foi apagado.
 
-### ⚠️ Duas pendências reais (escopo declarado, não esquecimento)
+### ✅ Validado ao vivo em 30/07/2026
 
-**1. `cupcam/audio/parakeet_runtime.py` ainda não existe.** É o que baixa e roda o ONNX de verdade (~650 MB). A interface e o contrato estão prontos e testados (`cupcam/audio/transcricao.py`), mas **`transcrever(modelo="parakeet")` levanta `ImportError` até esse arquivo existir**. Ele só pode ser validado com áudio real, então depende da pendência 2.
+Gravação e transcrição rodaram de ponta a ponta com áudio real: botão na tela → captura → WAV → subprocess → texto.
 
-**2. O teste de microfone na sala real não foi feito.** Gravar ~10 min na sala, do lugar da câmera, com o professor andando e escrevendo na lousa; transcrever com Parakeet e comparar. **É isso que decide se as features B, C, D, E, I, R e U são viáveis** — é no microfone que projetos assim morrem, não no modelo. O embutido do Acer Nitro V15 capta bem a ~1 m; a 4 m pega eco e ruído. Se não servir: lapela (~R$ 50), e só `cupcam/audio/gravacao.py` muda.
+| Medida | Resultado |
+|---|---|
+| Gravação | 75s, 16 kHz mono 16 bits, piso de ruído **zero** |
+| Transcrição | **~12s para 75s de áudio** (≈6× mais rápido que tempo real) |
+| Aula de 50 min | ~8 min de transcrição, rodando **depois** da aula |
+| Acentuação | correta (`ç`, `ã`, `õ`, `é`) |
+| Trechos | 16, cortados nas pausas |
+
+O texto saiu legível e utilizável. Frases longas e naturais saem bem; palavras curtas e soltas erram mais ("Teste" virou "Tested"). Isso é comportamento normal de ASR, não defeito da configuração.
+
+**Roda em CPU.** A máquina tem uma RTX 3050 6 GB, mas o `onnxruntime` instalado é a build CPU-only. Migrar exigiria trocar pelo `onnxruntime-gpu` — o mesmo pacote que o `insightface` usa pra chamada facial em produção. Decisão adiada: 6× tempo real já basta pra algo que roda depois da aula.
+
+### ⚠️ A pendência que continua aberta
+
+**O teste de microfone na sala real não foi feito.** Gravar ~10 min na sala, do lugar da câmera, com o professor andando e escrevendo na lousa. **É isso que decide se as features B, C, D, E, I, R e U são viáveis** — é no microfone que projetos assim morrem, não no modelo.
+
+O teste de 30/07 foi a ~1 m, em sala quieta: prova que a pilha funciona, **não** que funciona a 4 m com turma fazendo barulho. O embutido do Acer Nitro V15 captou fala limpa a 1 m. Se não servir na sala: lapela (~R$ 50), e só `cupcam/audio/gravacao.py` muda.
 
 **Por que Parakeet e não Whisper:** o motivo decisivo não é velocidade, é o **silêncio**. O Whisper inventa frases em trechos sem fala; numa aula com prova, exercício e pausa isso encheria o resumo de coisa que ninguém disse. O Parakeet é transducer/CTC — emite vazio. (Não afirmamos que ele é mais preciso em português: os números comparativos que existem são WER em inglês.) O modelo é trocável por `CUPCAM_MODELO_ASR`, justamente pra comparar os dois com o áudio da sala real.
 
@@ -710,5 +741,5 @@ Nenhum destes itens bloqueia o funcionamento atual do sistema — são testes/va
 - [ ] **Rodada de coleta de dados de comportamento mais variada** (Fase 2) — dataset atual veio de uma única sessão longa; múltiplas sessões/condições (ângulo, distância, iluminação) melhorariam a generalização.
 - [ ] **Fase 7 opção 2** (API formal de integração com o site, outro repositório) — decisão futura, deliberadamente adiada até o projeto avançar mais.
 - [ ] **Teste de microfone na sala real** (bloqueia o assistente do professor) — ver "🎙️ Áudio e assistente" acima. É o que decide se as features derivadas da transcrição são viáveis.
-- [ ] **`cupcam/audio/parakeet_runtime.py`** — o runtime que baixa e roda o ONNX do Parakeet. A interface está pronta e testada; a implementação real depende do teste acima.
+- [x] ~~**`cupcam/audio/parakeet_runtime.py`**~~ — feito e validado ao vivo em 30/07/2026 (ver "🎙️ Áudio e assistente"). Transcreve português com acentuação correta, ~6× mais rápido que tempo real em CPU.
 - [ ] **Checklist de produção** (quando for pra escola de verdade): desligar `MOSTRAR_DEBUG` (o painel é ferramenta de acompanhamento/teste, tem custo de CPU), cadastrar a grade horária real (a turma de teste `32TB - Teste` teve o horário estendido até 23:59 só pro dia do teste de 11/07) e cadastrar turmas/alunos reais.

@@ -35,8 +35,14 @@ NOME_DO_MODELO = "nemo-parakeet-tdt-0.6b-v3"
 
 # int8 em vez do fp32 padrao. Nao e' so' economia de disco: sao **670 MB contra
 # 2,55 GB** (o encoder fp32 sozinho tem um .data de 2,44 GB), e esta maquina tem
-# 7,7 GB de RAM com YOLO + MediaPipe + insightface ja carregados. Quantizado
-# tambem e' mais rapido em CPU, que e' onde isto roda — nao ha GPU no projeto.
+# 7,7 GB de RAM com YOLO + MediaPipe + insightface ja carregados.
+#
+# Roda em CPU: a maquina TEM uma RTX 3050 6 GB, mas o `onnxruntime` instalado e'
+# a build CPU-only (so' expoe CPUExecutionProvider). Usar a GPU exigiria trocar
+# pelo `onnxruntime-gpu`, que e' o MESMO pacote que o insightface usa pra
+# chamada facial em producao — decisao adiada em 30/07/2026 por nao valer o
+# risco: medido em 30/07, transcrever 75s de audio levou ~12s em CPU (6x mais
+# rapido que tempo real), e isto roda depois da aula, sem ninguem esperando.
 #
 # Se um dia a precisao do int8 se mostrar insuficiente no audio da sala real,
 # trocar por None volta pro fp32 sem mais nenhuma mudanca.
