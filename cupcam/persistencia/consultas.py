@@ -275,6 +275,65 @@ def agrupar_atencao_por_minuto(leituras, iniciada_em):
     return pontos
 
 
+def montar_periodos_sem_medicao(periodos, iniciada_em, fim_em):
+    """Trechos da aula em que a atencao NAO foi medida, em minutos do inicio.
+
+    periodos: saida de listar_modos_da_sessao (dicts/Rows com modo, iniciado_em,
+    encerrado_em). iniciada_em/fim_em: timestamps da sessao ("YYYY-MM-DD
+    HH:MM:SS"), os mesmos que agrupar_atencao_por_minuto recebe. Devolve lista de
+    dicts {modo, rotulo, cor, minuto_inicio, minuto_fim, horario_inicio,
+    horario_fim}. Lista vazia se a aula toda mediu atencao (resultado valido).
+
+    Existe pro grafico do site poder DESENHAR o vao: sem isso a linha do tempo
+    liga o ultimo ponto antes do Descanso ao primeiro ponto depois, e o professor
+    le' uma queda suave de atencao que nunca foi medida — pior que nao mostrar
+    nada, porque e' numero inventado. Com estes minutos o site marca a faixa e
+    corta a curva nas bordas.
+
+    A conta do minuto e' a MESMA de agrupar_atencao_por_minuto (delta // 60) de
+    proposito: e' o que garante que a faixa caia alinhada com os pontos da curva.
+    Por isso o calculo mora aqui, junto dos pontos, e nao no frontend.
+
+    O modo Aula nao entra: ele mede normalmente, entao nao ha vao pra explicar.
+
+    encerrado_em NULL (o modo corrente) vira fim_em — sessao em curso ou
+    encerrada dentro do Descanso fecha no fim da aula, e o site nao precisa saber
+    o que aquele None significava.
+    """
+    inicio = _para_datetime(iniciada_em)
+    fim = _para_datetime(fim_em)
+
+    def em_minutos(momento):
+        return int((momento - inicio).total_seconds() // 60)
+
+    resultado = []
+    for periodo in periodos:
+        modo = periodo["modo"]
+        if modos.grava_engajamento(modo):
+            continue
+
+        comeco = _para_datetime(periodo["iniciado_em"])
+        termino = (
+            fim
+            if periodo["encerrado_em"] is None
+            else _para_datetime(periodo["encerrado_em"])
+        )
+        resultado.append(
+            {
+                "modo": modo,
+                "rotulo": modos.DESCRICOES[modo]["rotulo"],
+                # Id de paleta ("ambar"), nunca valor CSS: o site resolve o tom
+                # em cada tema. Mesma fonte que a tela de Camera consome.
+                "cor": modos.CORES[modo],
+                "minuto_inicio": em_minutos(comeco),
+                "minuto_fim": em_minutos(termino),
+                "horario_inicio": comeco.strftime("%H:%M"),
+                "horario_fim": termino.strftime("%H:%M"),
+            }
+        )
+    return resultado
+
+
 def pico_e_queda_de_atencao(pontos):
     """Minuto de MAIOR e de MENOR atencao media da aula.
 
@@ -563,8 +622,12 @@ def montar_relatorio_da_sessao(sessao_id):
     if sessao is None:
         return None
 
+    # Um "agora" so' pra toda a montagem: chamar _fim_da_sessao duas vezes numa
+    # sessao em curso daria instantes diferentes, e a faixa do grafico poderia
+    # terminar depois da ultima leitura.
+    fim_em = _fim_da_sessao(sessao)
     leituras = buscar_engajamento_da_sessao(
-        sessao["sala_id"], sessao["iniciada_em"], _fim_da_sessao(sessao)
+        sessao["sala_id"], sessao["iniciada_em"], fim_em
     )
     pontos = agrupar_atencao_por_minuto(leituras, sessao["iniciada_em"])
     pico, queda = pico_e_queda_de_atencao(pontos)
@@ -597,13 +660,19 @@ def montar_relatorio_da_sessao(sessao_id):
     feed = []
     if queda_gravada is not None:
         for janela in queda_gravada["janelas"]:
+            pico_desatencao_pct = round(100.0 * janela["pico"])
             feed.append(
                 {
                     "tipo": "queda_atencao",
                     "titulo": "Dispersão detectada",
                     "minuto_inicio": janela["minuto_inicio"],
                     "minuto_fim": janela["minuto_fim"],
-                    "pico_desatencao_pct": round(100.0 * janela["pico"]),
+                    "pico_desatencao_pct": pico_desatencao_pct,
+                    "descricao": (
+                        f"Entre os minutos {janela['minuto_inicio']} e "
+                        f"{janela['minuto_fim']}, até {pico_desatencao_pct}% da "
+                        "turma dispersa."
+                    ),
                 }
             )
 
@@ -614,17 +683,34 @@ def montar_relatorio_da_sessao(sessao_id):
     # O modo Aula NAO entra: e' o padrao e mediu tudo normalmente, entao
     # anuncia-lo so' encheria o feed de ruido. Aparecem as trocas PARA modos que
     # nao medem atencao — que sao as que explicam a ausencia de dado.
-    for periodo in listar_modos_da_sessao(sessao_id):
+    #
+    # Os MESMOS periodos saem duas vezes, com papeis diferentes: aqui como texto
+    # pro feed, e em "periodos_sem_medicao" (abaixo) como minutos pro grafico
+    # marcar a faixa. Uma leitura do banco so' alimenta os dois.
+    periodos_de_modo = [dict(linha) for linha in listar_modos_da_sessao(sessao_id)]
+    for periodo in periodos_de_modo:
         if modos.grava_engajamento(periodo["modo"]):
             continue
+        rotulo = modos.DESCRICOES[periodo["modo"]]["rotulo"]
+        inicio_hhmm = _para_datetime(periodo["iniciado_em"]).strftime("%H:%M")
+        # Modo ainda em aberto: nao ha hora de fim pra dizer, entao o texto muda
+        # de tempo em vez de mostrar um intervalo pela metade.
+        if periodo["encerrado_em"] is None:
+            descricao = f"Desde as {inicio_hhmm} a atenção não está sendo medida."
+        else:
+            fim_hhmm = _para_datetime(periodo["encerrado_em"]).strftime("%H:%M")
+            descricao = (
+                f"Das {inicio_hhmm} às {fim_hhmm} a atenção não foi medida."
+            )
         feed.append(
             {
                 "tipo": f"modo_{periodo['modo']}",
-                "titulo": f"Modo {modos.DESCRICOES[periodo['modo']]['rotulo']} ativado",
+                "titulo": f"Modo {rotulo} ativado",
                 # Timestamps crus: o site formata a hora no fuso/locale dele,
                 # como ja faz com iniciada_em/encerrada_em da sessao.
                 "iniciado_em": periodo["iniciado_em"],
                 "encerrado_em": periodo["encerrado_em"],
+                "descricao": descricao,
             }
         )
 
@@ -657,6 +743,11 @@ def montar_relatorio_da_sessao(sessao_id):
             "ausentes": chamada["resumo"]["ausentes"],
         },
         "linha_do_tempo": pontos,
+        # Vao da linha do tempo, em minutos, pro grafico marcar a faixa e cortar
+        # a curva em vez de ligar os pontos por cima do trecho nao medido.
+        "periodos_sem_medicao": montar_periodos_sem_medicao(
+            periodos_de_modo, sessao["iniciada_em"], fim_em
+        ),
         "recomendacoes": recomendacao["recomendacoes"] if recomendacao else [],
         "feed_insights": feed,
         "chamada": chamada["alunos"],
