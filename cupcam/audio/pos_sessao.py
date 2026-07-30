@@ -15,6 +15,7 @@ import os
 import wave
 
 from cupcam.audio import transcricao as modulo_transcricao
+from cupcam.config import MANTER_AUDIO
 
 logger = logging.getLogger("cupcam")
 
@@ -87,6 +88,15 @@ def processar_audio_da_sessao(sessao_id, caminho_wav, transcrever=None, gravar=N
 
 
 def _apagar(caminho):
+    """Apaga o WAV, a menos que MANTER_AUDIO peca pra guardar.
+
+    A flag e' de TESTE (ver cupcam/config.py): serve pra escutar o audio e
+    conferir contra o texto enquanto o microfone e o modelo sao calibrados. Em
+    producao fica desligada, e o audio some assim que a transcricao sai.
+    """
+    if MANTER_AUDIO:
+        logger.info(f"[audio] CUPCAM_MANTER_AUDIO ligado: {caminho} preservado")
+        return
     try:
         os.remove(caminho)
     except OSError as erro:

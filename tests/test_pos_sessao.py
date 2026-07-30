@@ -90,3 +90,39 @@ def test_texto_vazio_nao_grava_transcricao(tmp_path):
     assert resultado is None
     assert chamou_gravar == []
     assert not wav.exists()  # nao ha o que tentar de novo: o audio nao tinha fala
+
+
+def test_manter_audio_preserva_o_wav_apos_transcrever(tmp_path, monkeypatch):
+    """Com MANTER_AUDIO ligado, o WAV sobrevive ao sucesso — pro usuario poder
+    escutar o audio e conferir contra o texto durante os testes."""
+    monkeypatch.setattr(pos_sessao, "MANTER_AUDIO", True)
+    wav = tmp_path / "sessao-9.wav"
+    wav.write_bytes(b"audio")
+
+    resultado = pos_sessao.processar_audio_da_sessao(
+        9,
+        str(wav),
+        transcrever=lambda c: {"texto": "aula", "modelo": "falso", "trechos": []},
+        gravar=lambda **k: 123,
+    )
+
+    assert resultado == 123
+    assert wav.exists()
+
+
+def test_manter_audio_tambem_preserva_quando_nao_ha_fala(tmp_path, monkeypatch):
+    """Audio sem fala reconhecida tambem fica: durante um teste, e' justamente
+    esse o arquivo que o usuario quer escutar pra entender por que deu vazio."""
+    monkeypatch.setattr(pos_sessao, "MANTER_AUDIO", True)
+    wav = tmp_path / "sessao-9.wav"
+    wav.write_bytes(b"audio")
+
+    resultado = pos_sessao.processar_audio_da_sessao(
+        9,
+        str(wav),
+        transcrever=lambda c: {"texto": "   ", "modelo": "falso", "trechos": []},
+        gravar=lambda **k: 1,
+    )
+
+    assert resultado is None
+    assert wav.exists()

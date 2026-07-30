@@ -55,6 +55,15 @@ TRANSCRICAO_DIAS_RETENCAO = 60
 # Implementacao de ASR usada. Trocavel: o teste na sala real vai comparar
 # parakeet com faster-whisper no MESMO audio, e o vencedor entra aqui.
 MODELO_ASR = os.environ.get("CUPCAM_MODELO_ASR", "parakeet").strip()
+# Guarda o WAV depois de transcrever, em vez de apaga-lo. RECURSO DE TESTE:
+# serve pra escutar o audio e conferir contra o texto enquanto calibramos o
+# microfone e o modelo.
+#
+# Desligado por padrao, e tem que continuar assim em producao: a regra de
+# privacidade (CLAUDE.md, 29/07/2026) manda apagar o audio assim que a
+# transcricao sai — mesmo principio da foto original do aluno. Ligar isto numa
+# escola significaria acumular audio de sala com menores em disco.
+MANTER_AUDIO = os.environ.get("CUPCAM_MANTER_AUDIO", "").strip() == "1"
 # Alerta ao vivo quando (desatento + usando_celular) passa deste limite (0-1).
 LIMIAR_ALERTA_ATENCAO = 0.20
 MQTT_HOST = "localhost"

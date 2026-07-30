@@ -612,6 +612,8 @@ transcreve → grava em transcricoes + transcricao_trechos → APAGA o WAV
 
 Se a transcrição falhar, o WAV **fica no lugar** pra tentar de novo. Só some no sucesso, ou quando o áudio não tinha fala nenhuma.
 
+**Para conferir o áudio contra o texto durante os testes**, ligue `CUPCAM_MANTER_AUDIO=1` no `.env`: o WAV é preservado depois de transcrever, e você pode escutar em `audio/sessao-N.wav` comparando com o que saiu. Desligado por padrão — **nunca ligue em produção**, porque a regra de privacidade manda apagar o áudio assim que a transcrição sai.
+
 ### Instalando o transcritor
 
 ```bash
