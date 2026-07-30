@@ -6,8 +6,8 @@ captura, que ja esta em producao, nao pode regredir por causa de feature nova.
 
 Regra do ciclo de vida do audio:
 - sucesso  -> apaga o WAV (mesmo principio da foto original do aluno)
-- falha    -> MANTEM o WAV, pra tentar de novo, e loga
-- sem fala -> apaga o WAV e nao grava nada (nao ha o que tentar de novo)
+- falha    -> MANTEM o WAV, pra tentar de novo, marca a linha como falhou e loga
+- sem fala -> apaga o WAV e marca a linha como falhou (nao ha o que tentar de novo)
 """
 
 import logging
@@ -39,38 +39,61 @@ def _duracao_do_wav(caminho):
         return None
 
 
-def processar_audio_da_sessao(sessao_id, caminho_wav, transcrever=None, gravar=None):
-    """Transcreve o audio da sessao e grava. Devolve o id, ou None se nao gravou.
+def processar_audio_da_sessao(
+    sessao_id, caminho_wav, transcrever=None, iniciar=None, concluir=None, falhar=None
+):
+    """Transcreve o audio da sessao. Devolve o id da transcricao, ou None.
 
-    `transcrever` e `gravar` sao injetaveis pro teste rodar sem modelo de centenas de MB
-    e sem banco. Em producao ficam None e o modulo usa os de verdade.
+    O ciclo de vida mudou em 30/07/2026: a linha nasce em 'transcrevendo' ANTES
+    de o modelo rodar, e vira 'pronta' ou 'falhou' depois. Antes ela so' existia
+    no sucesso, e a tela nao tinha como distinguir "processando" de "esta aula
+    nao teve audio".
+
+    Os callbacks sao injetaveis pro teste rodar sem modelo de centenas de MB e
+    sem banco. Em producao ficam None e o modulo usa os de verdade.
     """
-    from cupcam.persistencia.banco import gravar_transcricao
+    from cupcam.persistencia.banco import (
+        concluir_transcricao,
+        falhar_transcricao,
+        iniciar_transcricao,
+    )
 
     transcrever = transcrever or modulo_transcricao.transcrever
-    gravar = gravar or gravar_transcricao
+    iniciar = iniciar or iniciar_transcricao
+    concluir = concluir or concluir_transcricao
+    falhar = falhar or falhar_transcricao
 
     if not os.path.exists(caminho_wav):
+        # Sem audio nao ha o que rastrear: criar a linha faria a tela dizer
+        # "transcrevendo" pra uma aula que nunca gravou nada.
         logger.warning(f"[audio] nada a transcrever: {caminho_wav} nao existe")
         return None
 
     duracao = _duracao_do_wav(caminho_wav)
 
     try:
+        transcricao_id = iniciar(sessao_id)
+    except Exception as erro:
+        logger.warning(f"[audio] falha ao abrir a transcricao da sessao {sessao_id}: {erro!r}")
+        return None
+
+    try:
         resultado = transcrever(caminho_wav)
     except Exception as erro:
-        # WAV preservado de proposito: da' pra rodar de novo depois.
+        # WAV preservado de proposito: e' o que torna o "tentar de novo" possivel.
         logger.warning(f"[audio] falha ao transcrever a sessao {sessao_id}: {erro!r}")
+        _marcar_falha(falhar, transcricao_id, erro)
         return None
 
     if not resultado.get("texto", "").strip():
         logger.info(f"[audio] sessao {sessao_id} sem fala reconhecida; audio descartado")
+        _marcar_falha(falhar, transcricao_id, "nenhuma fala reconhecida no audio")
         _apagar(caminho_wav)
         return None
 
     try:
-        transcricao_id = gravar(
-            sessao_id=sessao_id,
+        concluir(
+            transcricao_id=transcricao_id,
             texto=resultado["texto"],
             modelo=resultado["modelo"],
             duracao_seg=duracao,
@@ -80,11 +103,24 @@ def processar_audio_da_sessao(sessao_id, caminho_wav, transcrever=None, gravar=N
         logger.warning(
             f"[audio] falha ao gravar a transcricao da sessao {sessao_id}: {erro!r}"
         )
+        _marcar_falha(falhar, transcricao_id, erro)
         return None
 
     _apagar(caminho_wav)
     logger.info(f"[audio] sessao {sessao_id} transcrita (transcricao {transcricao_id})")
     return transcricao_id
+
+
+def _marcar_falha(falhar, transcricao_id, erro):
+    """Registra a falha sem deixar um erro AQUI mascarar o erro original.
+
+    Se o proprio banco estiver fora, o log ja tem o motivo verdadeiro — perder o
+    rastro dele por causa de uma excecao secundaria seria pior.
+    """
+    try:
+        falhar(transcricao_id, erro)
+    except Exception as erro_ao_falhar:
+        logger.warning(f"[audio] nao consegui marcar a falha: {erro_ao_falhar!r}")
 
 
 def _apagar(caminho):
