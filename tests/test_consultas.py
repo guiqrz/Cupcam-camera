@@ -1129,10 +1129,18 @@ def test_transcricao_pronta_nao_e_afetada_pelo_timeout(banco_temporario):
 
 def test_transcricao_sem_duracao_usa_prazo_minimo(banco_temporario):
     """duracao_seg e' NULL enquanto a transcricao roda se o WAV nao pode ser
-    medido. Sem um piso, o prazo seria zero e TODA transcricao nasceria vencida."""
+    medido. Sem o piso o prazo seria zero (0 * fator = 0) e uma transcricao
+    recem-iniciada ja nasceria vencida. 60s de recuo fica dentro do piso de
+    600s mas venceria um prazo zero, entao so' o piso mantem 'transcrevendo'."""
     turma_id = _criar_turma()
     sessao_id = _criar_sessao(turma_id)
-    banco.iniciar_transcricao(sessao_id)  # duracao_seg fica NULL
+    transcricao_id = banco.iniciar_transcricao(sessao_id)  # duracao_seg fica NULL
+    with banco.get_connection() as conn:
+        conn.execute(
+            "UPDATE transcricoes SET gerada_em = datetime('now','localtime','-60 seconds') "
+            "WHERE id = ?",
+            (transcricao_id,),
+        )
 
     resultado = consultas.montar_transcricao_da_sessao(sessao_id)
 
