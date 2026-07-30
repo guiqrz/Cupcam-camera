@@ -34,6 +34,27 @@ CAMERA_PID_PATH = str(RAIZ_PROJETO / "camera.pid")
 # e lido pelo main uma vez por ciclo de agregacao — ver cupcam/web/comando_modo.py.
 # Efemero e apagado a cada Ligar: toda captura comeca no modo padrao.
 MODO_CAMERA_PATH = str(RAIZ_PROJETO / "modo_camera.json")
+
+# --- Audio da aula (assistente do professor) ---------------------------------
+# Desligado por padrao DE PROPOSITO: gravar audio de uma sala com menores de
+# idade nao pode acontecer por descuido de configuracao. O professor liga pelo
+# app, e a tela de Camera mostra que esta gravando.
+AUDIO_ATIVO = os.environ.get("CUPCAM_AUDIO_ATIVO", "").strip() == "1"
+# WAV da sessao em andamento. Pasta gitignorada, como entrada/: audio bruto
+# nunca vai pro repositorio, e o arquivo e' apagado quando a transcricao sai.
+AUDIO_DIR = str(RAIZ_PROJETO / "audio")
+# Canal API -> main pra ligar/desligar o microfone com a camera rodando, mesmo
+# mecanismo de MODO_CAMERA_PATH.
+COMANDO_AUDIO_PATH = str(RAIZ_PROJETO / "comando_audio.json")
+# 16 kHz mono: o que Parakeet e Whisper esperam. Gravar diferente obrigaria a
+# reamostrar antes de transcrever, sem ganho de qualidade pra fala.
+AUDIO_TAXA_AMOSTRAGEM = 16000
+# Retencao da transcricao, decidida pelo usuario em 29/07/2026. Passado o prazo
+# ficam so' os derivados revisados pelo professor.
+TRANSCRICAO_DIAS_RETENCAO = 60
+# Implementacao de ASR usada. Trocavel: o teste na sala real vai comparar
+# parakeet com faster-whisper no MESMO audio, e o vencedor entra aqui.
+MODELO_ASR = os.environ.get("CUPCAM_MODELO_ASR", "parakeet").strip()
 # Alerta ao vivo quando (desatento + usando_celular) passa deste limite (0-1).
 LIMIAR_ALERTA_ATENCAO = 0.20
 MQTT_HOST = "localhost"
