@@ -28,7 +28,8 @@ from pydantic import BaseModel
 from starlette.formparsers import MultiPartParser
 
 from cupcam import modos
-from cupcam.config import API_KEY
+from cupcam.audio.comando_audio import escrever_comando_audio, ler_comando_audio
+from cupcam.config import API_KEY, COMANDO_AUDIO_PATH
 from cupcam.gestao import aulas as gestao_aulas
 from cupcam.gestao import materias as gestao_materias
 from cupcam.gestao import turmas as gestao_turmas
@@ -257,6 +258,12 @@ class ModoCamera(BaseModel):
     """Corpo do POST /camera/modo: modo pedido com a camera ja rodando."""
 
     modo: str
+
+
+class ComandoAudio(BaseModel):
+    """Liga ou desliga o microfone com a captura rodando."""
+
+    ativo: bool
 
 
 @app.get("/turmas")
@@ -739,6 +746,26 @@ def trocar_modo_camera(corpo: ModoCamera):
     except ValueError as erro:
         raise HTTPException(status_code=422, detail=str(erro))
     return {"modo": modo, "aplicando": True}
+
+
+@app.get("/camera/audio")
+def estado_do_audio():
+    """Se o microfone esta ligado. Alimenta o aviso "gravando audio" na tela.
+
+    Sem aviso visivel seria gravacao silenciosa de uma sala com menores — por
+    isso o app precisa desta rota, nao so' do POST.
+    """
+    return {"ativo": ler_comando_audio(COMANDO_AUDIO_PATH)}
+
+
+@app.post("/camera/audio")
+def trocar_audio(corpo: ComandoAudio):
+    """Liga/desliga a gravacao de audio da aula.
+
+    O main le este comando uma vez por ciclo de agregacao, entao a troca leva
+    alguns segundos pra valer — o app confirma pelo GET.
+    """
+    return {"ativo": escrever_comando_audio(corpo.ativo, COMANDO_AUDIO_PATH)}
 
 
 @app.post("/camera/desligar")

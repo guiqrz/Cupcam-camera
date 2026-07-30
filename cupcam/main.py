@@ -542,6 +542,7 @@ def main():
                                 fps=fps,
                                 mqtt=mqtt_conectado,
                                 modo=modo_atual,
+                                audio_ativo=gravador_audio is not None,
                             ),
                         )
                     except Exception as erro:

@@ -1628,3 +1628,28 @@ def test_camera_desligar_ok(cliente, monkeypatch):
 def test_camera_estado_sem_chave_devolve_401(cliente):
     resposta = cliente.get("/camera/estado")
     assert resposta.status_code == 401
+
+
+def test_ligar_e_desligar_o_microfone(cliente, tmp_path, monkeypatch):
+    monkeypatch.setattr("cupcam.web.api.COMANDO_AUDIO_PATH", str(tmp_path / "cmd.json"))
+
+    resposta = cliente.post("/camera/audio", json={"ativo": True}, headers=HEADERS)
+    assert resposta.status_code == 200
+    assert resposta.json()["ativo"] is True
+
+    assert cliente.get("/camera/audio", headers=HEADERS).json()["ativo"] is True
+
+    cliente.post("/camera/audio", json={"ativo": False}, headers=HEADERS)
+    assert cliente.get("/camera/audio", headers=HEADERS).json()["ativo"] is False
+
+
+def test_estado_do_audio_sem_comando_e_desligado(cliente, tmp_path, monkeypatch):
+    """Sem comando nenhum o microfone esta desligado — o app nao pode mostrar
+    "gravando" por causa de um arquivo ausente."""
+    monkeypatch.setattr("cupcam.web.api.COMANDO_AUDIO_PATH", str(tmp_path / "nada.json"))
+
+    assert cliente.get("/camera/audio", headers=HEADERS).json()["ativo"] is False
+
+
+def test_corpo_sem_ativo_e_rejeitado(cliente):
+    assert cliente.post("/camera/audio", json={}, headers=HEADERS).status_code == 422
