@@ -98,6 +98,37 @@ CREATE TABLE IF NOT EXISTS sessao_modos (
     iniciado_em  TEXT NOT NULL,
     encerrado_em TEXT
 );
+
+-- Transcricao da fala do PROFESSOR numa sessao (ver docs/superpowers/specs/
+-- 2026-07-29-audio-transcricao-e-chat-design.md). Nao guarda RA nem nome de
+-- aluno: nada individual entra aqui.
+--
+-- `expira_em` e' coluna e nao regra escondida no codigo pra "por que isso ainda
+-- existe?" se responder com um SELECT. Retencao decidida pelo usuario: 60 dias.
+-- Passado o prazo fica so' o que o professor revisou (resumo, conteudo dado),
+-- nunca o texto cru — texto cru guardado pra sempre e' o que viabilizaria usar
+-- isto pra avaliar desempenho docente, o que o CLAUDE.md proibe.
+CREATE TABLE IF NOT EXISTS transcricoes (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    sessao_id    INTEGER NOT NULL REFERENCES sessoes(id),
+    texto        TEXT NOT NULL,
+    modelo       TEXT NOT NULL,
+    duracao_seg  INTEGER,
+    gerada_em    TEXT NOT NULL,
+    expira_em    TEXT NOT NULL
+);
+
+-- Trechos com tempo. Existem desde a primeira versao mesmo sem consumidor: sao
+-- eles que vao permitir dizer "a turma travou quando voce explicava mitose",
+-- cruzando segundo_inicio com o minuto do engajamento. Sem gravar agora, a
+-- feature depois exigiria re-transcrever — e o audio ja foi apagado.
+CREATE TABLE IF NOT EXISTS transcricao_trechos (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    transcricao_id  INTEGER NOT NULL REFERENCES transcricoes(id),
+    segundo_inicio  INTEGER NOT NULL,
+    segundo_fim     INTEGER NOT NULL,
+    texto           TEXT NOT NULL
+);
 """
 
 
@@ -615,3 +646,84 @@ def buscar_engajamento_da_sessao(sala_id, inicio, fim):
             """,
             (sala_id, inicio, fim),
         ).fetchall()
+
+
+def gravar_transcricao(sessao_id, texto, modelo, duracao_seg, trechos, dias_retencao=60):
+    """Grava a transcricao da sessao e seus trechos. Devolve o id criado.
+
+    `trechos`: lista de dicts {segundo_inicio, segundo_fim, texto}. Lista vazia e'
+    valida (audio sem fala reconhecida).
+
+    `dias_retencao` e' parametro em vez de constante fixa pra o teste poder criar
+    uma transcricao ja expirada sem esperar 60 dias.
+    """
+    with get_connection() as conn:
+        cursor = conn.execute(
+            "INSERT INTO transcricoes "
+            "(sessao_id, texto, modelo, duracao_seg, gerada_em, expira_em) "
+            "VALUES (?, ?, ?, ?, datetime('now', 'localtime'), "
+            "        datetime('now', 'localtime', ?))",
+            (sessao_id, texto, modelo, duracao_seg, f"{dias_retencao} days"),
+        )
+        transcricao_id = cursor.lastrowid
+        conn.executemany(
+            "INSERT INTO transcricao_trechos "
+            "(transcricao_id, segundo_inicio, segundo_fim, texto) VALUES (?, ?, ?, ?)",
+            [
+                (transcricao_id, t["segundo_inicio"], t["segundo_fim"], t["texto"])
+                for t in trechos
+            ],
+        )
+        return transcricao_id
+
+
+def buscar_transcricao_da_sessao(sessao_id):
+    """Transcricao da sessao com seus trechos, ou None se a aula nao tem audio.
+
+    None e' resultado normal: gravar audio e' opcional e desligado por padrao.
+    """
+    with get_connection() as conn:
+        linha = conn.execute(
+            "SELECT id, texto, modelo, duracao_seg, gerada_em, expira_em "
+            "FROM transcricoes WHERE sessao_id = ? ORDER BY id DESC LIMIT 1",
+            (sessao_id,),
+        ).fetchone()
+        if linha is None:
+            return None
+
+        trechos = conn.execute(
+            "SELECT segundo_inicio, segundo_fim, texto FROM transcricao_trechos "
+            "WHERE transcricao_id = ? ORDER BY segundo_inicio, id",
+            (linha["id"],),
+        ).fetchall()
+
+    resultado = dict(linha)
+    resultado["trechos"] = [dict(t) for t in trechos]
+    return resultado
+
+
+def apagar_transcricoes_expiradas():
+    """Apaga transcricoes que passaram do prazo, com seus trechos. Devolve quantas.
+
+    Chamada no inicio da sessao seguinte: o sistema ja passa por ali, entao a
+    limpeza nao precisa de cron nem de processo extra.
+    """
+    with get_connection() as conn:
+        expiradas = [
+            linha["id"]
+            for linha in conn.execute(
+                "SELECT id FROM transcricoes WHERE expira_em <= datetime('now', 'localtime')"
+            )
+        ]
+        if not expiradas:
+            return 0
+
+        marcadores = ",".join("?" for _ in expiradas)
+        # Trechos primeiro: a FK aponta pra transcricoes, e o projeto liga
+        # PRAGMA foreign_keys em get_connection.
+        conn.execute(
+            f"DELETE FROM transcricao_trechos WHERE transcricao_id IN ({marcadores})",
+            expiradas,
+        )
+        conn.execute(f"DELETE FROM transcricoes WHERE id IN ({marcadores})", expiradas)
+        return len(expiradas)
