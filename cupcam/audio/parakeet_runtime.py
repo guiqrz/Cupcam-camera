@@ -143,8 +143,13 @@ def _agrupar_em_trechos(tokens, tempos):
     for token, tempo in pares[1:]:
         pausa_longa = (tempo - atual_fim) > PAUSA_ENTRE_TRECHOS_SEG
         trecho_cheio = len(atual_tokens) >= MAX_TOKENS_POR_TRECHO
+        # Pontuacao NUNCA abre trecho novo: o modelo da' um tempo proprio ao
+        # ponto final, e uma pausa antes dele produzia trechos de um caractere
+        # so' (3 de 20 no audio real da sessao 21). "A turma travou em ." nao
+        # diz nada ao professor — o ponto pertence a frase que acabou.
+        so_pontuacao = not any(c.isalnum() for c in token)
 
-        if pausa_longa or trecho_cheio:
+        if (pausa_longa or trecho_cheio) and not so_pontuacao:
             trechos.append(_montar_trecho(atual_tokens, atual_inicio, atual_fim))
             atual_tokens = [token]
             atual_inicio = tempo

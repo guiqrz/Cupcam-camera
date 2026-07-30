@@ -266,3 +266,40 @@ def test_listas_de_tamanhos_diferentes_nao_estouram():
 
     assert len(trechos) == 2
     assert all(t["segundo_fim"] >= t["segundo_inicio"] for t in trechos)
+
+
+def test_trecho_so_de_pontuacao_gruda_no_anterior():
+    """Um ponto final sozinho nao e' um trecho da aula.
+
+    Visto no audio real da sessao 21 (30/07/2026): 3 dos 20 trechos eram so'
+    ".". O modelo da' um tempo proprio a pontuacao, e uma pausa antes dela
+    disparava o corte. Isso nao afeta o texto, mas polui a feature R, que vai
+    apontar trechos pro professor — "a turma travou em ." nao diz nada.
+    """
+    tokens = ["Bom", " dia", ".", "Vamos", " comecar"]
+    #                          ^ 2s de pausa antes do ponto
+    tempos = [0.0, 0.4, 2.5, 5.0, 5.4]
+
+    trechos = parakeet_runtime._agrupar_em_trechos(tokens, tempos)
+
+    assert [t["texto"] for t in trechos] == ["Bom dia.", "Vamos comecar"]
+
+
+def test_trecho_de_pontuacao_no_fim_nao_vira_entrada_propria():
+    tokens = ["Acabou", "."]
+    tempos = [0.0, 3.0]
+
+    trechos = parakeet_runtime._agrupar_em_trechos(tokens, tempos)
+
+    assert len(trechos) == 1
+    assert trechos[0]["texto"] == "Acabou."
+    # O tempo de fim acompanha a pontuacao colada, nao para no token anterior.
+    assert trechos[0]["segundo_fim"] == 3
+
+
+def test_pontuacao_no_inicio_absoluto_nao_quebra():
+    """Caso degenerado: a transcricao comeca com pontuacao e nao ha trecho
+    anterior pra colar."""
+    trechos = parakeet_runtime._agrupar_em_trechos([".", "Oi"], [0.0, 3.0])
+
+    assert [t["texto"] for t in trechos] == [".", "Oi"]
