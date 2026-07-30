@@ -223,3 +223,46 @@ def test_erro_do_reconhecimento_vira_erro_de_transcricao(tmp_path, monkeypatch):
 
     with pytest.raises(parakeet_runtime.ErroDeTranscricao, match="falha ao transcrever"):
         parakeet_runtime.transcrever_wav(str(wav))
+
+
+def test_fala_corrida_e_quebrada_pelo_teto_de_tokens():
+    """Fala sem pausa nenhuma nao pode virar UM trecho de 10 minutos: a feature
+    R ("a turma travou quando voce explicava X") precisa apontar um pedaco da
+    aula, e um trecho unico apontaria pra aula inteira."""
+    tokens = [f" p{i}" for i in range(100)]
+    tempos = [i * 0.3 for i in range(100)]  # 0,3s entre tokens: sem pausa
+
+    trechos = parakeet_runtime._agrupar_em_trechos(tokens, tempos)
+
+    assert len(trechos) == 3  # 40 + 40 + 20
+    for trecho in trechos:
+        assert len(trecho["texto"].split()) <= parakeet_runtime.MAX_TOKENS_POR_TRECHO
+
+
+def test_pausa_longa_separa_as_frases():
+    """O corte por pausa e' o que faz o trecho corresponder a uma frase falada."""
+    tokens = ["Hoje", " vamos", " falar", " de", " mitose.", "Isso", " cai", " na", " prova."]
+    tempos = [0.0, 0.4, 0.8, 1.2, 1.6, 5.0, 5.4, 5.8, 6.2]
+
+    trechos = parakeet_runtime._agrupar_em_trechos(tokens, tempos)
+
+    assert len(trechos) == 2
+    assert trechos[0]["texto"] == "Hoje vamos falar de mitose."
+    assert trechos[1]["texto"] == "Isso cai na prova."
+    assert trechos[1]["segundo_inicio"] == 5
+
+
+def test_um_token_so_nao_quebra():
+    trechos = parakeet_runtime._agrupar_em_trechos(["oi"], [0.0])
+
+    assert trechos == [{"segundo_inicio": 0, "segundo_fim": 0, "texto": "oi"}]
+
+
+def test_listas_de_tamanhos_diferentes_nao_estouram():
+    """Se uma versao da lib mandar tokens e tempos em tamanhos diferentes, o
+    resultado encolhe mas continua coerente — IndexError aqui aconteceria no
+    encerramento de uma aula real, quando ninguem esta olhando."""
+    trechos = parakeet_runtime._agrupar_em_trechos(["a", "b", "c"], [0.0, 1.0])
+
+    assert len(trechos) == 2
+    assert all(t["segundo_fim"] >= t["segundo_inicio"] for t in trechos)
