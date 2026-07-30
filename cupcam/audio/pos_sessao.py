@@ -41,7 +41,7 @@ def _duracao_do_wav(caminho):
 def processar_audio_da_sessao(sessao_id, caminho_wav, transcrever=None, gravar=None):
     """Transcreve o audio da sessao e grava. Devolve o id, ou None se nao gravou.
 
-    `transcrever` e `gravar` sao injetaveis pro teste rodar sem modelo de 650 MB
+    `transcrever` e `gravar` sao injetaveis pro teste rodar sem modelo de centenas de MB
     e sem banco. Em producao ficam None e o modulo usa os de verdade.
     """
     from cupcam.persistencia.banco import gravar_transcricao

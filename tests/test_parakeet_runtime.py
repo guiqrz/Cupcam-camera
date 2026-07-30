@@ -1,6 +1,6 @@
 """Testes do runtime do Parakeet.
 
-NENHUM teste aqui carrega o modelo de verdade (~650 MB) — a CI nao pode depender
+NENHUM teste aqui carrega o modelo de verdade (~670 MB) — a CI nao pode depender
 de download, e o import de onnx_asr e' tardio de proposito. O que se testa e' o
 CONTRATO: o que entra, o que sai, e o que acontece quando a lib nao esta
 instalada ou o modelo nao esta baixado.
@@ -165,6 +165,29 @@ def test_falha_ao_carregar_modelo_vira_erro_de_transcricao(tmp_path, monkeypatch
 
     with pytest.raises(parakeet_runtime.ErroDeTranscricao):
         parakeet_runtime.transcrever_wav(str(wav))
+
+
+def test_modelo_e_carregado_quantizado_em_int8(tmp_path, monkeypatch):
+    """int8 nao e' detalhe de tamanho: sao 670 MB contra 2,55 GB do fp32, e a
+    maquina tem 7,7 GB com YOLO + MediaPipe + insightface ja dentro. Quantizado
+    tambem e' mais rapido em CPU, que e' onde isto roda."""
+    wav = tmp_path / "aula.wav"
+    wav.write_bytes(b"x")
+    recebido = {}
+
+    modelo = _ModeloFalso(_ResultadoFalso("oi"))
+
+    def load_model_falso(nome, path=None, **kwargs):
+        recebido.update(kwargs)
+        return modelo
+
+    monkeypatch.setitem(
+        sys.modules, "onnx_asr", types.SimpleNamespace(load_model=load_model_falso)
+    )
+
+    parakeet_runtime.transcrever_wav(str(wav))
+
+    assert recebido.get("quantization") == "int8"
 
 
 def test_modelo_e_carregado_uma_vez_so(tmp_path, monkeypatch):

@@ -28,7 +28,7 @@ def registrar_implementacao(nome, funcao):
     """Registra uma implementacao de ASR sob `nome`.
 
     Existe pro teste injetar um duble (transcrever de verdade exigiria baixar
-    ~650 MB de modelo na CI) e pra trocar de modelo sem editar este arquivo.
+    ~670 MB de modelo na CI) e pra trocar de modelo sem editar este arquivo.
     """
     _IMPLEMENTACOES[nome] = funcao
 
@@ -39,10 +39,9 @@ def _parakeet(caminho_wav):
     Import tardio: quem nao vai transcrever nao precisa do modelo baixado, e o
     resto do projeto (inclusive os testes) nao paga o custo do import.
 
-    PENDENCIA CONHECIDA: cupcam/audio/parakeet_runtime.py ainda nao existe, entao
-    esta chamada levanta ImportError. E' escopo declarado, nao esquecimento — o
-    runtime baixa ~650 MB e so' da' pra validar com audio de sala real, que e' a
-    pendencia de teste do usuario. A interface e o contrato ficam prontos aqui.
+    O runtime real vive em cupcam/audio/parakeet_runtime.py. A primeira chamada
+    baixa ~670 MB (int8) e leva segundos pra carregar o modelo — por isso isto
+    roda em processo separado, depois da aula.
     """
     from cupcam.audio import parakeet_runtime
 

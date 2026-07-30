@@ -11,7 +11,7 @@ produz texto silenciosamente errado, que e' o pior tipo de bug pra esta feature.
 A lib e' pura Python e usa o onnxruntime que o projeto JA tem por causa do
 insightface; nao traz PyTorch nem NeMo junto.
 
-O modelo (~650 MB) e' baixado uma vez do Hugging Face pra `models/parakeet/`
+O modelo (~670 MB, int8) e' baixado uma vez do Hugging Face pra `models/parakeet/`
 (ver MODELO_DIR) e fica no disco. Nao vai pro git: e' grande demais, e o
 .gitignore cobre.
 
@@ -32,6 +32,15 @@ logger = logging.getLogger("cupcam")
 # Nome do modelo no catalogo do onnx-asr. Versionado de proposito: "v3" e' o
 # multilingue (25 idiomas, portugues incluido) — o v2 e' so' ingles.
 NOME_DO_MODELO = "nemo-parakeet-tdt-0.6b-v3"
+
+# int8 em vez do fp32 padrao. Nao e' so' economia de disco: sao **670 MB contra
+# 2,55 GB** (o encoder fp32 sozinho tem um .data de 2,44 GB), e esta maquina tem
+# 7,7 GB de RAM com YOLO + MediaPipe + insightface ja carregados. Quantizado
+# tambem e' mais rapido em CPU, que e' onde isto roda — nao ha GPU no projeto.
+#
+# Se um dia a precisao do int8 se mostrar insuficiente no audio da sala real,
+# trocar por None volta pro fp32 sem mais nenhuma mudanca.
+QUANTIZACAO = "int8"
 
 # Onde o modelo baixado mora. Fica em models/, junto do YOLO e do MediaPipe,
 # porque e' a mesma categoria de arquivo: peso de modelo que o sistema carrega.
@@ -62,7 +71,7 @@ def descarregar_modelo():
 def _carregar_modelo():
     """Carrega o modelo uma vez por processo, com timestamps ligados.
 
-    Primeira chamada BAIXA ~650 MB se ainda nao houver nada em MODELO_DIR.
+    Primeira chamada BAIXA ~670 MB se ainda nao houver nada em MODELO_DIR.
     Levanta ErroDeTranscricao (nao a excecao crua) pra pos_sessao.py tratar
     igual a qualquer outra falha: logar e PRESERVAR o WAV pra nova tentativa.
     """
@@ -83,10 +92,15 @@ def _carregar_modelo():
     os.environ.setdefault("HF_HOME", MODELO_DIR)
 
     try:
-        logger.info(f"[audio] carregando {NOME_DO_MODELO} (a 1a vez baixa ~650 MB)")
+        logger.info(
+            f"[audio] carregando {NOME_DO_MODELO} {QUANTIZACAO} "
+            f"(a 1a vez baixa ~670 MB)"
+        )
         # with_timestamps(): sem isso o modelo devolve so' texto, e os trechos
         # com tempo — que existem pra feature R — viriam sempre vazios.
-        _modelo = onnx_asr.load_model(NOME_DO_MODELO).with_timestamps()
+        _modelo = onnx_asr.load_model(
+            NOME_DO_MODELO, quantization=QUANTIZACAO
+        ).with_timestamps()
         logger.info("[audio] modelo carregado")
     except Exception as erro:
         raise ErroDeTranscricao(
