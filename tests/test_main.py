@@ -1243,6 +1243,47 @@ def test_audio_desligado_nao_cria_gravador(monkeypatch):
     assert m._gravador_de_audio_seguro(1) is None
 
 
+def test_audio_inicial_sem_ambiente_e_desligado(monkeypatch):
+    """Padrao seguro: sem pedido explicito, nao grava. Gravar audio de uma sala
+    com menores nunca pode acontecer por omissao."""
+    monkeypatch.delenv("CUPCAM_AUDIO_INICIAL", raising=False)
+
+    assert m._audio_inicial() is False
+
+
+def test_audio_inicial_ligado_pelo_ambiente(monkeypatch):
+    monkeypatch.setenv("CUPCAM_AUDIO_INICIAL", "1")
+
+    assert m._audio_inicial() is True
+
+
+def test_audio_inicial_com_lixo_no_ambiente_e_desligado(monkeypatch):
+    """Valor invalido cai no seguro, nao no permissivo."""
+    monkeypatch.setenv("CUPCAM_AUDIO_INICIAL", "talvez")
+
+    assert m._audio_inicial() is False
+
+
+def test_escolha_da_tela_liga_o_gravador(monkeypatch, tmp_path):
+    """O professor marcou o microfone antes de Ligar: a captura sobe gravando,
+    sem depender do arquivo de comando."""
+    monkeypatch.setattr(m, "AUDIO_ATIVO", False)
+    monkeypatch.setattr(m, "ler_comando_audio", lambda caminho: False)
+    monkeypatch.setenv("CUPCAM_AUDIO_INICIAL", "1")
+    monkeypatch.setattr(m, "AUDIO_DIR", str(tmp_path))
+
+    class GravadorFalso:
+        def __init__(self, *args, **kwargs):
+            self.iniciou = False
+
+        def iniciar(self):
+            self.iniciou = True
+
+    monkeypatch.setattr(m, "GravadorDeAudio", GravadorFalso)
+
+    assert m._gravador_de_audio_seguro(1) is not None
+
+
 def test_comando_do_professor_liga_o_audio(monkeypatch, tmp_path):
     monkeypatch.setattr(m, "AUDIO_ATIVO", False)
     monkeypatch.setattr(m, "ler_comando_audio", lambda caminho: True)

@@ -122,6 +122,19 @@ def _modo_inicial():
     return modos.normalizar(os.environ.get("CUPCAM_MODO_INICIAL", "").strip())
 
 
+def _audio_inicial():
+    """Se o professor marcou o microfone na tela ANTES de ligar a camera.
+
+    A tela de Camera mostra o controle do microfone junto do modo inicial, e a
+    API passa a escolha por CUPCAM_AUDIO_INICIAL ao disparar o main — mesmo
+    caminho de CUPCAM_MODO_INICIAL.
+
+    Qualquer valor diferente de "1" (inclusive ausente ou lixo) e' DESLIGADO:
+    gravar audio de uma sala com menores nunca pode acontecer por omissao.
+    """
+    return os.environ.get("CUPCAM_AUDIO_INICIAL", "").strip() == "1"
+
+
 def _registrar_modo_seguro(sessao_id, modo):
     """Grava o periodo de modo sem deixar uma falha derrubar a captura.
 
@@ -170,7 +183,7 @@ def _gravador_de_audio_seguro(sessao_id):
     Falha aqui nunca derruba a captura: audio e' secundario, chamada nao e' —
     mesmo padrao de _registrar_modo_seguro.
     """
-    if not (AUDIO_ATIVO or ler_comando_audio(COMANDO_AUDIO_PATH)):
+    if not (AUDIO_ATIVO or _audio_inicial() or ler_comando_audio(COMANDO_AUDIO_PATH)):
         return None
     try:
         gravador = GravadorDeAudio(sessao_id, AUDIO_DIR)

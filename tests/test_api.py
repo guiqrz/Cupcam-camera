@@ -1482,7 +1482,7 @@ def test_camera_estado_parada(cliente, monkeypatch):
 def test_camera_ligar_ja_rodando_devolve_409(cliente, monkeypatch):
     from cupcam.web.camera_control import CameraJaRodando
 
-    def _levanta(turma_id=None, modo=None):
+    def _levanta(turma_id=None, modo=None, audio=None):
         raise CameraJaRodando("uma camera ja esta em execucao")
 
     monkeypatch.setattr(api.camera_control, "ligar", _levanta)
@@ -1494,7 +1494,7 @@ def test_camera_ligar_ja_rodando_devolve_409(cliente, monkeypatch):
 
 def test_camera_ligar_ok(cliente, monkeypatch):
     monkeypatch.setattr(
-        api.camera_control, "ligar", lambda turma_id=None, modo=None: {"iniciando": True}
+        api.camera_control, "ligar", lambda turma_id=None, modo=None, audio=None: {"iniciando": True}
     )
 
     resposta = cliente.post("/camera/ligar", headers=HEADERS)
@@ -1509,7 +1509,7 @@ def test_camera_ligar_sem_corpo_usa_turma_automatica(cliente, monkeypatch):
     monkeypatch.setattr(
         api.camera_control,
         "ligar",
-        lambda turma_id=None, modo=None: recebido.update(turma_id=turma_id, modo=modo)
+        lambda turma_id=None, modo=None, audio=None: recebido.update(turma_id=turma_id, modo=modo)
         or {"iniciando": True},
     )
 
@@ -1525,7 +1525,7 @@ def test_camera_ligar_com_turma_id_repassa_a_escolha(cliente, monkeypatch):
     monkeypatch.setattr(
         api.camera_control,
         "ligar",
-        lambda turma_id=None, modo=None: recebido.update(turma_id=turma_id, modo=modo)
+        lambda turma_id=None, modo=None, audio=None: recebido.update(turma_id=turma_id, modo=modo)
         or {"iniciando": True},
     )
 
@@ -1558,7 +1558,7 @@ def test_camera_ligar_com_modo_repassa_a_escolha(cliente, monkeypatch):
     monkeypatch.setattr(
         api.camera_control,
         "ligar",
-        lambda turma_id=None, modo=None: recebido.update(turma_id=turma_id, modo=modo)
+        lambda turma_id=None, modo=None, audio=None: recebido.update(turma_id=turma_id, modo=modo)
         or {"iniciando": True},
     )
 
@@ -1576,7 +1576,7 @@ def test_camera_ligar_com_modo_invalido_devolve_422(cliente, monkeypatch):
     monkeypatch.setattr(
         api.camera_control,
         "ligar",
-        lambda turma_id=None, modo=None: chamou.append(True) or {"iniciando": True},
+        lambda turma_id=None, modo=None, audio=None: chamou.append(True) or {"iniciando": True},
     )
 
     resposta = cliente.post("/camera/ligar", headers=HEADERS, json={"modo": "ferias"})

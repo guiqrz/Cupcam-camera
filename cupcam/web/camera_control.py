@@ -146,7 +146,7 @@ def _esperar_morte(pid, timeout):
     return not _pid_vivo(pid)
 
 
-def ligar(turma_id=None, modo=None):
+def ligar(turma_id=None, modo=None, audio=None):
     """Dispara cupcam.main como processo filho desacoplado. Recusa se ja rodando.
 
     turma_id (opcional): turma escolhida a mao na tela de Camera. Passada ao
@@ -155,6 +155,9 @@ def ligar(turma_id=None, modo=None):
 
     modo (opcional): modo inicial da captura (ver cupcam/modos.py), tambem
     escolhido a mao antes de ligar. None = o main sobe no padrao (Aula).
+
+    audio (opcional): True se o professor marcou o microfone antes de ligar.
+    None/False = a captura sobe sem gravar audio.
     """
     if _camera_ativa():
         raise CameraJaRodando("uma camera ja esta em execucao")
@@ -184,6 +187,10 @@ def ligar(turma_id=None, modo=None):
         ambiente["CUPCAM_TURMA_ID"] = str(turma_id)
     if modo is not None:
         ambiente["CUPCAM_MODO_INICIAL"] = str(modo)
+    if audio:
+        # So' quando True: sem a var, o main cai no padrao (desligado). Passar
+        # "0" seria equivalente, mas a ausencia deixa o padrao explicito.
+        ambiente["CUPCAM_AUDIO_INICIAL"] = "1"
     # CREATE_NEW_PROCESS_GROUP: necessario pra depois enviar CTRL_BREAK_EVENT so'
     # a este processo. DETACHED nao — queremos que ele sobreviva se a API cair,
     # o que ja acontece por ser um processo separado sem esperar por ele.

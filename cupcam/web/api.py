@@ -252,10 +252,14 @@ class LigarCamera(BaseModel):
 
     modo None = a captura sobe no padrao (Aula). Com um modo, sobe direto nele
     — util pra ja comecar em Descanso numa aula livre (ver cupcam/modos.py).
+
+    audio None/False = a captura sobe sem gravar audio (padrao seguro). True =
+    o professor marcou o microfone antes de ligar.
     """
 
     turma_id: int | None = None
     modo: str | None = None
+    audio: bool | None = None
 
 
 class ModoCamera(BaseModel):
@@ -741,7 +745,9 @@ def ligar_camera(corpo: LigarCamera = LigarCamera()):
     if corpo.modo is not None and not modos.valido(corpo.modo):
         raise HTTPException(status_code=422, detail=f"modo desconhecido: {corpo.modo}")
     try:
-        return camera_control.ligar(turma_id=corpo.turma_id, modo=corpo.modo)
+        return camera_control.ligar(
+            turma_id=corpo.turma_id, modo=corpo.modo, audio=corpo.audio
+        )
     except CameraJaRodando:
         raise HTTPException(status_code=409, detail="uma camera ja esta em execucao")
 
