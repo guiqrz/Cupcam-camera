@@ -653,3 +653,73 @@ def test_apagar_transcricoes_expiradas_leva_os_trechos(banco_temporario):
     with banco.get_connection() as conn:
         orfaos = conn.execute("SELECT COUNT(*) FROM transcricao_trechos").fetchone()[0]
     assert orfaos == 0
+
+
+def test_iniciar_transcricao_nasce_em_transcrevendo(banco_temporario):
+    """A linha nasce ANTES de haver texto: e' isso que deixa a tela dizer
+    "transcrevendo" em vez de "esta aula nao teve audio"."""
+    turma_id = _criar_turma()
+    sessao_id = banco.iniciar_sessao(turma_id)
+
+    transcricao_id = banco.iniciar_transcricao(sessao_id)
+
+    assert transcricao_id > 0
+    guardada = banco.buscar_transcricao_da_sessao(sessao_id)
+    assert guardada["estado"] == banco.ESTADO_TRANSCREVENDO
+    assert guardada["texto"] == ""
+    assert guardada["erro"] is None
+
+
+def test_concluir_transcricao_preenche_texto_e_trechos(banco_temporario):
+    turma_id = _criar_turma()
+    sessao_id = banco.iniciar_sessao(turma_id)
+    transcricao_id = banco.iniciar_transcricao(sessao_id)
+
+    banco.concluir_transcricao(
+        transcricao_id,
+        texto="Hoje vimos mitose.",
+        modelo="parakeet",
+        duracao_seg=85,
+        trechos=[{"segundo_inicio": 0, "segundo_fim": 4, "texto": "Hoje vimos mitose."}],
+    )
+
+    guardada = banco.buscar_transcricao_da_sessao(sessao_id)
+    assert guardada["estado"] == banco.ESTADO_PRONTA
+    assert guardada["texto"] == "Hoje vimos mitose."
+    assert guardada["modelo"] == "parakeet"
+    assert guardada["duracao_seg"] == 85
+    assert len(guardada["trechos"]) == 1
+
+
+def test_falhar_transcricao_guarda_o_motivo(banco_temporario):
+    """O motivo e' lido pelo PROFESSOR na tela, horas depois, sem acesso ao log —
+    "nao foi possivel transcrever" sozinho nao diz se falta modelo ou disco."""
+    turma_id = _criar_turma()
+    sessao_id = banco.iniciar_sessao(turma_id)
+    transcricao_id = banco.iniciar_transcricao(sessao_id)
+
+    banco.falhar_transcricao(transcricao_id, "modelo nao carregou")
+
+    guardada = banco.buscar_transcricao_da_sessao(sessao_id)
+    assert guardada["estado"] == banco.ESTADO_FALHOU
+    assert "modelo nao carregou" in guardada["erro"]
+
+
+def test_migracao_marca_transcricoes_antigas_como_prontas(banco_temporario):
+    """Banco real ja tem transcricoes gravadas pelo codigo anterior. Elas SAO
+    prontas — nascer sem estado nao pode vira-las "falhou" na tela."""
+    turma_id = _criar_turma()
+    sessao_id = banco.iniciar_sessao(turma_id)
+    with banco.get_connection() as conn:
+        # Simula a linha do schema antigo: sem estado, sem erro.
+        conn.execute(
+            "INSERT INTO transcricoes "
+            "(sessao_id, texto, modelo, duracao_seg, gerada_em, expira_em, estado) "
+            "VALUES (?, 'texto antigo', 'parakeet', 10, "
+            "        datetime('now','localtime'), datetime('now','localtime','60 days'), 'pronta')",
+            (sessao_id,),
+        )
+
+    guardada = banco.buscar_transcricao_da_sessao(sessao_id)
+    assert guardada["estado"] == banco.ESTADO_PRONTA
+    assert guardada["texto"] == "texto antigo"
