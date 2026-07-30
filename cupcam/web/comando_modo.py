@@ -46,22 +46,45 @@ def escrever_modo(modo, caminho=MODO_CAMERA_PATH):
     return modo
 
 
+def ler_modo_pedido(caminho=MODO_CAMERA_PATH):
+    """Modo pedido no arquivo, ou None quando NAO ha pedido nenhum.
+
+    A diferenca entre None e "aula" e' o que corrige um bug real: `ligar()`
+    apaga este arquivo a cada captura nova, entao ausencia significa "o
+    professor nao pediu nada agora" — nunca "ele pediu Aula". Com ler_modo(),
+    que devolvia o PADRAO nos dois casos, uma camera ligada em Descanso pela
+    tela era jogada de volta pra Aula no primeiro ciclo de polling, ~1s depois
+    de subir: o main comparava o modo em vigor com esse "aula" fabricado e
+    concluia que houve troca.
+
+    Arquivo corrompido ou modo desconhecido tambem devolvem None: no pior caso
+    a captura segue no modo em que ja estava, em vez de trocar por causa de
+    lixo em disco.
+    """
+    try:
+        with open(caminho, encoding="utf-8") as arquivo:
+            dados = json.load(arquivo)
+    except (FileNotFoundError, json.JSONDecodeError, OSError):
+        return None
+
+    if not isinstance(dados, dict):
+        return None
+    pedido = dados.get("modo")
+    return pedido if modos.valido(pedido) else None
+
+
 def ler_modo(caminho=MODO_CAMERA_PATH):
     """Modo pedido no arquivo de comando, ou o PADRAO quando nao ha nenhum.
 
     Chamada pelo main uma vez por ciclo de agregacao (nao por frame): a troca
     leva alguns segundos pra valer, o que e' aceitavel pra uma acao que o
     professor faz poucas vezes por aula, e evita I/O na taxa de quadros.
-    """
-    try:
-        with open(caminho, encoding="utf-8") as arquivo:
-            dados = json.load(arquivo)
-    except (FileNotFoundError, json.JSONDecodeError, OSError):
-        return modos.PADRAO
 
-    if not isinstance(dados, dict):
-        return modos.PADRAO
-    return modos.normalizar(dados.get("modo"))
+    Preferir ler_modo_pedido() em codigo novo que precise saber se houve pedido:
+    esta funcao nao distingue "sem comando" de "comando pedindo Aula".
+    """
+    pedido = ler_modo_pedido(caminho)
+    return pedido if pedido is not None else modos.PADRAO
 
 
 def limpar_modo(caminho=MODO_CAMERA_PATH):

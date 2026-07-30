@@ -1149,7 +1149,7 @@ class _ReconhecedorVazio:
 
 def test_modo_aula_extrai_pose_e_grava_engajamento(monkeypatch, relogio):
     ctx = _preparar_ciclo_com_modo(monkeypatch, relogio, modo_inicial=modos.AULA)
-    monkeypatch.setattr(m, "ler_modo", lambda: modos.AULA)
+    monkeypatch.setattr(m, "ler_modo_pedido", lambda: modos.AULA)
 
     m.main()
 
@@ -1163,7 +1163,7 @@ def test_modo_sem_atencao_nao_extrai_pose_nem_grava(monkeypatch, relogio, modo):
     """O ganho real da feature: a etapa mais cara do ciclo nem roda, e o
     engajamento nao e' gravado — 'desatento' nao significaria nada ali."""
     ctx = _preparar_ciclo_com_modo(monkeypatch, relogio, modo_inicial=modo)
-    monkeypatch.setattr(m, "ler_modo", lambda: modo)
+    monkeypatch.setattr(m, "ler_modo_pedido", lambda: modo)
 
     m.main()
 
@@ -1175,7 +1175,7 @@ def test_modo_sem_atencao_nao_extrai_pose_nem_grava(monkeypatch, relogio, modo):
 def test_modo_descanso_nao_publica_evento_de_celular(monkeypatch, relogio):
     """Em aula livre nao ha o que fiscalizar."""
     ctx = _preparar_ciclo_com_modo(monkeypatch, relogio, modo_inicial=modos.DESCANSO)
-    monkeypatch.setattr(m, "ler_modo", lambda: modos.DESCANSO)
+    monkeypatch.setattr(m, "ler_modo_pedido", lambda: modos.DESCANSO)
 
     m.main()
 
@@ -1186,7 +1186,7 @@ def test_modo_descanso_nao_publica_evento_de_celular(monkeypatch, relogio):
 def test_modo_prova_ainda_publica_evento_de_celular(monkeypatch, relogio):
     """Numa prova o celular e' justamente o que importa vigiar."""
     ctx = _preparar_ciclo_com_modo(monkeypatch, relogio, modo_inicial=modos.PROVA)
-    monkeypatch.setattr(m, "ler_modo", lambda: modos.PROVA)
+    monkeypatch.setattr(m, "ler_modo_pedido", lambda: modos.PROVA)
 
     m.main()
 
@@ -1200,7 +1200,7 @@ def test_troca_de_modo_no_meio_da_sessao_e_registrada(monkeypatch, relogio):
 
     # 1o frame le Aula (sem troca), 2o le Descanso.
     leituras = iter([modos.AULA, modos.DESCANSO])
-    monkeypatch.setattr(m, "ler_modo", lambda: next(leituras, modos.DESCANSO))
+    monkeypatch.setattr(m, "ler_modo_pedido", lambda: next(leituras, modos.DESCANSO))
 
     m.main()
 
@@ -1210,7 +1210,7 @@ def test_troca_de_modo_no_meio_da_sessao_e_registrada(monkeypatch, relogio):
 def test_modo_inicial_invalido_cai_no_padrao(monkeypatch, relogio):
     """Env escrito errado nao pode impedir a captura de subir."""
     ctx = _preparar_ciclo_com_modo(monkeypatch, relogio, modo_inicial="ferias")
-    monkeypatch.setattr(m, "ler_modo", lambda: modos.AULA)
+    monkeypatch.setattr(m, "ler_modo_pedido", lambda: modos.AULA)
 
     m.main()
 
@@ -1225,7 +1225,7 @@ def test_falha_ao_registrar_modo_nao_derruba_a_captura(monkeypatch, relogio, cap
         raise RuntimeError("banco travado")
 
     monkeypatch.setattr(m, "registrar_modo", registrar_quebrado)
-    monkeypatch.setattr(m, "ler_modo", lambda: modos.AULA)
+    monkeypatch.setattr(m, "ler_modo_pedido", lambda: modos.AULA)
 
     m.main()  # nao pode levantar
 
@@ -1319,3 +1319,23 @@ def test_falha_ao_parar_audio_nao_derruba_o_encerramento(monkeypatch):
     m._parar_audio_seguro(GravadorQuebrado(), 5)  # nao levanta
 
     assert chamadas == []
+
+
+def test_modo_inicial_sobrevive_ao_primeiro_ciclo_sem_comando(monkeypatch, relogio):
+    """Camera ligada em Descanso pela tela CONTINUA em Descanso.
+
+    Bug real encontrado pelo usuario em 30/07/2026: pre-selecionar Descanso ou
+    Prova na tela e clicar Ligar subia no modo certo, mas ~1s depois a captura
+    voltava sozinha pra Aula. Causa: `ligar()` apaga o modo_camera.json a cada
+    captura nova, e o `ler_modo()` antigo lia essa ausencia como um pedido
+    explicito de Aula — o main via "troca de modo" onde nao houve pedido nenhum.
+
+    Sem comando no arquivo (None), nada pode ser trocado.
+    """
+    ctx = _preparar_ciclo_com_modo(monkeypatch, relogio, modo_inicial=modos.DESCANSO)
+    # Nenhum comando pendente: e' exatamente o estado depois de Ligar.
+    monkeypatch.setattr(m, "ler_modo_pedido", lambda: None)
+
+    m.main()
+
+    assert ctx["modos_registrados"] == [modos.DESCANSO]

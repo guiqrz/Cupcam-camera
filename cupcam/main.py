@@ -32,7 +32,7 @@ from cupcam.reconhecimento.reconhecedor import Reconhecedor
 from cupcam.vision.detector import Detector
 from cupcam.vision.landmarks import ExtractorLandmarks
 from cupcam.visualizacao.painel import Painel
-from cupcam.web.comando_modo import ler_modo
+from cupcam.web.comando_modo import ler_modo, ler_modo_pedido
 from cupcam.web.estado_camera import escrever_estado, montar_estado
 from cupcam.config import (
     ATUALIZACAO_AGREGACAO_SEGUNDOS,
@@ -500,8 +500,13 @@ def main():
                 if time.monotonic() - ultima_leitura_modo >= ATUALIZACAO_AGREGACAO_SEGUNDOS:
                     ultima_leitura_modo = time.monotonic()
 
-                    modo_pedido = ler_modo()
-                    if modo_pedido != modo_atual:
+                    # ler_modo_pedido (nao ler_modo): None = "sem pedido", que
+                    # e' diferente de "pediu Aula". Ligar() apaga o arquivo de
+                    # comando a cada captura, entao com ler_modo() uma camera
+                    # iniciada em Descanso pela tela voltava pra Aula ~1s depois
+                    # de subir, sem ninguem ter pedido.
+                    modo_pedido = ler_modo_pedido()
+                    if modo_pedido is not None and modo_pedido != modo_atual:
                         logger.info(f"[modo] {modo_atual} -> {modo_pedido}")
                         modo_atual = modo_pedido
                         _registrar_modo_seguro(sessao_id, modo_atual)
