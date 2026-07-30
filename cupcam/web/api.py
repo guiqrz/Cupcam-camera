@@ -18,18 +18,20 @@ config.API_KEY (definir CUPCAM_API_KEY no ambiente no dia — ver config.py).
 Rodar localmente:  py -m uvicorn cupcam.web.api:app --port 8000
 """
 
+import os
 import secrets
 import sqlite3
 
 from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import Response
+from fastapi.responses import FileResponse, Response
 from pydantic import BaseModel, Field, field_validator
 from starlette.formparsers import MultiPartParser
 
 from cupcam import modos
 from cupcam.audio.comando_audio import escrever_comando_audio, ler_comando_audio
-from cupcam.config import API_KEY, COMANDO_AUDIO_PATH
+from cupcam.audio.gravacao import caminho_do_wav
+from cupcam.config import API_KEY, AUDIO_DIR, COMANDO_AUDIO_PATH
 from cupcam.ia import chat as chat_ia
 from cupcam.gestao import aulas as gestao_aulas
 from cupcam.gestao import materias as gestao_materias
@@ -47,6 +49,7 @@ from cupcam.gestao.aulas import ConflitoDeHorario
 from cupcam.gestao.materias import MateriaEmUso
 from cupcam.gestao.turmas import TurmaComAlunos, TurmaComHistorico
 from cupcam.persistencia import banco, consultas
+from cupcam.persistencia.banco import ESTADO_TRANSCREVENDO
 from cupcam.web import camera_control, comando_modo
 from cupcam.web.camera_control import CameraJaRodando
 
@@ -826,6 +829,57 @@ def conversar_sobre_a_sessao(sessao_id: int, corpo: PerguntaDoChat):
         )
     except chat_ia.ErroDeChat as erro:
         raise HTTPException(status_code=502, detail=str(erro)) from erro
+
+
+@app.post("/sessoes/{sessao_id}/transcricao/reprocessar")
+def reprocessar_transcricao(sessao_id: int):
+    """Tenta transcrever de novo o audio de uma aula.
+
+    Existe porque uma falha transitoria (modelo nao baixado, disco cheio) nao
+    pode custar a aula: o WAV e' preservado justamente pra isto, e sem esta rota
+    a unica saida seria rodar comando no terminal.
+
+    409 apenas quando a transcricao esta rodando DENTRO do prazo. Uma orfa
+    vencida e' aceita de proposito — e' exatamente o caso em que a tela oferece
+    o botao, e recusa-la faria o botao nunca funcionar.
+    """
+    caminho = caminho_do_wav(sessao_id, AUDIO_DIR)
+    if not os.path.exists(caminho):
+        raise HTTPException(
+            status_code=404,
+            detail=f"sessao {sessao_id} nao tem audio guardado para reprocessar",
+        )
+
+    atual = consultas.montar_transcricao_da_sessao(sessao_id)
+    if atual is not None and atual["estado"] == ESTADO_TRANSCREVENDO:
+        raise HTTPException(
+            status_code=409, detail="esta aula ja esta sendo transcrita"
+        )
+
+    # Import TARDIO de proposito: cupcam.main importa de cupcam.web
+    # (comando_modo, estado_camera), entao trazer main pro topo deste arquivo
+    # fecharia um ciclo de import.
+    from cupcam.main import disparar_pos_sessao
+
+    disparar_pos_sessao(sessao_id, caminho)
+    return {"reprocessando": True}
+
+
+@app.get("/sessoes/{sessao_id}/audio")
+def audio_da_sessao(sessao_id: int):
+    """Serve o WAV da aula, quando ele ainda existe.
+
+    Existe pro professor escutar e conferir contra o texto. O audio so' fica no
+    disco quando a transcricao falhou, ou com CUPCAM_MANTER_AUDIO=1 — no fluxo
+    normal ele e' apagado assim que a transcricao sai.
+
+    O caminho e' montado de sessao_id, ja validado como int pelo FastAPI: nao ha
+    string do cliente entrando aqui, entao nao ha como pedir outro arquivo.
+    """
+    caminho = caminho_do_wav(sessao_id, AUDIO_DIR)
+    if not os.path.exists(caminho):
+        raise HTTPException(status_code=404, detail=f"sessao {sessao_id} nao tem audio")
+    return FileResponse(caminho, media_type="audio/wav")
 
 
 @app.post("/camera/desligar")

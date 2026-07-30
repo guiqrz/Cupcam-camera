@@ -1738,3 +1738,99 @@ def test_pergunta_vazia_e_rejeitada(cliente):
     )
 
     assert resposta.status_code == 422
+
+
+def test_reprocessar_dispara_a_transcricao(cliente, monkeypatch, tmp_path):
+    turma_id = _criar_turma()
+    sessao_id = _criar_sessao(turma_id)
+    banco.iniciar_transcricao(sessao_id)
+    banco.falhar_transcricao(1, "modelo nao carregou")
+    wav = tmp_path / f"sessao-{sessao_id}.wav"
+    wav.write_bytes(b"audio")
+    monkeypatch.setattr("cupcam.web.api.AUDIO_DIR", str(tmp_path))
+    disparos = []
+    # Patch no MODULO DE ORIGEM, nao no api: o import de disparar_pos_sessao e'
+    # tardio (dentro da funcao), pra evitar o ciclo main <-> web.
+    monkeypatch.setattr(
+        "cupcam.main.disparar_pos_sessao",
+        lambda s, c: disparos.append((s, c)),
+    )
+
+    resposta = cliente.post(
+        f"/sessoes/{sessao_id}/transcricao/reprocessar", headers=HEADERS
+    )
+
+    assert resposta.status_code == 200
+    assert resposta.json()["reprocessando"] is True
+    assert disparos == [(sessao_id, str(wav))]
+
+
+def test_reprocessar_sem_wav_devolve_404(cliente, monkeypatch, tmp_path):
+    """Sem audio nao ha o que reprocessar. A tela nem mostra o botao nesse caso,
+    mas a rota nao pode confiar nisso."""
+    turma_id = _criar_turma()
+    sessao_id = _criar_sessao(turma_id)
+    monkeypatch.setattr("cupcam.web.api.AUDIO_DIR", str(tmp_path))
+
+    resposta = cliente.post(
+        f"/sessoes/{sessao_id}/transcricao/reprocessar", headers=HEADERS
+    )
+
+    assert resposta.status_code == 404
+
+
+def test_reprocessar_enquanto_roda_devolve_409(cliente, monkeypatch, tmp_path):
+    turma_id = _criar_turma()
+    sessao_id = _criar_sessao(turma_id)
+    banco.iniciar_transcricao(sessao_id)  # fica em 'transcrevendo', dentro do prazo
+    wav = tmp_path / f"sessao-{sessao_id}.wav"
+    wav.write_bytes(b"audio")
+    monkeypatch.setattr("cupcam.web.api.AUDIO_DIR", str(tmp_path))
+
+    resposta = cliente.post(
+        f"/sessoes/{sessao_id}/transcricao/reprocessar", headers=HEADERS
+    )
+
+    assert resposta.status_code == 409
+
+
+def test_audio_da_sessao_e_servido(cliente, monkeypatch, tmp_path):
+    turma_id = _criar_turma()
+    sessao_id = _criar_sessao(turma_id)
+    wav = tmp_path / f"sessao-{sessao_id}.wav"
+    wav.write_bytes(b"RIFF....WAVEfmt ")
+    monkeypatch.setattr("cupcam.web.api.AUDIO_DIR", str(tmp_path))
+
+    resposta = cliente.get(f"/sessoes/{sessao_id}/audio", headers=HEADERS)
+
+    assert resposta.status_code == 200
+    assert resposta.headers["content-type"] == "audio/wav"
+    assert resposta.content == b"RIFF....WAVEfmt "
+
+
+def test_audio_inexistente_devolve_404(cliente, monkeypatch, tmp_path):
+    turma_id = _criar_turma()
+    sessao_id = _criar_sessao(turma_id)
+    monkeypatch.setattr("cupcam.web.api.AUDIO_DIR", str(tmp_path))
+
+    assert cliente.get(f"/sessoes/{sessao_id}/audio", headers=HEADERS).status_code == 404
+
+
+def test_audio_com_sessao_nao_numerica_e_rejeitado(cliente):
+    """O caminho do WAV e' montado a partir do sessao_id. O FastAPI ja o valida
+    como int, entao nao ha string do cliente entrando no caminho — este teste
+    trava essa garantia contra uma mudanca futura de assinatura."""
+    resposta = cliente.get("/sessoes/abc/audio", headers=HEADERS)
+
+    assert resposta.status_code == 422
+
+
+def test_audio_com_path_traversal_e_rejeitado(cliente):
+    """Barra codificada (%2F) nem chega a validacao de tipo do FastAPI: o
+    roteador do Starlette ja nao casa a rota com esse payload e devolve 404
+    antes disso. A defesa acontece numa camada anterior a que o handler
+    exerce, mas o resultado pratico e' o mesmo: nao ha como pedir outro
+    arquivo, seja qual for a camada que recuse o pedido."""
+    resposta = cliente.get("/sessoes/..%2F..%2Fcupcam.db/audio", headers=HEADERS)
+
+    assert resposta.status_code == 404
