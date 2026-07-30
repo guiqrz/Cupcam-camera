@@ -33,6 +33,7 @@ from cupcam import modos
 from cupcam.gestao.turmas import DIAS_SEMANA
 from cupcam.persistencia.banco import (
     buscar_engajamento_da_sessao,
+    buscar_transcricao_da_sessao,
     get_connection,
     listar_modos_da_sessao,
 )
@@ -851,3 +852,32 @@ def buscar_thumb_do_aluno(ra):
     if linha is None:
         return None
     return linha["foto_thumb"]
+
+
+def montar_transcricao_da_sessao(sessao_id):
+    """Transcricao da aula com turma/materia/data, ou None se nao houver.
+
+    Junta a identificacao da aula porque o chat precisa dela no prompt: "de que
+    aula estamos falando" muda a resposta. None cobre os dois casos — sessao
+    inexistente e sessao sem audio — e o site trata os dois igual: nao ha chat.
+    """
+    sessao = _buscar_sessao_com_turma(sessao_id)
+    if sessao is None:
+        return None
+
+    transcricao = buscar_transcricao_da_sessao(sessao_id)
+    if transcricao is None:
+        return None
+
+    return {
+        "sessao_id": sessao_id,
+        "turma": sessao["turma_nome"],
+        "materia": sessao["materia_nome"],
+        "data": sessao["iniciada_em"],
+        "texto": transcricao["texto"],
+        "modelo": transcricao["modelo"],
+        "duracao_seg": transcricao["duracao_seg"],
+        "gerada_em": transcricao["gerada_em"],
+        "expira_em": transcricao["expira_em"],
+        "trechos": transcricao["trechos"],
+    }

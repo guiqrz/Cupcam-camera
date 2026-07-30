@@ -1653,3 +1653,88 @@ def test_estado_do_audio_sem_comando_e_desligado(cliente, tmp_path, monkeypatch)
 
 def test_corpo_sem_ativo_e_rejeitado(cliente):
     assert cliente.post("/camera/audio", json={}, headers=HEADERS).status_code == 422
+
+
+def test_transcricao_inexistente_devolve_404(cliente):
+    turma_id = _criar_turma()
+    sessao_id = _criar_sessao(turma_id)
+
+    resposta = cliente.get(f"/sessoes/{sessao_id}/transcricao", headers=HEADERS)
+
+    assert resposta.status_code == 404
+
+
+def test_transcricao_existente_e_devolvida(cliente):
+    turma_id = _criar_turma()
+    sessao_id = _criar_sessao(turma_id)
+    banco.gravar_transcricao(
+        sessao_id, texto="Hoje vimos mitose.", modelo="parakeet", duracao_seg=60,
+        trechos=[{"segundo_inicio": 0, "segundo_fim": 4, "texto": "Hoje vimos mitose."}],
+    )
+
+    resposta = cliente.get(f"/sessoes/{sessao_id}/transcricao", headers=HEADERS)
+
+    assert resposta.status_code == 200
+    corpo = resposta.json()
+    assert corpo["texto"] == "Hoje vimos mitose."
+    # expira_em vai pro app poder dizer ao professor ate' quando aquilo existe.
+    assert corpo["expira_em"]
+
+
+def test_chat_sem_transcricao_devolve_404(cliente):
+    turma_id = _criar_turma()
+    sessao_id = _criar_sessao(turma_id)
+
+    resposta = cliente.post(
+        f"/sessoes/{sessao_id}/chat", json={"pergunta": "resume"}, headers=HEADERS
+    )
+
+    assert resposta.status_code == 404
+
+
+def test_chat_sem_chave_devolve_503(cliente, monkeypatch):
+    """503 e nao 500: nao e' bug do servidor, e' capacidade nao configurada."""
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    turma_id = _criar_turma()
+    sessao_id = _criar_sessao(turma_id)
+    banco.gravar_transcricao(
+        sessao_id, texto="aula", modelo="parakeet", duracao_seg=1, trechos=[]
+    )
+
+    resposta = cliente.post(
+        f"/sessoes/{sessao_id}/chat", json={"pergunta": "resume"}, headers=HEADERS
+    )
+
+    assert resposta.status_code == 503
+
+
+def test_chat_responde_com_a_transcricao(cliente, monkeypatch):
+    monkeypatch.setenv("GEMINI_API_KEY", "chave-de-teste")
+    turma_id = _criar_turma()
+    sessao_id = _criar_sessao(turma_id)
+    banco.gravar_transcricao(
+        sessao_id, texto="Hoje vimos mitose.", modelo="parakeet", duracao_seg=1,
+        trechos=[],
+    )
+    monkeypatch.setattr(
+        "cupcam.web.api.chat_ia.responder",
+        lambda **kwargs: {"resposta": "Você falou de mitose.", "modelo": "falso"},
+    )
+
+    resposta = cliente.post(
+        f"/sessoes/{sessao_id}/chat", json={"pergunta": "do que falei?"}, headers=HEADERS
+    )
+
+    assert resposta.status_code == 200
+    assert resposta.json()["resposta"] == "Você falou de mitose."
+
+
+def test_pergunta_vazia_e_rejeitada(cliente):
+    turma_id = _criar_turma()
+    sessao_id = _criar_sessao(turma_id)
+
+    resposta = cliente.post(
+        f"/sessoes/{sessao_id}/chat", json={"pergunta": "   "}, headers=HEADERS
+    )
+
+    assert resposta.status_code == 422

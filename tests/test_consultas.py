@@ -1039,3 +1039,34 @@ def test_buscar_thumb_devolve_bytes_ou_none(banco_temporario):
     assert buscar_thumb_do_aluno("111") == b"thumbjpeg"
     assert buscar_thumb_do_aluno("222") is None
     assert buscar_thumb_do_aluno("999") is None
+
+
+def test_montar_transcricao_junta_dados_da_aula(banco_temporario):
+    """O chat precisa de turma e materia pro prompt saber de que aula se fala."""
+    turma_id = _criar_turma("12A")
+    materia_id = _criar_materia("Biologia")
+    aula_id = _criar_aula(turma_id, materia_id=materia_id)
+    sessao_id = _criar_sessao(turma_id, aula_id=aula_id)
+    banco.gravar_transcricao(
+        sessao_id, texto="Hoje vimos mitose.", modelo="parakeet", duracao_seg=60,
+        trechos=[{"segundo_inicio": 0, "segundo_fim": 4, "texto": "Hoje vimos mitose."}],
+    )
+
+    resultado = consultas.montar_transcricao_da_sessao(sessao_id)
+
+    assert resultado["texto"] == "Hoje vimos mitose."
+    assert resultado["turma"] == "12A"
+    assert resultado["materia"] == "Biologia"
+    assert resultado["modelo"] == "parakeet"
+    assert len(resultado["trechos"]) == 1
+
+
+def test_montar_transcricao_de_sessao_sem_audio_devolve_none(banco_temporario):
+    turma_id = _criar_turma()
+    sessao_id = _criar_sessao(turma_id)
+
+    assert consultas.montar_transcricao_da_sessao(sessao_id) is None
+
+
+def test_montar_transcricao_de_sessao_inexistente_devolve_none(banco_temporario):
+    assert consultas.montar_transcricao_da_sessao(9999) is None

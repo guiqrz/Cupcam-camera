@@ -24,12 +24,13 @@ import sqlite3
 from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import Response
-from pydantic import BaseModel
+from pydantic import BaseModel, Field, field_validator
 from starlette.formparsers import MultiPartParser
 
 from cupcam import modos
 from cupcam.audio.comando_audio import escrever_comando_audio, ler_comando_audio
 from cupcam.config import API_KEY, COMANDO_AUDIO_PATH
+from cupcam.ia import chat as chat_ia
 from cupcam.gestao import aulas as gestao_aulas
 from cupcam.gestao import materias as gestao_materias
 from cupcam.gestao import turmas as gestao_turmas
@@ -264,6 +265,19 @@ class ComandoAudio(BaseModel):
     """Liga ou desliga o microfone com a captura rodando."""
 
     ativo: bool
+
+
+class PerguntaDoChat(BaseModel):
+    """Pergunta do professor sobre a aula transcrita."""
+
+    pergunta: str = Field(min_length=1)
+
+    @field_validator("pergunta")
+    @classmethod
+    def nao_pode_ser_so_espaco(cls, valor):
+        if not valor.strip():
+            raise ValueError("pergunta vazia")
+        return valor.strip()
 
 
 @app.get("/turmas")
@@ -766,6 +780,52 @@ def trocar_audio(corpo: ComandoAudio):
     alguns segundos pra valer — o app confirma pelo GET.
     """
     return {"ativo": escrever_comando_audio(corpo.ativo, COMANDO_AUDIO_PATH)}
+
+
+@app.get("/sessoes/{sessao_id}/transcricao")
+def transcricao_da_sessao(sessao_id: int):
+    """Transcricao da aula. 404 quando a aula nao teve audio gravado.
+
+    E' do PROFESSOR: nenhuma tela de coordenacao consome esta rota. Transcricao
+    de fala e' exatamente o dado que uma direcao usaria pra avaliar desempenho
+    docente, o que o CLAUDE.md proibe.
+    """
+    resultado = consultas.montar_transcricao_da_sessao(sessao_id)
+    if resultado is None:
+        raise HTTPException(
+            status_code=404, detail=f"sessao {sessao_id} nao tem transcricao"
+        )
+    return resultado
+
+
+@app.post("/sessoes/{sessao_id}/chat")
+def conversar_sobre_a_sessao(sessao_id: int, corpo: PerguntaDoChat):
+    """Responde a pergunta do professor sobre aquela aula.
+
+    503 sem chave de API: nao e' bug do servidor, e' capacidade nao configurada —
+    e o resto do app funciona sem ela.
+    """
+    aula = consultas.montar_transcricao_da_sessao(sessao_id)
+    if aula is None:
+        raise HTTPException(
+            status_code=404, detail=f"sessao {sessao_id} nao tem transcricao"
+        )
+    if not chat_ia.chave_configurada():
+        raise HTTPException(
+            status_code=503,
+            detail="assistente não configurado: falta GEMINI_API_KEY no servidor",
+        )
+
+    try:
+        return chat_ia.responder(
+            pergunta=corpo.pergunta,
+            transcricao=aula["texto"],
+            turma=aula["turma"],
+            materia=aula["materia"],
+            data=aula["data"],
+        )
+    except chat_ia.ErroDeChat as erro:
+        raise HTTPException(status_code=502, detail=str(erro)) from erro
 
 
 @app.post("/camera/desligar")
