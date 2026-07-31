@@ -768,13 +768,23 @@ ESTADO_PRONTA = "pronta"
 ESTADO_FALHOU = "falhou"
 
 
-def iniciar_transcricao(sessao_id, dias_retencao=60):
+def iniciar_transcricao(sessao_id, duracao_seg=None, dias_retencao=60):
     """Cria a linha da transcricao ANTES de transcrever. Devolve o id.
 
     Nasce com texto vazio e modelo vazio de proposito: o que importa neste
     momento e' existir, pra tela poder dizer "transcrevendo" em vez de "esta
     aula nao teve audio" — que eram indistinguiveis quando a linha so' nascia no
     sucesso.
+
+    `duracao_seg` chega JA AQUI (nao so' no concluir) porque e' o unico estado em
+    que o prazo de timeout de `_estado_efetivo` a consulta: enquanto ela nascia
+    NULL, `duracao * FATOR_TIMEOUT_TRANSCRICAO` dava sempre zero e toda
+    transcricao caia no piso de 600s. Uma aula de 90 min, que deveria ter 15h de
+    folga, era exibida como "falhou" apos 10 min — e o "tentar de novo" da tela
+    disparava um segundo processo em cima do mesmo WAV.
+
+    Continua aceitando None: `_duracao_do_wav` devolve None num WAV ilegivel, e
+    nesse caso o piso de 600s e' justamente a rede de seguranca.
 
     `expira_em` ja e' calculado aqui: o prazo conta do momento em que o audio
     foi capturado, nao de quando o modelo terminou.
@@ -783,9 +793,9 @@ def iniciar_transcricao(sessao_id, dias_retencao=60):
         cursor = conn.execute(
             "INSERT INTO transcricoes "
             "(sessao_id, texto, modelo, duracao_seg, gerada_em, expira_em, estado) "
-            "VALUES (?, '', '', NULL, datetime('now', 'localtime'), "
+            "VALUES (?, '', '', ?, datetime('now', 'localtime'), "
             "        datetime('now', 'localtime', ?), ?)",
-            (sessao_id, f"{dias_retencao} days", ESTADO_TRANSCREVENDO),
+            (sessao_id, duracao_seg, f"{dias_retencao} days", ESTADO_TRANSCREVENDO),
         )
         return cursor.lastrowid
 

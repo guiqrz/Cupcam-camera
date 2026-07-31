@@ -14,6 +14,7 @@ from cupcam.analytics.classifier import Classificador
 from cupcam.analytics.insights import gerar_insights_da_sessao
 from cupcam.audio.comando_audio import ler_comando_audio, limpar_comando_audio
 from cupcam.audio.gravacao import GravadorDeAudio
+from cupcam.audio.pos_sessao import apagar_wavs_orfaos
 from cupcam.capture.camera import Camera
 from cupcam.comunicacao.mqtt import CupcamMQTT
 from cupcam.gestao.entrada import processar_entrada
@@ -349,6 +350,17 @@ def main():
                     )
             except Exception as erro:
                 logger.warning(f"[audio] falha na limpeza de transcricoes: {erro!r}")
+
+            # Varredura de WAV orfao: quando o processo de transcricao morre no
+            # meio (kill, queda de energia), nenhum dos caminhos de pos_sessao
+            # roda e o audio ficaria no disco pra sempre. Mesmo gancho da
+            # limpeza acima, e igualmente incapaz de impedir a aula de comecar.
+            try:
+                orfaos = apagar_wavs_orfaos(AUDIO_DIR)
+                if orfaos:
+                    logger.info(f"[audio] {orfaos} WAV(s) orfao(s) apagado(s)")
+            except Exception as erro:
+                logger.warning(f"[audio] falha na varredura de WAVs orfaos: {erro!r}")
 
             gravador_audio = _gravador_de_audio_seguro(sessao_id)
             logger.info(

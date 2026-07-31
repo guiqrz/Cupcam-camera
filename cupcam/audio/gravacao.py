@@ -11,14 +11,69 @@ O `backend` e' injetavel pra o teste nao precisar de microfone: na CI nao existe
 dispositivo, e no Windows abrir um ja em uso trava o processo.
 """
 
+import glob
 import os
+import re
 import threading
 import wave
 
+# Nome do WAV de um trecho: sessao-{id}-{n}.wav, com n comecando em 1.
+_PADRAO_TRECHO = re.compile(r"^sessao-(\d+)-(\d+)\.wav$")
 
-def caminho_do_wav(sessao_id, diretorio):
-    """Caminho do WAV daquela sessao. Um arquivo por sessao, nome previsivel."""
-    return os.path.join(diretorio, f"sessao-{sessao_id}.wav")
+
+def caminho_do_wav(sessao_id, diretorio, trecho=1):
+    """Caminho do WAV de UM TRECHO de gravacao da sessao.
+
+    Passou a ser numerado em 31/07/2026. Antes era um arquivo fixo por sessao
+    (`sessao-{id}.wav`), e como o WAV e' aberto em modo "wb" (que TRUNCA), o
+    toggle do microfone no meio da aula — feature declarada da tela de Camera —
+    destruia a gravacao anterior: o professor gravava 20 min, desligava, religava,
+    e o `parar()` do segundo gravador sobrescrevia o arquivo do primeiro.
+
+    Cada periodo de gravacao vira seu proprio arquivo e sua propria transcricao.
+    E' a leitura honesta do que aconteceu: sao dois periodos distintos, com um
+    intervalo no meio, nao uma aula continua.
+    """
+    return os.path.join(diretorio, f"sessao-{sessao_id}-{trecho}.wav")
+
+
+def listar_wavs_da_sessao(sessao_id, diretorio):
+    """WAVs de todos os trechos da sessao, do primeiro ao ultimo.
+
+    Inclui o nome ANTIGO sem sufixo (`sessao-{id}.wav`) porque ele existe em
+    disco nas maquinas que ja rodaram a versao anterior — as rotas de audio e de
+    reprocessar precisam continuar achando esses arquivos.
+    """
+    numerados = []
+    for caminho in glob.glob(os.path.join(diretorio, f"sessao-{sessao_id}-*.wav")):
+        encontrado = _PADRAO_TRECHO.match(os.path.basename(caminho))
+        # O glob com `-*` casa 'sessao-2-1.wav' quando a sessao e' 2, mas tambem
+        # casaria coisas como 'sessao-2-old.wav': so' o regex confirma o formato.
+        if encontrado and int(encontrado.group(1)) == sessao_id:
+            numerados.append((int(encontrado.group(2)), caminho))
+
+    caminhos = [caminho for _, caminho in sorted(numerados)]
+
+    legado = os.path.join(diretorio, f"sessao-{sessao_id}.wav")
+    if os.path.exists(legado):
+        caminhos.insert(0, legado)
+    return caminhos
+
+
+def _proximo_trecho(sessao_id, diretorio):
+    """Numero do proximo trecho, contando o que ja existe EM DISCO.
+
+    Contar arquivos em vez de manter um contador no gravador e' de proposito: o
+    contador nasceria em 1 a cada processo novo, e um reinicio do main no meio da
+    aula faria o trecho seguinte sobrescrever o primeiro — exatamente o bug que
+    esta numeracao existe pra evitar.
+    """
+    maior = 0
+    for caminho in glob.glob(os.path.join(diretorio, f"sessao-{sessao_id}-*.wav")):
+        encontrado = _PADRAO_TRECHO.match(os.path.basename(caminho))
+        if encontrado and int(encontrado.group(1)) == sessao_id:
+            maior = max(maior, int(encontrado.group(2)))
+    return maior + 1
 
 
 class _BackendSounddevice:
@@ -101,7 +156,13 @@ class GravadorDeAudio:
             return None
 
         os.makedirs(self._diretorio, exist_ok=True)
-        caminho = caminho_do_wav(self._sessao_id, self._diretorio)
+        # O numero do trecho e' resolvido AQUI, na hora de escrever, e nao no
+        # __init__: e' o unico momento em que sabemos que este gravador de fato
+        # produziu audio, e garante que dois periodos da mesma aula nunca
+        # disputem o mesmo arquivo.
+        caminho = caminho_do_wav(
+            self._sessao_id, self._diretorio, _proximo_trecho(self._sessao_id, self._diretorio)
+        )
         with wave.open(caminho, "wb") as arquivo:
             arquivo.setnchannels(1)
             arquivo.setsampwidth(2)  # int16

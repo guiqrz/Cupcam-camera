@@ -1145,3 +1145,31 @@ def test_transcricao_sem_duracao_usa_prazo_minimo(banco_temporario):
     resultado = consultas.montar_transcricao_da_sessao(sessao_id)
 
     assert resultado["estado"] == banco.ESTADO_TRANSCREVENDO
+
+
+def test_aula_longa_ganha_prazo_proporcional_a_duracao(banco_temporario):
+    """Uma aula de 90 min ainda transcrevendo ha 1h continua 'transcrevendo'.
+
+    Este era o bug do FATOR_TIMEOUT_TRANSCRICAO virar codigo morto: o INSERT
+    gravava duracao_seg NULL, entao o prazo caia sempre no piso de 600s e uma
+    transcricao legitima de aula longa aparecia como "falhou" apos 10 min. A
+    tela entao oferecia "Tentar de novo", e o 409 da rota nao protegia — o
+    estado efetivo ja nao era 'transcrevendo'. Resultado: dois subprocessos
+    sobre o mesmo WAV, trechos duplicados na mesma transcricao_id.
+
+    5400s x fator 10 = 15h de prazo; 1h de recuo cabe folgado. Sem a duracao no
+    iniciar, o prazo seria 600s e 1h ja teria vencido.
+    """
+    turma_id = _criar_turma()
+    sessao_id = _criar_sessao(turma_id)
+    transcricao_id = banco.iniciar_transcricao(sessao_id, duracao_seg=5400)
+    with banco.get_connection() as conn:
+        conn.execute(
+            "UPDATE transcricoes SET gerada_em = datetime('now','localtime','-1 hour') "
+            "WHERE id = ?",
+            (transcricao_id,),
+        )
+
+    resultado = consultas.montar_transcricao_da_sessao(sessao_id)
+
+    assert resultado["estado"] == banco.ESTADO_TRANSCREVENDO

@@ -18,7 +18,6 @@ config.API_KEY (definir CUPCAM_API_KEY no ambiente no dia — ver config.py).
 Rodar localmente:  py -m uvicorn cupcam.web.api:app --port 8000
 """
 
-import os
 import secrets
 import sqlite3
 
@@ -30,7 +29,7 @@ from starlette.formparsers import MultiPartParser
 
 from cupcam import modos
 from cupcam.audio.comando_audio import escrever_comando_audio, ler_comando_audio
-from cupcam.audio.gravacao import caminho_do_wav
+from cupcam.audio.gravacao import listar_wavs_da_sessao
 from cupcam.config import API_KEY, AUDIO_DIR, COMANDO_AUDIO_PATH
 from cupcam.ia import chat as chat_ia
 from cupcam.gestao import aulas as gestao_aulas
@@ -849,12 +848,16 @@ def reprocessar_transcricao(sessao_id: int):
     vencida e' aceita de proposito — e' exatamente o caso em que a tela oferece
     o botao, e recusa-la faria o botao nunca funcionar.
     """
-    caminho = caminho_do_wav(sessao_id, AUDIO_DIR)
-    if not os.path.exists(caminho):
+    # O ULTIMO trecho: uma aula pode ter varios periodos de gravacao (o professor
+    # desligou e religou o microfone), e `buscar_transcricao_da_sessao` mostra a
+    # transcricao mais recente — reprocessar precisa bater com o que a tela exibe.
+    caminhos = listar_wavs_da_sessao(sessao_id, AUDIO_DIR)
+    if not caminhos:
         raise HTTPException(
             status_code=404,
             detail=f"sessao {sessao_id} nao tem audio guardado para reprocessar",
         )
+    caminho = caminhos[-1]
 
     atual = consultas.montar_transcricao_da_sessao(sessao_id)
     if atual is not None and atual["estado"] == ESTADO_TRANSCREVENDO:
@@ -882,10 +885,12 @@ def audio_da_sessao(sessao_id: int):
     O caminho e' montado de sessao_id, ja validado como int pelo FastAPI: nao ha
     string do cliente entrando aqui, entao nao ha como pedir outro arquivo.
     """
-    caminho = caminho_do_wav(sessao_id, AUDIO_DIR)
-    if not os.path.exists(caminho):
+    caminhos = listar_wavs_da_sessao(sessao_id, AUDIO_DIR)
+    if not caminhos:
         raise HTTPException(status_code=404, detail=f"sessao {sessao_id} nao tem audio")
-    return FileResponse(caminho, media_type="audio/wav")
+    # Ultimo trecho, pelo mesmo motivo da rota de reprocessar: e' o que
+    # corresponde a transcricao que a tela esta mostrando.
+    return FileResponse(caminhos[-1], media_type="audio/wav")
 
 
 @app.post("/camera/desligar")

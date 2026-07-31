@@ -1834,3 +1834,42 @@ def test_audio_com_path_traversal_e_rejeitado(cliente):
     resposta = cliente.get("/sessoes/..%2F..%2Fcupcam.db/audio", headers=HEADERS)
 
     assert resposta.status_code == 404
+
+
+def test_audio_serve_o_ultimo_trecho_da_sessao(cliente, monkeypatch, tmp_path):
+    """Com o microfone religado no meio da aula existem varios WAVs da mesma
+    sessao. A rota serve o ULTIMO, que e' o trecho correspondente a transcricao
+    que a tela mostra (buscar_transcricao_da_sessao pega a mais recente)."""
+    turma_id = _criar_turma()
+    sessao_id = _criar_sessao(turma_id)
+    (tmp_path / f"sessao-{sessao_id}-1.wav").write_bytes(b"primeiro trecho")
+    (tmp_path / f"sessao-{sessao_id}-2.wav").write_bytes(b"segundo trecho")
+    monkeypatch.setattr("cupcam.web.api.AUDIO_DIR", str(tmp_path))
+
+    resposta = cliente.get(f"/sessoes/{sessao_id}/audio", headers=HEADERS)
+
+    assert resposta.status_code == 200
+    assert resposta.content == b"segundo trecho"
+
+
+def test_reprocessar_usa_o_wav_numerado(cliente, monkeypatch, tmp_path):
+    """A rota de reprocessar tambem tem que achar o WAV no formato novo — o
+    nome do arquivo mudou de sessao-{id}.wav para sessao-{id}-{n}.wav."""
+    turma_id = _criar_turma()
+    sessao_id = _criar_sessao(turma_id)
+    transcricao_id = banco.iniciar_transcricao(sessao_id)
+    banco.falhar_transcricao(transcricao_id, "modelo nao carregou")
+    wav = tmp_path / f"sessao-{sessao_id}-1.wav"
+    wav.write_bytes(b"audio")
+    monkeypatch.setattr("cupcam.web.api.AUDIO_DIR", str(tmp_path))
+    disparos = []
+    monkeypatch.setattr(
+        "cupcam.main.disparar_pos_sessao", lambda s, c: disparos.append((s, c))
+    )
+
+    resposta = cliente.post(
+        f"/sessoes/{sessao_id}/transcricao/reprocessar", headers=HEADERS
+    )
+
+    assert resposta.status_code == 200
+    assert disparos == [(sessao_id, str(wav))]
