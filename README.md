@@ -596,6 +596,14 @@ A troca leva alguns segundos pra valer: o `main` lê o comando uma vez por ciclo
 
 Pra ligar sempre, sem passar pelo app: `CUPCAM_AUDIO_ATIVO=1` no `.env`.
 
+Também dá pra marcar o microfone **antes** de ligar a câmera, na própria tela de
+Câmera, abaixo dos modos. Em **Configurações → Privacidade** existe "Sempre
+iniciar a câmera gravando áudio", que define como esse controle já vem marcado —
+mas o professor sempre vê o estado antes de clicar Ligar.
+
+Essa preferência vive no navegador e **não afeta a câmera automática** (que sobe
+por horário, sem ninguém na tela): para essa, vale `CUPCAM_AUDIO_ATIVO` no `.env`.
+
 ### O que acontece quando a aula termina
 
 ```
@@ -613,6 +621,22 @@ transcreve → grava em transcricoes + transcricao_trechos → APAGA o WAV
 Se a transcrição falhar, o WAV **fica no lugar** pra tentar de novo. Só some no sucesso, ou quando o áudio não tinha fala nenhuma.
 
 **Para conferir o áudio contra o texto durante os testes**, ligue `CUPCAM_MANTER_AUDIO=1` no `.env`: o WAV é preservado depois de transcrever, e você pode escutar em `audio/sessao-N.wav` comparando com o que saiu. Desligado por padrão — **nunca ligue em produção**, porque a regra de privacidade manda apagar o áudio assim que a transcrição sai.
+
+### Onde ver a transcrição
+
+No relatório da aula (`/relatorios/sessao/{id}`), seção "Transcrição da aula".
+Quatro estados possíveis:
+
+| Estado | O que significa |
+|---|---|
+| Sem áudio | A aula não gravou. Normal — o microfone é opt-in |
+| Transcrevendo | Rodando agora; a tela atualiza sozinha a cada 10s |
+| Falhou | Mostra o motivo e o botão **Tentar de novo** |
+| Pronta | O texto, com modelo, duração e a data de expiração |
+
+O botão "Tentar de novo" só aparece quando o WAV ainda existe — sem áudio não há
+o que reprocessar. Uma transcrição interrompida (queda de energia) é considerada
+falha depois de 10× a duração do áudio, e vira reprocessável.
 
 ### Instalando o transcritor
 
