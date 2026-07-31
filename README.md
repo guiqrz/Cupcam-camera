@@ -634,7 +634,8 @@ Quatro estados possíveis:
 | Falhou | Mostra o motivo e o botão **Tentar de novo** |
 | Pronta | O texto, com modelo, duração e a data de expiração |
 
-O botão "Tentar de novo" só aparece quando o WAV ainda existe — sem áudio não há
+O botão "Tentar de novo" aparece sempre que a transcrição falhou. Quando o áudio
+já foi descartado (aula sem fala reconhecida), a tentativa devolve erro — não há
 o que reprocessar. Uma transcrição interrompida (queda de energia) é considerada
 falha depois de 10× a duração do áudio, e vira reprocessável.
 
