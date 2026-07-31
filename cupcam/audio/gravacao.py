@@ -60,20 +60,68 @@ def listar_wavs_da_sessao(sessao_id, diretorio):
     return caminhos
 
 
-def _proximo_trecho(sessao_id, diretorio):
-    """Numero do proximo trecho, contando o que ja existe EM DISCO.
-
-    Contar arquivos em vez de manter um contador no gravador e' de proposito: o
-    contador nasceria em 1 a cada processo novo, e um reinicio do main no meio da
-    aula faria o trecho seguinte sobrescrever o primeiro — exatamente o bug que
-    esta numeracao existe pra evitar.
-    """
+def _maior_trecho_em_disco(sessao_id, diretorio):
+    """Maior numero de trecho que ainda tem arquivo em disco. 0 se nao ha nenhum."""
     maior = 0
     for caminho in glob.glob(os.path.join(diretorio, f"sessao-{sessao_id}-*.wav")):
         encontrado = _PADRAO_TRECHO.match(os.path.basename(caminho))
         if encontrado and int(encontrado.group(1)) == sessao_id:
             maior = max(maior, int(encontrado.group(2)))
-    return maior + 1
+    return maior
+
+
+def _trechos_ja_transcritos(sessao_id):
+    """Quantas transcricoes a sessao ja abriu. 0 se o banco nao responder.
+
+    Cada trecho gravado abre EXATAMENTE uma linha em `transcricoes` (a linha
+    nasce em 'transcrevendo' assim que o WAV e' fechado), entao a contagem e'
+    uma marca de agua que o disco sozinho nao tem: ela nao desaparece quando o
+    proprio pos-sessao apaga o WAV.
+
+    Falha de banco vira 0 em vez de excecao: a numeracao do trecho nunca pode
+    impedir o audio de ser gravado. No pior caso caimos na contagem so' do
+    disco, que e' o comportamento anterior.
+    """
+    try:
+        from cupcam.persistencia.banco import get_connection
+
+        with get_connection() as conn:
+            linha = conn.execute(
+                "SELECT COUNT(*) AS total FROM transcricoes WHERE sessao_id = ?",
+                (sessao_id,),
+            ).fetchone()
+        return linha["total"] if linha else 0
+    except Exception:
+        return 0
+
+
+def _proximo_trecho(sessao_id, diretorio):
+    """Numero do proximo trecho: o maior entre o que o DISCO e o BANCO conhecem, +1.
+
+    Por que nao so' o disco (bug achado ao vivo em 31/07/2026): o pos-sessao
+    APAGA o WAV quando a transcricao termina sem fala reconhecida. Um trecho
+    curto e mudo era gravado como `sessao-23-1.wav`, transcrito, marcado
+    'falhou' e apagado — e o trecho SEGUINTE da mesma aula, ainda em andamento,
+    olhava um diretorio vazio e reusava o numero 1. Dois periodos distintos da
+    mesma sessao disputando o mesmo nome de arquivo.
+
+    Por que nao so' o banco: `apagar_transcricoes_expiradas` limpa as linhas aos
+    60 dias, e um WAV preservado por MANTER_AUDIO sobreviveria a elas. O disco
+    tambem e' uma marca de agua legitima — e a unica que existe se o banco
+    estiver fora do ar.
+
+    Por que nao um contador em memoria: ele nasceria em 1 a cada processo novo, e
+    um reinicio do main no meio da aula faria o trecho seguinte sobrescrever o
+    primeiro. As duas fontes usadas aqui sao externas ao processo, entao a
+    numeracao sobrevive ao reinicio — que era a exigencia original.
+
+    Nenhuma das duas fontes exige migracao de schema: a tabela `transcricoes` ja
+    registra uma linha por trecho desde 30/07/2026.
+    """
+    return max(
+        _maior_trecho_em_disco(sessao_id, diretorio),
+        _trechos_ja_transcritos(sessao_id),
+    ) + 1
 
 
 class _BackendSounddevice:

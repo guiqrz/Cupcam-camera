@@ -1362,6 +1362,179 @@ def test_falha_ao_parar_audio_nao_derruba_o_encerramento(monkeypatch):
     assert chamadas == []
 
 
+def test_escolha_de_microfone_da_tela_sobrevive_ao_primeiro_ciclo(monkeypatch, relogio):
+    """REGRESSAO (bug ao vivo, 31/07/2026): "ligo a camera e o microfone ja
+    comeca desligado".
+
+    O loop decidia `AUDIO_ATIVO or ler_comando_audio(...)`, sem a escolha
+    inicial da tela. Como `ligar()` apaga o comando_audio.json ao subir a
+    captura, o primeiro ciclo (~1s depois) lia ausencia = desligado e o `elif`
+    matava o gravador que a guarda tinha acabado de criar.
+
+    O rastro disso em producao era "[audio] gravando o audio da aula" DUAS vezes
+    por sessao (13:30:49 e 13:31:05 na sessao 23): criado, morto, e recriado so'
+    quando o professor foi no toggle.
+
+    Aqui: o professor marcou o microfone na tela, nao ha comando nenhum em
+    disco, e o gravador tem que continuar vivo o ciclo inteiro.
+    """
+    ctx = _preparar_ciclo_com_modo(monkeypatch, relogio, modo_inicial=modos.AULA)
+    monkeypatch.setattr(m, "ler_modo_pedido", lambda: None)
+    monkeypatch.setattr(m, "AUDIO_ATIVO", False)
+    monkeypatch.setenv("CUPCAM_AUDIO_INICIAL", "1")
+    # Sem comando em disco: exatamente o estado depois de Ligar.
+    monkeypatch.setattr(m, "ler_comando_audio_pedido", lambda caminho: None)
+    monkeypatch.setattr(m, "ler_comando_audio", lambda caminho: False)
+
+    # O `audio_ativo` do estado ao vivo e' o que a tela mostra ao professor, e
+    # espelha `gravador_audio is not None` a cada ciclo. E' a evidencia direta
+    # do sintoma relatado ("o microfone ja comeca desligado"): com o bug, ele
+    # cai pra False no primeiro ciclo.
+    audio_por_ciclo = []
+    montar_real = m.montar_estado
+
+    def montar_espionado(**kwargs):
+        audio_por_ciclo.append(kwargs["audio_ativo"])
+        return montar_real(**kwargs)
+
+    monkeypatch.setattr(m, "montar_estado", montar_espionado)
+    monkeypatch.setattr(m, "escrever_estado", lambda caminho, estado: None)
+
+    class GravadorFalso:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def iniciar(self):
+            pass
+
+        def parar(self):
+            return None
+
+    monkeypatch.setattr(m, "GravadorDeAudio", GravadorFalso)
+
+    m.main()
+
+    # Gravando em TODOS os ciclos: a escolha da tela nunca foi descartada.
+    assert audio_por_ciclo, "o ciclo de estado ao vivo nao rodou no teste"
+    assert all(audio_por_ciclo), (
+        f"microfone caiu no meio da aula sem ninguem pedir: {audio_por_ciclo}"
+    )
+
+
+def test_professor_ainda_consegue_desligar_o_microfone_no_meio_da_aula(
+    monkeypatch, relogio
+):
+    """A escolha inicial e' ESTADO INICIAL, nao piso permanente.
+
+    A correcao ingenua do bug acima (somar `_audio_inicial()` ao pedido do loop)
+    quebraria isto: `os.environ` e' fixo no processo, entao o env continuaria "1"
+    pra sempre e o toggle de desligar viraria no-op — o proximo ciclo religaria o
+    microfone. Gravar audio contra a vontade explicita do professor e' pior que o
+    bug original.
+    """
+    ctx = _preparar_ciclo_com_modo(monkeypatch, relogio, modo_inicial=modos.AULA)
+    monkeypatch.setattr(m, "ler_modo_pedido", lambda: None)
+    monkeypatch.setattr(m, "AUDIO_ATIVO", False)
+    monkeypatch.setenv("CUPCAM_AUDIO_INICIAL", "1")
+    # O professor foi no toggle e DESLIGOU: pedido explicito de False.
+    monkeypatch.setattr(m, "ler_comando_audio_pedido", lambda caminho: False)
+    monkeypatch.setattr(m, "ler_comando_audio", lambda caminho: False)
+
+    audio_por_ciclo = []
+    montar_real = m.montar_estado
+
+    def montar_espionado(**kwargs):
+        audio_por_ciclo.append(kwargs["audio_ativo"])
+        return montar_real(**kwargs)
+
+    monkeypatch.setattr(m, "montar_estado", montar_espionado)
+    monkeypatch.setattr(m, "escrever_estado", lambda caminho, estado: None)
+
+    class GravadorFalso:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def iniciar(self):
+            pass
+
+        def parar(self):
+            return None
+
+    monkeypatch.setattr(m, "GravadorDeAudio", GravadorFalso)
+    monkeypatch.setattr(m, "disparar_pos_sessao", lambda *a: None)
+
+    m.main()
+
+    # Desligou no primeiro ciclo e NUNCA voltou sozinho.
+    assert audio_por_ciclo, "o ciclo de estado ao vivo nao rodou no teste"
+    assert not any(audio_por_ciclo), (
+        f"microfone religou sozinho contra o pedido do professor: {audio_por_ciclo}"
+    )
+
+
+def test_audio_pedido_sem_comando_preserva_o_que_ja_valia(monkeypatch):
+    """Ausencia de comando nunca troca o estado do microfone, nos dois sentidos."""
+    monkeypatch.setattr(m, "AUDIO_ATIVO", False)
+    monkeypatch.setattr(m, "ler_comando_audio_pedido", lambda caminho: None)
+
+    assert m._audio_pedido(True) is True
+    assert m._audio_pedido(False) is False
+
+
+def test_audio_pedido_obedece_o_comando_explicito(monkeypatch):
+    """O toggle da tela VENCE o estado em vigor, nos dois sentidos."""
+    monkeypatch.setattr(m, "AUDIO_ATIVO", False)
+
+    monkeypatch.setattr(m, "ler_comando_audio_pedido", lambda caminho: True)
+    assert m._audio_pedido(False) is True
+
+    monkeypatch.setattr(m, "ler_comando_audio_pedido", lambda caminho: False)
+    assert m._audio_pedido(True) is False
+
+
+def test_audio_pedido_nunca_liga_sozinho_com_comando_corrompido(monkeypatch):
+    """Privacidade: lixo em disco com o microfone desligado NAO pode ligar audio.
+
+    O comando ilegivel devolve None, e None preserva o estado — que aqui e'
+    desligado. Gravar uma sala por causa de um JSON corrompido seria exatamente
+    o "por omissao" que o CLAUDE.md proibe.
+    """
+    monkeypatch.setattr(m, "AUDIO_ATIVO", False)
+    monkeypatch.setattr(m, "ler_comando_audio_pedido", lambda caminho: None)
+
+    assert m._audio_pedido(False) is False
+
+
+def test_transcricao_sobrevive_ao_desligar_da_camera(monkeypatch):
+    """REGRESSAO (bug ao vivo, 31/07/2026): transcricao presa em 'transcrevendo'.
+
+    `camera_control.desligar()` para a captura com CTRL_BREAK_EVENT. No Windows
+    um evento de console vai pro GRUPO de processo inteiro, e o transcritor era
+    disparado com Popen simples — herdando o grupo do main e levando o mesmo
+    sinal. Como o disparo acontece no `finally`, milissegundos antes do fim, o
+    filho morria entre `iniciar_transcricao` e `concluir_transcricao` e a linha
+    ficava presa pra sempre (transcricoes 4 e 6, sessoes 23 e 24).
+
+    CREATE_NEW_PROCESS_GROUP isola o filho do sinal do pai.
+    """
+    capturado = {}
+
+    def popen_falso(*args, **kwargs):
+        capturado.update(kwargs)
+
+        class ProcessoFalso:
+            pid = 999
+
+        return ProcessoFalso()
+
+    monkeypatch.setattr(m.subprocess, "Popen", popen_falso)
+
+    m.disparar_pos_sessao(23, "audio/sessao-23-1.wav")
+
+    esperado = getattr(m.subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+    assert capturado["creationflags"] == esperado
+
+
 def test_modo_inicial_sobrevive_ao_primeiro_ciclo_sem_comando(monkeypatch, relogio):
     """Camera ligada em Descanso pela tela CONTINUA em Descanso.
 
@@ -1380,3 +1553,61 @@ def test_modo_inicial_sobrevive_ao_primeiro_ciclo_sem_comando(monkeypatch, relog
     m.main()
 
     assert ctx["modos_registrados"] == [modos.DESCANSO]
+
+
+def test_microfone_marcado_na_tela_continua_gravando_nos_ciclos_seguintes(
+    monkeypatch, relogio
+):
+    """O gravador criado pela escolha da tela sobrevive ao primeiro ciclo.
+
+    REGRESSAO do bug reportado pelo usuario em 31/07/2026: "deixo pre-setado o
+    microfone ligado e ligo a camera, ele vem desligado".
+
+    Mecanica: `ligar()` APAGA o comando_audio.json ao subir a captura (pra uma
+    aula nao herdar o microfone de ontem), entao no primeiro ciclo o arquivo nao
+    existe. O loop usava `AUDIO_ATIVO or ler_comando_audio(...)`, a ausencia dava
+    False, e o `elif` parava o gravador que a guarda tinha acabado de criar.
+
+    Este teste espiona `montar_estado` — o mesmo `audio_ativo` que a tela le —
+    porque e' o unico jeito de ver o estado POR CICLO. Os testes de
+    `_audio_pedido` isolada passam mesmo com o bug presente: a funcao sempre
+    esteve certa, o que faltava era o loop chama-la.
+    """
+    _preparar_ciclo_com_modo(monkeypatch, relogio, modo_inicial=modos.AULA)
+    monkeypatch.setattr(m, "ler_modo_pedido", lambda: None)
+    monkeypatch.setattr(m, "AUDIO_ATIVO", False)
+    # A tela mandou o microfone marcado.
+    monkeypatch.setenv("CUPCAM_AUDIO_INICIAL", "1")
+    # E nao ha comando em disco: exatamente o que `ligar()` deixa pra tras.
+    monkeypatch.setattr(m, "ler_comando_audio_pedido", lambda caminho: None)
+    monkeypatch.setattr(m, "ler_comando_audio", lambda caminho: False)
+
+    audio_por_ciclo = []
+    montar_real = m.montar_estado
+
+    def montar_espionado(**kwargs):
+        audio_por_ciclo.append(kwargs["audio_ativo"])
+        return montar_real(**kwargs)
+
+    monkeypatch.setattr(m, "montar_estado", montar_espionado)
+    monkeypatch.setattr(m, "escrever_estado", lambda caminho, estado: None)
+
+    class GravadorFalso:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def iniciar(self):
+            pass
+
+        def parar(self):
+            return None
+
+    monkeypatch.setattr(m, "GravadorDeAudio", GravadorFalso)
+    monkeypatch.setattr(m, "disparar_pos_sessao", lambda *a: None)
+
+    m.main()
+
+    assert audio_por_ciclo, "o ciclo de estado ao vivo nao rodou no teste"
+    assert all(audio_por_ciclo), (
+        f"o microfone marcado na tela morreu durante a captura: {audio_por_ciclo}"
+    )

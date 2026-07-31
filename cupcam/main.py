@@ -12,7 +12,11 @@ from cupcam.analytics.aggregator import Agregador
 from cupcam.analytics.celular import aplicar_deteccao_celular
 from cupcam.analytics.classifier import Classificador
 from cupcam.analytics.insights import gerar_insights_da_sessao
-from cupcam.audio.comando_audio import ler_comando_audio, limpar_comando_audio
+from cupcam.audio.comando_audio import (
+    ler_comando_audio,
+    ler_comando_audio_pedido,
+    limpar_comando_audio,
+)
 from cupcam.audio.gravacao import GravadorDeAudio
 from cupcam.audio.pos_sessao import apagar_wavs_orfaos
 from cupcam.capture.camera import Camera
@@ -136,6 +140,40 @@ def _audio_inicial():
     return os.environ.get("CUPCAM_AUDIO_INICIAL", "").strip() == "1"
 
 
+def _audio_pedido(audio_em_vigor, caminho_comando=COMANDO_AUDIO_PATH):
+    """Se o microfone deve estar gravando AGORA. Devolve bool.
+
+    `audio_em_vigor` e' a escolha que ja esta valendo (a inicial, no primeiro
+    ciclo; a do ciclo anterior, dali em diante). O comando em disco, quando
+    existe, VENCE — e' o professor mexendo no toggle com a aula rodando.
+
+    Por que a escolha inicial nao pode ser um `or` fixo (bug de 31/07/2026): o
+    loop decidia `AUDIO_ATIVO or ler_comando_audio(...)`, sem a escolha inicial.
+    `ligar()` apaga o comando ao subir a camera, entao no primeiro ciclo — ~1s
+    depois — o arquivo estava ausente, o pedido dava False e o `elif` matava o
+    gravador que a guarda tinha acabado de criar. O professor marcava o
+    microfone na tela e ele "ja comecava desligado".
+
+    A correcao NAO e' somar `_audio_inicial()` aqui dentro: ele le os.environ,
+    que e' FIXO no processo, e viraria um piso permanente — desligar o microfone
+    no meio da aula seria impossivel, porque o proximo ciclo o religaria. A
+    escolha inicial vale como ESTADO INICIAL (entra por `audio_em_vigor`) e o
+    comando em disco pode revoga-la a qualquer momento.
+
+    AUDIO_ATIVO continua sendo piso de proposito: e' a config global da
+    instalacao ("esta camera sempre grava"), nao a escolha pontual da tela.
+
+    Comando ausente/ilegivel devolve `audio_em_vigor` em vez de False: manter o
+    que ja valia e' o unico jeito de a escolha inicial sobreviver ao primeiro
+    ciclo. Isso nunca LIGA audio sozinho — so' preserva um "ligado" que o
+    professor ja tinha pedido, na tela ou no toggle.
+    """
+    if AUDIO_ATIVO:
+        return True
+    pedido = ler_comando_audio_pedido(caminho_comando)
+    return audio_em_vigor if pedido is None else pedido
+
+
 def _registrar_modo_seguro(sessao_id, modo):
     """Grava o periodo de modo sem deixar uma falha derrubar a captura.
 
@@ -164,7 +202,30 @@ def disparar_pos_sessao(sessao_id, caminho_wav):
     Usa subprocess em vez de thread por um motivo concreto: o modelo de ASR
     carrega centenas de MB e o GIL nao ajuda em nada aqui — e quando o main
     encerrar, a transcricao continua sozinha ate o fim.
+
+    CREATE_NEW_PROCESS_GROUP nao e' detalhe (bug achado ao vivo em 31/07/2026):
+    sem ele o filho HERDA o grupo de processo do main, e no Windows um evento de
+    console vai pro GRUPO INTEIRO, nao so' pro PID de destino. Como
+    `camera_control.desligar()` para a camera com CTRL_BREAK_EVENT, o transcritor
+    recem-disparado levava o mesmo sinal e morria entre `iniciar_transcricao` e
+    `concluir_transcricao` — deixando a linha presa em 'transcrevendo' pra
+    sempre. Foi o que aconteceu com as sessoes 23 e 24: o professor desligou o
+    microfone e a camera em seguida, e as duas transcricoes ficaram orfas.
+
+    O gancho de fechamento e' justamente o pior momento pra isso: `parar()` do
+    gravador dispara a transcricao no `finally` do main, milissegundos antes de
+    o processo terminar. Com o grupo proprio, o filho ignora o CTRL_BREAK do pai
+    e sobrevive ate terminar o trabalho — que era a intencao declarada na
+    primeira linha desta docstring.
+
+    DETACHED_PROCESS foi descartado: ele tambem isolaria o sinal, mas tira o
+    console do filho e com ele o stderr que hoje cai no log quando a transcricao
+    quebra feio.
     """
+    # O flag so' existe no Windows; em outros sistemas o valor nem e' definido
+    # no modulo subprocess, entao o getattr mantem o codigo portavel (a suite
+    # roda em CI Linux) sem `if sys.platform`.
+    criacao = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
     subprocess.Popen(
         [
             sys.executable,
@@ -174,6 +235,7 @@ def disparar_pos_sessao(sessao_id, caminho_wav):
             caminho_wav,
         ],
         cwd=str(RAIZ_PROJETO),
+        creationflags=criacao,
     )
 
 
@@ -278,6 +340,15 @@ def main():
     # abertura da camera (antes da atribuicao la' dentro) viraria UnboundLocalError
     # — mascarando o erro real do encerramento.
     gravador_audio = None
+    # Escolha de microfone em vigor. Nasce da MESMA condicao que a guarda
+    # _gravador_de_audio_seguro usa pra decidir criar o gravador — as duas
+    # precisam concordar, senao o loop desfaz no primeiro ciclo o que a guarda
+    # acabou de fazer (foi exatamente o bug de 31/07/2026). O loop carrega esta
+    # variavel de um ciclo pro outro ate o professor mexer no toggle.
+    # Aqui, e nao dentro do try, pelo mesmo motivo de gravador_audio.
+    audio_em_vigor = (
+        AUDIO_ATIVO or _audio_inicial() or ler_comando_audio(COMANDO_AUDIO_PATH)
+    )
 
     try:
         camera = Camera()
@@ -543,10 +614,15 @@ def main():
                     # Microfone pode ser ligado/desligado com a aula rodando.
                     # Lido no mesmo ritmo do modo (nao por frame) pra nao fazer
                     # I/O na taxa de quadros.
-                    audio_pedido = AUDIO_ATIVO or ler_comando_audio(COMANDO_AUDIO_PATH)
-                    if audio_pedido and gravador_audio is None and sessao_id is not None:
+                    #
+                    # `audio_em_vigor` carrega a escolha de um ciclo pro outro,
+                    # comecando na que o professor fez na tela antes de ligar.
+                    # Sem isso a escolha inicial morria no primeiro ciclo — ver
+                    # o racional completo em _audio_pedido.
+                    audio_em_vigor = _audio_pedido(audio_em_vigor)
+                    if audio_em_vigor and gravador_audio is None and sessao_id is not None:
                         gravador_audio = _gravador_de_audio_seguro(sessao_id)
-                    elif not audio_pedido and gravador_audio is not None:
+                    elif not audio_em_vigor and gravador_audio is not None:
                         _parar_audio_seguro(gravador_audio, sessao_id)
                         gravador_audio = None
 

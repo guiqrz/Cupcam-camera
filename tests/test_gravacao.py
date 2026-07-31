@@ -85,6 +85,66 @@ def test_numeracao_do_trecho_sobrevive_a_reinicio_do_processo(tmp_path):
     assert (tmp_path / "sessao-7-1.wav").read_bytes() == b"trecho antigo de outro processo"
 
 
+def test_trecho_nao_reusa_numero_de_wav_apagado_pela_transcricao(tmp_path, monkeypatch):
+    """REGRESSAO (bug ao vivo, 31/07/2026): dois trechos da mesma aula
+    disputavam o mesmo arquivo.
+
+    `_proximo_trecho` contava so' o DISCO, e o pos-sessao APAGA o WAV quando a
+    transcricao nao reconhece fala. Um trecho curto e mudo virava
+    `sessao-23-1.wav`, era transcrito, marcado 'falhou' e apagado — e o trecho
+    seguinte da MESMA sessao, ainda em andamento, olhava um diretorio vazio e
+    reusava o numero 1.
+
+    A tabela `transcricoes` e' a marca de agua que o disco perdeu: ela registra
+    uma linha por trecho e nao some quando o WAV e' apagado.
+    """
+    # Disco vazio (o -1.wav ja foi apagado), mas o banco lembra do trecho 1.
+    monkeypatch.setattr(
+        "cupcam.audio.gravacao._trechos_ja_transcritos", lambda sessao_id: 1
+    )
+
+    gravador = GravadorDeAudio(23, str(tmp_path), taxa=16000, backend=BackendFalso())
+    gravador.iniciar()
+    gravador._thread.join(timeout=5)
+    caminho = gravador.parar()
+
+    assert caminho.endswith("sessao-23-2.wav")
+
+
+def test_numeracao_usa_a_maior_marca_entre_disco_e_banco(tmp_path, monkeypatch):
+    """O disco tambem e' fonte legitima: as linhas expiram aos 60 dias e um WAV
+    preservado por MANTER_AUDIO sobreviveria a elas. Vale o maior dos dois."""
+    (tmp_path / "sessao-9-1.wav").write_bytes(b"x")
+    (tmp_path / "sessao-9-2.wav").write_bytes(b"x")
+    (tmp_path / "sessao-9-3.wav").write_bytes(b"x")
+    # Banco atras do disco (linhas ja expiradas): o disco e' quem manda.
+    monkeypatch.setattr(
+        "cupcam.audio.gravacao._trechos_ja_transcritos", lambda sessao_id: 1
+    )
+
+    gravador = GravadorDeAudio(9, str(tmp_path), taxa=16000, backend=BackendFalso())
+    gravador.iniciar()
+    gravador._thread.join(timeout=5)
+
+    assert gravador.parar().endswith("sessao-9-4.wav")
+
+
+def test_banco_fora_do_ar_nao_impede_a_gravacao(tmp_path, monkeypatch):
+    """A numeracao do trecho nunca pode custar o audio da aula: falha de banco
+    cai na contagem so' do disco, que e' o comportamento anterior."""
+    def explodir(*args, **kwargs):
+        raise OSError("banco travado por outro processo")
+
+    monkeypatch.setattr("cupcam.persistencia.banco.get_connection", explodir)
+    (tmp_path / "sessao-9-1.wav").write_bytes(b"x")
+
+    gravador = GravadorDeAudio(9, str(tmp_path), taxa=16000, backend=BackendFalso())
+    gravador.iniciar()
+    gravador._thread.join(timeout=5)
+
+    assert gravador.parar().endswith("sessao-9-2.wav")
+
+
 def test_listar_wavs_ordena_por_trecho_e_inclui_o_nome_antigo(tmp_path):
     """O nome sem sufixo existe em disco nas maquinas que rodaram a versao
     anterior — as rotas de audio precisam continuar achando esses arquivos.
