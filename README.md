@@ -259,7 +259,7 @@ Quando um colega clona o repositório, alguns arquivos e pastas **não vêm junt
 | `reinicios_automaticos.log` | Log do loop de reinício automático (Fase 6/7) | Nada — só existe se você usar `iniciar_automatico.bat` em vez do `iniciar.bat` normal |
 | `entrada/` | Fila de cadastro/gestão automático, com suas 6 subpastas (Fase 7) | Nada — a pasta inteira é criada sozinha na primeira verificação de `cupcam.main` (a cada 10s) |
 | `fotos_teste/*` (exceto `.gitkeep`) | Fotos reais usadas pra testar cadastro facial | Coloque suas próprias fotos aqui se for testar `tools/cadastrar_aluno.py` ou a automação de aluno via `entrada/cadastrar_aluno/` — nunca serão commitadas (regra de privacidade do projeto) |
-| `audio/` | WAV da aula em andamento, apagado assim que a transcrição sai | Nada — criada sozinha quando o professor liga o microfone. Áudio bruto **nunca** vai pro repositório |
+| `audio/` | WAV da aula em andamento; apagado assim que a transcrição sai (hoje, com a retenção temporária, depois de 5 dias) | Nada — criada sozinha quando o professor liga o microfone. Áudio bruto **nunca** vai pro repositório |
 | `comando_audio.json` | Canal API → captura pra ligar/desligar o microfone | Nada — criado e apagado sozinho; cada "Ligar" da câmera começa sem ele |
 | `.env` | Segredos locais (`GEMINI_API_KEY`) | Copie o `.env.example` pra `.env` e preencha, **só se** for usar o chat. Nunca é commitado |
 | `__pycache__/`, `*.pyc`, `.pytest_cache/` | Cache do Python/pytest | Nada — sempre regenerado sozinho, pode ignorar completamente |
@@ -574,7 +574,7 @@ Isto não é detalhe de implementação — é o motivo de a feature ter sido ac
 |---|---|
 | 🔇 **Desligado por padrão** | `AUDIO_ATIVO = False` em `config.py`. Gravar uma sala com menores nunca pode acontecer por descuido de configuração |
 | 👁️ **O professor vê que está gravando** | `audio_ativo` no `estado_camera.json` e no `GET /camera/audio` — sem aviso visível seria gravação silenciosa |
-| 🗑️ **O áudio morre cedo** | O WAV é apagado assim que a transcrição sai. Mesmo princípio que o projeto já aplica à foto original do aluno |
+| 🗑️ **O áudio morre cedo** | O WAV é apagado assim que a transcrição sai. Mesmo princípio que o projeto já aplica à foto original do aluno. ⏳ **Exceção temporária até o lançamento:** hoje ele fica guardado por 5 dias pra você ouvir a aula na tela de relatório — ver abaixo |
 | ⏳ **A transcrição expira em 60 dias** | `transcricoes.expira_em` é **coluna**, não regra escondida: "por que isso ainda existe?" se responde com um `SELECT`. A limpeza roda no início da sessão seguinte |
 | 🧑‍🏫 **É do professor, não da direção** | Nenhuma tela de coordenação consome `/sessoes/{id}/transcricao`. Transcrição de fala é exatamente o dado que uma direção usaria pra avaliar desempenho docente — e isso o `CLAUDE.md` proíbe |
 
@@ -620,7 +620,19 @@ transcreve → grava em transcricoes + transcricao_trechos → APAGA o WAV
 
 Se a transcrição falhar, o WAV **fica no lugar** pra tentar de novo. Só some no sucesso, ou quando o áudio não tinha fala nenhuma.
 
-**Para conferir o áudio contra o texto durante os testes**, ligue `CUPCAM_MANTER_AUDIO=1` no `.env`: o WAV é preservado depois de transcrever, e você pode escutar em `audio/sessao-N.wav` comparando com o que saiu. Desligado por padrão — **nunca ligue em produção**, porque a regra de privacidade manda apagar o áudio assim que a transcrição sai.
+### ⏳ Ouvir o áudio da aula (temporário, sai antes do lançamento)
+
+Hoje o WAV **fica guardado por 5 dias** depois de transcrito, e um player aparece no relatório da aula pra você ouvir e conferir contra o texto. É um apoio pra fase de calibração do microfone e do modelo — **não é o comportamento definitivo**.
+
+| | |
+|---|---|
+| Quanto tempo | `CUPCAM_RETENCAO_AUDIO_DIAS` no `.env`, padrão `5` |
+| Desligar | Ponha `0`: o áudio volta a sumir assim que a transcrição sai |
+| Quando some | Vencido o prazo, a varredura de órfãos leva o arquivo sozinha, no início da sessão seguinte |
+
+Isso é **prazo**, não guarda pra sempre — diferente de `CUPCAM_MANTER_AUDIO=1`, que preserva o WAV indefinidamente e desliga a varredura inteira. Aquela flag continua existindo pro caso de você querer escutar `audio/sessao-N.wav` direto no disco, e continua **desligada por padrão**: ligar em produção significa acumular áudio de sala com menores sem prazo nenhum.
+
+Quando o recurso sair, a regra permanente do projeto volta a valer sem exceção: o áudio é apagado assim que a transcrição sai, mesmo princípio da foto original do aluno.
 
 ### Onde ver a transcrição
 

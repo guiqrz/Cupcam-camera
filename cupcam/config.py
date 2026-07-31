@@ -64,6 +64,26 @@ MODELO_ASR = os.environ.get("CUPCAM_MODELO_ASR", "parakeet").strip()
 # transcricao sai — mesmo principio da foto original do aluno. Ligar isto numa
 # escola significaria acumular audio de sala com menores em disco.
 MANTER_AUDIO = os.environ.get("CUPCAM_MANTER_AUDIO", "").strip() == "1"
+
+# TEMPORARIO — REMOVER NA VERSAO DEFINITIVA (decidido pelo usuario em 31/07/2026).
+#
+# Dias que o WAV sobrevive DEPOIS de transcrito, pro professor ouvir a aula na
+# tela de relatorio e conferir o audio contra o texto. A regra definitiva do
+# projeto continua sendo a do CLAUDE.md — apagar assim que a transcricao sai,
+# mesmo principio da foto original do aluno — e este prazo existe so' enquanto o
+# microfone e o modelo estao sendo calibrados antes do lancamento.
+#
+# Diferente de MANTER_AUDIO, isto NAO e' guarda indefinida: e' prazo. Vencido,
+# `apagar_wavs_orfaos` leva o arquivo na varredura normal. Pra desativar o
+# recurso e voltar ao comportamento definitivo, basta 0.
+#
+# Valor invalido no ambiente cai em 0 (desligado), nao no padrao: numa duvida
+# sobre quanto tempo guardar audio de sala, a resposta segura e' "nao guardar".
+try:
+    RETENCAO_AUDIO_DIAS = int(os.environ.get("CUPCAM_RETENCAO_AUDIO_DIAS", "5"))
+except ValueError:
+    RETENCAO_AUDIO_DIAS = 0
+
 # Alerta ao vivo quando (desatento + usando_celular) passa deste limite (0-1).
 LIMIAR_ALERTA_ATENCAO = 0.20
 MQTT_HOST = "localhost"

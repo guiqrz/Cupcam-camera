@@ -22,7 +22,7 @@ import re
 import wave
 
 from cupcam.audio import transcricao as modulo_transcricao
-from cupcam.config import MANTER_AUDIO
+from cupcam.config import MANTER_AUDIO, RETENCAO_AUDIO_DIAS
 
 logger = logging.getLogger("cupcam")
 
@@ -150,6 +150,10 @@ def apagar_wavs_orfaos(diretorio, agora=None):
        "transcrevendo" destruiria justamente o que permite o "tentar de novo".
     3. WAV de transcricao 'falhou' — o WAV E' o insumo do botao "tentar de novo".
        Ele some pela expiracao dos 60 dias, junto com a linha, nao por esta varredura.
+    4. WAV dentro de RETENCAO_AUDIO_DIAS — recurso TEMPORARIO de 31/07/2026 pro
+       professor ouvir a aula na tela de relatorio. Diferente das outras tres,
+       esta protecao VENCE sozinha: passados os dias, o arquivo e' varrido
+       normalmente. Sai daqui quando o recurso sair.
 
     As protecoes 2 e 3 olham TODAS as transcricoes da sessao, nao so' a mais
     recente: com o microfone religado no meio da aula, uma sessao tem varios
@@ -200,6 +204,12 @@ def apagar_wavs_orfaos(diretorio, agora=None):
             pass
         elif sessao["encerrada_em"] is None:
             continue  # Protecao 1: aula em andamento, pode estar gravando agora.
+
+        # Protecao 4 (TEMPORARIA): dentro da janela de retencao o audio fica pro
+        # professor ouvir na tela de relatorio. Sem isto a varredura levaria
+        # justamente o arquivo que `_apagar` acabou de preservar.
+        if _dentro_da_retencao(caminho, agora):
+            continue
 
         # Protecoes 2 e 3: basta UMA transcricao da sessao ainda precisar de
         # audio pra o arquivo ficar. Ver a nota sobre trechos na docstring.
@@ -254,15 +264,52 @@ def _marcar_falha(falhar, transcricao_id, erro):
         logger.warning(f"[audio] nao consegui marcar a falha: {erro_ao_falhar!r}")
 
 
-def _apagar(caminho):
-    """Apaga o WAV, a menos que MANTER_AUDIO peca pra guardar.
+def _dentro_da_retencao(caminho, agora=None):
+    """True enquanto o WAV ainda esta na janela pro professor ouvir a aula.
 
-    A flag e' de TESTE (ver cupcam/config.py): serve pra escutar o audio e
-    conferir contra o texto enquanto o microfone e o modelo sao calibrados. Em
-    producao fica desligada, e o audio some assim que a transcricao sai.
+    TEMPORARIO — sai na versao definitiva junto com RETENCAO_AUDIO_DIAS (ver
+    cupcam/config.py). Com o prazo em 0 devolve sempre False e o ciclo de vida
+    volta a ser o do CLAUDE.md: o audio some assim que a transcricao sai.
+
+    O relogio e' o mtime do ARQUIVO, nao a data da transcricao no banco. E' o
+    unico dado que existe sem consultar o banco, o que mantem esta funcao
+    utilizavel tanto no `_apagar` (fluxo feliz) quanto na varredura de orfaos —
+    e vale tambem pro WAV cuja linha na tabela nunca chegou a existir.
+
+    Arquivo sem mtime legivel resolve pra False: na duvida sobre a idade, vale a
+    regra PERMANENTE de privacidade, nao esta excecao temporaria. Proteger um
+    arquivo cuja idade nao da' pra saber seria guarda indefinida disfarcada.
+    """
+    if RETENCAO_AUDIO_DIAS <= 0:
+        return False
+    agora = agora or datetime.datetime.now()
+    try:
+        gravado_em = datetime.datetime.fromtimestamp(os.path.getmtime(caminho))
+    except OSError:
+        return False
+    return (agora - gravado_em).days < RETENCAO_AUDIO_DIAS
+
+
+def _apagar(caminho):
+    """Apaga o WAV, a menos que MANTER_AUDIO ou a retencao temporaria o segurem.
+
+    MANTER_AUDIO e' flag de TESTE (ver cupcam/config.py): serve pra escutar o
+    audio e conferir contra o texto enquanto o microfone e o modelo sao
+    calibrados. Em producao fica desligada.
+
+    RETENCAO_AUDIO_DIAS e' o recurso TEMPORARIO de 31/07/2026 (ouvir a aula na
+    tela de relatorio): segura o arquivo por alguns dias em vez de apagar na
+    hora. Diferente de MANTER_AUDIO, tem PRAZO — `apagar_wavs_orfaos` volta e
+    leva o arquivo quando ele vence.
     """
     if MANTER_AUDIO:
         logger.info(f"[audio] CUPCAM_MANTER_AUDIO ligado: {caminho} preservado")
+        return
+    if _dentro_da_retencao(caminho):
+        logger.info(
+            f"[audio] {caminho} preservado por ate {RETENCAO_AUDIO_DIAS} dias "
+            "pro professor ouvir (recurso temporario)"
+        )
         return
     try:
         os.remove(caminho)

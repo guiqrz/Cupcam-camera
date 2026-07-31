@@ -1,7 +1,25 @@
+import pytest
 import wave
 
 from cupcam.audio import pos_sessao
 from cupcam.audio.transcricao import ErroDeTranscricao
+
+
+@pytest.fixture(autouse=True)
+def _sem_retencao_temporaria(monkeypatch):
+    """Desliga a retencao de audio em TODOS os testes deste arquivo por padrao.
+
+    RETENCAO_AUDIO_DIAS (31/07/2026) e' um recurso TEMPORARIO: segura o WAV
+    alguns dias pro professor ouvir a aula. O resto deste arquivo verifica o
+    ciclo de vida DEFINITIVO do audio — a regra permanente do CLAUDE.md, "o WAV
+    e' apagado assim que a transcricao sai".
+
+    Sem esta fixture, o padrao de 5 dias faria esses testes passarem a afirmar o
+    comportamento temporario, e a unica prova automatizada da regra permanente
+    desapareceria justamente quando o recurso saisse. Os testes da retencao
+    sobrescrevem o valor explicitamente.
+    """
+    monkeypatch.setattr(pos_sessao, "RETENCAO_AUDIO_DIAS", 0)
 
 
 class _Espia:
@@ -350,3 +368,119 @@ def test_wav_de_um_trecho_nao_e_apagado_pelo_estado_de_outro(
 
     assert pos_sessao.apagar_wavs_orfaos(str(tmp_path)) == 0
     assert wav_do_trecho_1.exists()
+
+
+# --- Retencao temporaria de audio (31/07/2026) ----------------------------
+#
+# Estes testes cobrem um recurso TEMPORARIO: guardar o WAV alguns dias pro
+# professor ouvir a aula na tela de relatorio. Quando ele sair, na versao
+# definitiva, este bloco inteiro sai junto.
+
+
+def _envelhecer(caminho, dias):
+    """Recua o mtime do arquivo, simulando um WAV gravado ha N dias."""
+    import datetime
+    import os
+
+    quando = (datetime.datetime.now() - datetime.timedelta(days=dias)).timestamp()
+    os.utime(caminho, (quando, quando))
+
+
+def test_wav_recente_fica_protegido_dentro_da_janela(tmp_path, monkeypatch):
+    """O audio de uma aula ja transcrita continua ouvivel por RETENCAO_AUDIO_DIAS.
+
+    Sem isto o WAV some no instante em que a transcricao fica pronta, e nao ha o
+    que ouvir na tela — que e' o pedido do usuario em 31/07/2026.
+    """
+    monkeypatch.setattr(pos_sessao, "MANTER_AUDIO", False)
+    monkeypatch.setattr(pos_sessao, "RETENCAO_AUDIO_DIAS", 5)
+
+    caminho = tmp_path / "sessao-77-1.wav"
+    caminho.write_bytes(b"RIFF")
+    _envelhecer(caminho, dias=2)
+
+    assert pos_sessao._dentro_da_retencao(str(caminho)) is True
+
+
+def test_wav_vencido_sai_da_protecao(tmp_path, monkeypatch):
+    """Passado o prazo, o audio deixa de ser protegido.
+
+    O contrapeso do teste acima: retencao com PRAZO, nao guarda indefinida.
+    Audio de sala com menores acumulando em disco e' o que o CLAUDE.md proibe.
+    """
+    monkeypatch.setattr(pos_sessao, "MANTER_AUDIO", False)
+    monkeypatch.setattr(pos_sessao, "RETENCAO_AUDIO_DIAS", 5)
+
+    caminho = tmp_path / "sessao-78-1.wav"
+    caminho.write_bytes(b"RIFF")
+    _envelhecer(caminho, dias=6)
+
+    assert pos_sessao._dentro_da_retencao(str(caminho)) is False
+
+
+def test_retencao_zero_desliga_o_recurso_por_completo(tmp_path, monkeypatch):
+    """Prazo 0 restaura o comportamento definitivo: apagar na hora.
+
+    E' o interruptor de saida — quando o recurso temporario for removido, o
+    sistema volta ao ciclo de vida do CLAUDE.md sem mais nenhuma mudanca.
+    """
+    monkeypatch.setattr(pos_sessao, "MANTER_AUDIO", False)
+    monkeypatch.setattr(pos_sessao, "RETENCAO_AUDIO_DIAS", 0)
+
+    caminho = tmp_path / "sessao-79-1.wav"
+    caminho.write_bytes(b"RIFF")
+    _envelhecer(caminho, dias=0)
+
+    assert pos_sessao._dentro_da_retencao(str(caminho)) is False
+
+
+def test_arquivo_sem_mtime_legivel_nao_fica_protegido(tmp_path, monkeypatch):
+    """Sem conseguir ler a data, o prazo e' dado por vencido.
+
+    Na duvida vale a regra permanente de privacidade, nao a excecao temporaria:
+    proteger um arquivo cuja idade nao da' pra saber seria guarda indefinida
+    disfarcada.
+    """
+    monkeypatch.setattr(pos_sessao, "MANTER_AUDIO", False)
+    monkeypatch.setattr(pos_sessao, "RETENCAO_AUDIO_DIAS", 5)
+
+    assert pos_sessao._dentro_da_retencao(str(tmp_path / "nao-existe.wav")) is False
+
+
+def test_transcricao_pronta_preserva_o_wav_dentro_da_janela(tmp_path, monkeypatch):
+    """Ponta a ponta: apos transcrever com sucesso, o WAV continua no disco.
+
+    Este e' o caminho que o professor percorre. Antes da retencao, o `_apagar`
+    no fim de `processar_audio_da_sessao` levava o arquivo embora na hora.
+    """
+    monkeypatch.setattr(pos_sessao, "MANTER_AUDIO", False)
+    monkeypatch.setattr(pos_sessao, "RETENCAO_AUDIO_DIAS", 5)
+
+    caminho = _wav(tmp_path, "sessao-80-1.wav")
+    espia = _Espia()
+
+    _processar(
+        caminho, espia, lambda c: {"texto": "bom dia", "modelo": "fake", "trechos": []}
+    )
+
+    assert espia.concluiu, "a transcricao deveria ter concluido"
+    assert caminho.exists(), "o WAV deveria sobreviver dentro da janela de retencao"
+
+
+def test_transcricao_pronta_apaga_o_wav_com_retencao_desligada(tmp_path, monkeypatch):
+    """Com o prazo em 0, o ciclo de vida definitivo volta a valer.
+
+    Prova que a retencao e' a UNICA coisa segurando o arquivo — nao houve
+    mudanca permanente no fluxo feliz.
+    """
+    monkeypatch.setattr(pos_sessao, "MANTER_AUDIO", False)
+    monkeypatch.setattr(pos_sessao, "RETENCAO_AUDIO_DIAS", 0)
+
+    caminho = _wav(tmp_path, "sessao-81-1.wav")
+    espia = _Espia()
+
+    _processar(
+        caminho, espia, lambda c: {"texto": "bom dia", "modelo": "fake", "trechos": []}
+    )
+
+    assert not caminho.exists(), "sem retencao, o WAV tem que sumir na hora"
