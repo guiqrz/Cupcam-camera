@@ -136,6 +136,31 @@ CREATE TABLE IF NOT EXISTS transcricao_trechos (
     segundo_fim     INTEGER NOT NULL,
     texto           TEXT NOT NULL
 );
+
+-- Conversas do Cup AI (assistente do professor). Uma conversa e' uma thread de
+-- perguntas e respostas; os ANEXOS nao sao persistidos aqui — vivem na tela
+-- enquanto a conversa esta aberta, do mesmo jeito que a foto original do aluno
+-- nunca e' guardada.
+--
+-- Nenhuma coluna de aluno de proposito: o assistente conversa sobre a aula, e
+-- comportamento e' sempre coletivo (regra do CLAUDE.md).
+CREATE TABLE IF NOT EXISTS conversas (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    titulo        TEXT NOT NULL,
+    criada_em     TEXT NOT NULL,
+    atualizada_em TEXT NOT NULL
+);
+
+-- `papel` e' 'professor' ou 'assistente' — quem escreveu a mensagem. O historico
+-- enviado ao modelo e' cortado na leitura (janela deslizante), nao aqui: apagar
+-- mensagem antiga tiraria do professor o registro do que ele ja perguntou.
+CREATE TABLE IF NOT EXISTS conversa_mensagens (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    conversa_id INTEGER NOT NULL REFERENCES conversas(id),
+    papel       TEXT NOT NULL,
+    texto       TEXT NOT NULL,
+    criada_em   TEXT NOT NULL
+);
 """
 
 

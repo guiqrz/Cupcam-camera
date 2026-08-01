@@ -723,3 +723,30 @@ def test_migracao_marca_transcricoes_antigas_como_prontas(banco_temporario):
     guardada = banco.buscar_transcricao_da_sessao(sessao_id)
     assert guardada["estado"] == banco.ESTADO_PRONTA
     assert guardada["texto"] == "texto antigo"
+
+
+def test_schema_cria_tabelas_de_conversa(banco_temporario):
+    """As tabelas do Cup AI nascem com o schema, sem migracao manual."""
+    banco.inicializar_banco()
+    with banco.get_connection() as conn:
+        nomes = {
+            linha["name"]
+            for linha in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'"
+            )
+        }
+    assert "conversas" in nomes
+    assert "conversa_mensagens" in nomes
+
+
+def test_conversa_mensagens_nao_tem_coluna_de_aluno(banco_temporario):
+    """Privacidade: nenhuma tabela do assistente guarda RA ou nome."""
+    banco.inicializar_banco()
+    with banco.get_connection() as conn:
+        colunas = {
+            linha["name"]
+            for linha in conn.execute("PRAGMA table_info(conversa_mensagens)")
+        }
+    assert "aluno_ra" not in colunas
+    assert "ra" not in colunas
+    assert "nome" not in colunas
