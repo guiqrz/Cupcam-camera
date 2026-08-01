@@ -29,7 +29,7 @@ from starlette.formparsers import MultiPartParser
 
 from cupcam import modos
 from cupcam.audio.comando_audio import escrever_comando_audio, ler_comando_audio
-from cupcam.audio.gravacao import listar_wavs_da_sessao
+from cupcam.audio.gravacao import apagar_wavs_da_sessao, listar_wavs_da_sessao
 from cupcam.config import API_KEY, AUDIO_DIR, COMANDO_AUDIO_PATH
 from cupcam.ia import chat as chat_ia
 from cupcam.gestao import aulas as gestao_aulas
@@ -891,6 +891,35 @@ def audio_da_sessao(sessao_id: int):
     # Ultimo trecho, pelo mesmo motivo da rota de reprocessar: e' o que
     # corresponde a transcricao que a tela esta mostrando.
     return FileResponse(caminhos[-1], media_type="audio/wav")
+
+
+@app.delete("/sessoes/{sessao_id}/audio")
+def excluir_audio_da_sessao(sessao_id: int):
+    """Apaga o audio da aula a pedido do professor. Devolve quantos arquivos sairam.
+
+    Existe porque a retencao temporaria (RETENCAO_AUDIO_DIAS) segura o WAV por
+    alguns dias pro professor conferir — e ele precisa poder encerrar isso antes
+    do prazo, sem esperar a varredura. Gravacao de sala de aula e' o tipo de dado
+    em que "quero isto fora do disco agora" nao pode depender de um cron.
+
+    Apaga TODOS os trechos da sessao, nao so' o ultimo: com o microfone religado
+    no meio da aula ha varios WAVs, e o professor pediu pra excluir o audio DA
+    AULA. Deixar trechos anteriores seria apagar menos do que ele mandou.
+
+    NAO toca na transcricao: o texto e' o registro da aula dele, o audio e' so'
+    insumo de conferencia. Quem quiser o texto fora usa a expiracao dos 60 dias.
+    """
+    if not listar_wavs_da_sessao(sessao_id, AUDIO_DIR):
+        raise HTTPException(status_code=404, detail=f"sessao {sessao_id} nao tem audio")
+
+    apagados = apagar_wavs_da_sessao(sessao_id, AUDIO_DIR)
+    if not apagados:
+        # Achou arquivo mas nao conseguiu apagar nenhum (travado por outro
+        # processo, permissao): a tela nao pode dizer "excluido" nesse caso.
+        raise HTTPException(
+            status_code=500, detail="nao foi possivel apagar o audio desta aula"
+        )
+    return {"apagados": apagados}
 
 
 @app.post("/camera/desligar")

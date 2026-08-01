@@ -1173,3 +1173,61 @@ def test_aula_longa_ganha_prazo_proporcional_a_duracao(banco_temporario):
     resultado = consultas.montar_transcricao_da_sessao(sessao_id)
 
     assert resultado["estado"] == banco.ESTADO_TRANSCREVENDO
+
+
+def test_montar_aulas_da_turma_traz_o_horario_REAL_da_sessao(banco_temporario):
+    """O card precisa dos dois horarios: o agendado e o que de fato aconteceu.
+
+    Ate 31/07/2026 so' existia o da GRADE (`aulas.hora_inicio`), entao uma aula
+    que comecou atrasada ou terminou cedo aparecia com o horario planejado — e a
+    sessao ligada na mao, sem aula vinculada, nao mostrava horario nenhum.
+    """
+    turma_id = _criar_turma()
+    aula_id = _criar_aula(turma_id, hora_inicio="08:00", hora_fim="09:40")
+    _criar_sessao(
+        turma_id,
+        iniciada_em="2026-07-10 08:07:00",
+        encerrada_em="2026-07-10 09:31:00",
+        aula_id=aula_id,
+    )
+
+    card = consultas.montar_aulas_da_turma(turma_id)["aulas"][0]
+
+    assert card["hora_inicio"] == "08:00", "o agendado continua vindo da grade"
+    assert card["hora_fim"] == "09:40"
+    assert card["hora_real_inicio"] == "08:07"
+    assert card["hora_real_fim"] == "09:31"
+
+
+def test_montar_aulas_da_turma_sessao_manual_tem_horario_real(banco_temporario):
+    """Sessao sem aula vinculada nao tem horario agendado, mas TEM horario real.
+
+    E' o caso da camera ligada na mao: antes o card ficava sem horario nenhum,
+    embora o banco sempre soubesse a que horas aquilo rodou.
+    """
+    turma_id = _criar_turma()
+    _criar_sessao(
+        turma_id, iniciada_em="2026-07-10 14:02:00", encerrada_em="2026-07-10 15:45:00"
+    )
+
+    card = consultas.montar_aulas_da_turma(turma_id)["aulas"][0]
+
+    assert card["hora_inicio"] is None
+    assert card["hora_real_inicio"] == "14:02"
+    assert card["hora_real_fim"] == "15:45"
+
+
+def test_montar_aulas_da_turma_aula_em_andamento_nao_tem_fim_real(banco_temporario):
+    """Aula rodando agora nao terminou: o fim real e' None, nunca 'agora'.
+
+    Inventar um fim faria o card afirmar que a aula acabou num horario em que
+    ela ainda estava acontecendo.
+    """
+    turma_id = _criar_turma()
+    _criar_sessao(turma_id, iniciada_em="2026-07-10 10:00:00", encerrada_em=None)
+
+    card = consultas.montar_aulas_da_turma(turma_id)["aulas"][0]
+
+    assert card["em_andamento"] is True
+    assert card["hora_real_inicio"] == "10:00"
+    assert card["hora_real_fim"] is None

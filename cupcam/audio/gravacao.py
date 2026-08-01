@@ -60,6 +60,29 @@ def listar_wavs_da_sessao(sessao_id, diretorio):
     return caminhos
 
 
+def apagar_wavs_da_sessao(sessao_id, diretorio):
+    """Apaga TODOS os WAVs da sessao. Devolve quantos sairam de fato.
+
+    Serve o "excluir audio" da tela: o professor pede pra apagar o audio DA
+    AULA, e com o microfone religado no meio dela ha varios trechos. Apagar so'
+    o ultimo deixaria gravacao da sala no disco depois de ele ter mandado
+    apagar.
+
+    Um arquivo que resista (travado por um player aberto no Windows, permissao)
+    nao interrompe os outros: apagar o que da' e' melhor que abortar tudo e
+    deixar o disco como estava. Quem chama compara o retorno com o que esperava
+    pra saber se sobrou algo.
+    """
+    apagados = 0
+    for caminho in listar_wavs_da_sessao(sessao_id, diretorio):
+        try:
+            os.remove(caminho)
+            apagados += 1
+        except OSError:
+            continue
+    return apagados
+
+
 def _maior_trecho_em_disco(sessao_id, diretorio):
     """Maior numero de trecho que ainda tem arquivo em disco. 0 se nao ha nenhum."""
     maior = 0

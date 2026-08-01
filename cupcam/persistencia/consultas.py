@@ -524,8 +524,14 @@ def montar_aulas_da_turma(turma_id):
     vem com engajamento_pct/status/resumo em None — o site mostra "sem dados";
     nao inventamos zero (zero significaria "turma 100% desatenta").
 
-    hora_inicio/hora_fim/materia vem da AULA que a sessao registrou, nao da turma
-    (que nao tem mais horario). Vem None numa sessao sem aula vinculada.
+    Dois pares de horario, de fontes diferentes:
+    - hora_inicio/hora_fim: o AGENDADO, da aula da grade que a sessao registrou.
+      None numa sessao sem aula vinculada (camera ligada na mao).
+    - hora_real_inicio/hora_real_fim: o que de fato aconteceu, de
+      sessoes.iniciada_em/encerrada_em. O inicio sempre existe; o fim e' None
+      enquanto a aula esta em andamento.
+
+    materia tambem vem da aula, e e' None pelo mesmo motivo do par agendado.
     """
     turma = _buscar_turma(turma_id)
     if turma is None:
@@ -544,6 +550,7 @@ def montar_aulas_da_turma(turma_id):
             )
 
         inicio = _para_datetime(sessao["iniciada_em"])
+        fim = _para_datetime(sessao["encerrada_em"]) if sessao["encerrada_em"] else None
         aulas.append(
             {
                 "sessao_id": sessao["id"],
@@ -553,6 +560,13 @@ def montar_aulas_da_turma(turma_id):
                 "dia_semana": DIAS_SEMANA[int(inicio.strftime("%w"))],
                 "hora_inicio": sessao["hora_inicio"],
                 "hora_fim": sessao["hora_fim"],
+                # Horario REAL da captura, sempre disponivel (a sessao existe no
+                # banco com iniciada_em). Diferente do par acima, que e' o
+                # AGENDADO da grade e vem None na sessao ligada na mao. Fim None
+                # enquanto a aula roda: inventar um horario de termino faria o
+                # card afirmar que ela acabou.
+                "hora_real_inicio": inicio.strftime("%H:%M"),
+                "hora_real_fim": fim.strftime("%H:%M") if fim else None,
                 "materia": sessao["materia_nome"],
                 "engajamento_pct": engajamento_pct,
                 "status": _status_engajamento(engajamento_pct),

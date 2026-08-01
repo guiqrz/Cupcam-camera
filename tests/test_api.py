@@ -1873,3 +1873,74 @@ def test_reprocessar_usa_o_wav_numerado(cliente, monkeypatch, tmp_path):
 
     assert resposta.status_code == 200
     assert disparos == [(sessao_id, str(wav))]
+
+def test_excluir_audio_apaga_todos_os_trechos(cliente, monkeypatch, tmp_path):
+    """O professor pede pra excluir "o audio da aula", nao "o ultimo trecho".
+
+    Com o microfone religado no meio da aula ha varios WAVs da mesma sessao.
+    Apagar so' o ultimo deixaria audio da sala no disco depois de o professor ter
+    mandado apagar — exatamente o contrario do que ele pediu.
+    """
+    turma_id = _criar_turma()
+    sessao_id = _criar_sessao(turma_id)
+    primeiro = tmp_path / f"sessao-{sessao_id}-1.wav"
+    segundo = tmp_path / f"sessao-{sessao_id}-2.wav"
+    primeiro.write_bytes(b"primeiro trecho")
+    segundo.write_bytes(b"segundo trecho")
+    monkeypatch.setattr("cupcam.web.api.AUDIO_DIR", str(tmp_path))
+
+    resposta = cliente.delete(f"/sessoes/{sessao_id}/audio", headers=HEADERS)
+
+    assert resposta.status_code == 200
+    assert resposta.json() == {"apagados": 2}
+    assert not primeiro.exists()
+    assert not segundo.exists()
+
+
+def test_excluir_audio_preserva_a_transcricao(cliente, monkeypatch, tmp_path):
+    """Excluir o AUDIO nunca apaga o TEXTO.
+
+    Sao coisas diferentes pro professor: o audio e' insumo de conferencia, a
+    transcricao e' o registro da aula dele. A rota mexe so' em disco, nunca na
+    tabela transcricoes.
+    """
+    from cupcam.persistencia import banco
+
+    turma_id = _criar_turma()
+    sessao_id = _criar_sessao(turma_id)
+    banco.gravar_transcricao(sessao_id, "aula sobre mitose", "parakeet", 42, [])
+    (tmp_path / f"sessao-{sessao_id}-1.wav").write_bytes(b"audio")
+    monkeypatch.setattr("cupcam.web.api.AUDIO_DIR", str(tmp_path))
+
+    cliente.delete(f"/sessoes/{sessao_id}/audio", headers=HEADERS)
+
+    resposta = cliente.get(f"/sessoes/{sessao_id}/transcricao", headers=HEADERS)
+    assert resposta.status_code == 200
+    assert resposta.json()["texto"] == "aula sobre mitose"
+
+
+def test_excluir_audio_inexistente_devolve_404(cliente, monkeypatch, tmp_path):
+    """Sem audio nao ha o que excluir. 404 em vez de 200 pra tela nao dizer
+    "excluido" sobre algo que nunca esteve la'."""
+    turma_id = _criar_turma()
+    sessao_id = _criar_sessao(turma_id)
+    monkeypatch.setattr("cupcam.web.api.AUDIO_DIR", str(tmp_path))
+
+    resposta = cliente.delete(f"/sessoes/{sessao_id}/audio", headers=HEADERS)
+
+    assert resposta.status_code == 404
+
+
+def test_excluir_audio_sem_chave_e_recusado(cliente, monkeypatch, tmp_path):
+    """Rota destrutiva: sem a chave nao passa. A dependency global do app cobre,
+    e este teste trava a garantia contra uma mudanca futura nela."""
+    turma_id = _criar_turma()
+    sessao_id = _criar_sessao(turma_id)
+    wav = tmp_path / f"sessao-{sessao_id}-1.wav"
+    wav.write_bytes(b"audio")
+    monkeypatch.setattr("cupcam.web.api.AUDIO_DIR", str(tmp_path))
+
+    resposta = cliente.delete(f"/sessoes/{sessao_id}/audio")
+
+    assert resposta.status_code == 401
+    assert wav.exists(), "o audio nao pode sumir numa requisicao recusada"
