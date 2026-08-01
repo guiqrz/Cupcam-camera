@@ -15,7 +15,7 @@ from cupcam.config import LIMIAR_ALERTA_ATENCAO
 _FORMATO_TIMESTAMP = "%Y-%m-%dT%H:%M:%S"
 
 
-def montar_estado(*, pid, turma, sessao_id, presentes, total, resultado, fps, mqtt, modo=modos.PADRAO):
+def montar_estado(*, pid, turma, sessao_id, presentes, total, resultado, fps, mqtt, modo=modos.PADRAO, audio_ativo=False):
     """Dict do estado ao vivo. Campos anonimos exceto a chamada N/M (presenca).
 
     turma/sessao_id sao None quando a sala nao tem aula agendada no horario.
@@ -47,6 +47,11 @@ def montar_estado(*, pid, turma, sessao_id, presentes, total, resultado, fps, mq
         "alerta_atencao": mede_atencao and pct_desatento > LIMIAR_ALERTA_ATENCAO,
         "modo": modo,
         "mede_atencao": mede_atencao,
+        # Alimenta o aviso "gravando audio" na tela de Camera. Default False de
+        # proposito: o app so' mostra o aviso com confirmacao positiva do main,
+        # nunca por omissao — gravar sem o professor ver seria gravacao
+        # silenciosa de uma sala com menores.
+        "audio_ativo": bool(audio_ativo),
     }
 
 

@@ -23,12 +23,15 @@ import sqlite3
 
 from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import Response
-from pydantic import BaseModel
+from fastapi.responses import FileResponse, Response
+from pydantic import BaseModel, Field, field_validator
 from starlette.formparsers import MultiPartParser
 
 from cupcam import modos
-from cupcam.config import API_KEY
+from cupcam.audio.comando_audio import escrever_comando_audio, ler_comando_audio
+from cupcam.audio.gravacao import apagar_wavs_da_sessao, listar_wavs_da_sessao
+from cupcam.config import API_KEY, AUDIO_DIR, COMANDO_AUDIO_PATH
+from cupcam.ia import chat as chat_ia
 from cupcam.gestao import aulas as gestao_aulas
 from cupcam.gestao import materias as gestao_materias
 from cupcam.gestao import turmas as gestao_turmas
@@ -45,6 +48,7 @@ from cupcam.gestao.aulas import ConflitoDeHorario
 from cupcam.gestao.materias import MateriaEmUso
 from cupcam.gestao.turmas import TurmaComAlunos, TurmaComHistorico
 from cupcam.persistencia import banco, consultas
+from cupcam.persistencia.banco import ESTADO_TRANSCREVENDO
 from cupcam.web import camera_control, comando_modo
 from cupcam.web.camera_control import CameraJaRodando
 
@@ -247,16 +251,39 @@ class LigarCamera(BaseModel):
 
     modo None = a captura sobe no padrao (Aula). Com um modo, sobe direto nele
     — util pra ja comecar em Descanso numa aula livre (ver cupcam/modos.py).
+
+    audio None/False = a captura sobe sem gravar audio (padrao seguro). True =
+    o professor marcou o microfone antes de ligar.
     """
 
     turma_id: int | None = None
     modo: str | None = None
+    audio: bool | None = None
 
 
 class ModoCamera(BaseModel):
     """Corpo do POST /camera/modo: modo pedido com a camera ja rodando."""
 
     modo: str
+
+
+class ComandoAudio(BaseModel):
+    """Liga ou desliga o microfone com a captura rodando."""
+
+    ativo: bool
+
+
+class PerguntaDoChat(BaseModel):
+    """Pergunta do professor sobre a aula transcrita."""
+
+    pergunta: str = Field(min_length=1)
+
+    @field_validator("pergunta")
+    @classmethod
+    def nao_pode_ser_so_espaco(cls, valor):
+        if not valor.strip():
+            raise ValueError("pergunta vazia")
+        return valor.strip()
 
 
 @app.get("/turmas")
@@ -717,7 +744,9 @@ def ligar_camera(corpo: LigarCamera = LigarCamera()):
     if corpo.modo is not None and not modos.valido(corpo.modo):
         raise HTTPException(status_code=422, detail=f"modo desconhecido: {corpo.modo}")
     try:
-        return camera_control.ligar(turma_id=corpo.turma_id, modo=corpo.modo)
+        return camera_control.ligar(
+            turma_id=corpo.turma_id, modo=corpo.modo, audio=corpo.audio
+        )
     except CameraJaRodando:
         raise HTTPException(status_code=409, detail="uma camera ja esta em execucao")
 
@@ -739,6 +768,158 @@ def trocar_modo_camera(corpo: ModoCamera):
     except ValueError as erro:
         raise HTTPException(status_code=422, detail=str(erro))
     return {"modo": modo, "aplicando": True}
+
+
+@app.get("/camera/audio")
+def estado_do_audio():
+    """Se o microfone esta ligado. Alimenta o aviso "gravando audio" na tela.
+
+    Sem aviso visivel seria gravacao silenciosa de uma sala com menores — por
+    isso o app precisa desta rota, nao so' do POST.
+    """
+    return {"ativo": ler_comando_audio(COMANDO_AUDIO_PATH)}
+
+
+@app.post("/camera/audio")
+def trocar_audio(corpo: ComandoAudio):
+    """Liga/desliga a gravacao de audio da aula.
+
+    O main le este comando uma vez por ciclo de agregacao, entao a troca leva
+    alguns segundos pra valer — o app confirma pelo GET.
+    """
+    return {"ativo": escrever_comando_audio(corpo.ativo, COMANDO_AUDIO_PATH)}
+
+
+@app.get("/sessoes/{sessao_id}/transcricao")
+def transcricao_da_sessao(sessao_id: int):
+    """Transcricao da aula. 404 quando a aula nao teve audio gravado.
+
+    E' do PROFESSOR: nenhuma tela de coordenacao consome esta rota. Transcricao
+    de fala e' exatamente o dado que uma direcao usaria pra avaliar desempenho
+    docente, o que o CLAUDE.md proibe.
+    """
+    resultado = consultas.montar_transcricao_da_sessao(sessao_id)
+    if resultado is None:
+        raise HTTPException(
+            status_code=404, detail=f"sessao {sessao_id} nao tem transcricao"
+        )
+    return resultado
+
+
+@app.post("/sessoes/{sessao_id}/chat")
+def conversar_sobre_a_sessao(sessao_id: int, corpo: PerguntaDoChat):
+    """Responde a pergunta do professor sobre aquela aula.
+
+    503 sem chave de API: nao e' bug do servidor, e' capacidade nao configurada —
+    e o resto do app funciona sem ela.
+    """
+    aula = consultas.montar_transcricao_da_sessao(sessao_id)
+    if aula is None:
+        raise HTTPException(
+            status_code=404, detail=f"sessao {sessao_id} nao tem transcricao"
+        )
+    if not chat_ia.chave_configurada():
+        raise HTTPException(
+            status_code=503,
+            detail="assistente não configurado: falta GEMINI_API_KEY no servidor",
+        )
+
+    try:
+        return chat_ia.responder(
+            pergunta=corpo.pergunta,
+            transcricao=aula["texto"],
+            turma=aula["turma"],
+            materia=aula["materia"],
+            data=aula["data"],
+        )
+    except chat_ia.ErroDeChat as erro:
+        raise HTTPException(status_code=502, detail=str(erro)) from erro
+
+
+@app.post("/sessoes/{sessao_id}/transcricao/reprocessar")
+def reprocessar_transcricao(sessao_id: int):
+    """Tenta transcrever de novo o audio de uma aula.
+
+    Existe porque uma falha transitoria (modelo nao baixado, disco cheio) nao
+    pode custar a aula: o WAV e' preservado justamente pra isto, e sem esta rota
+    a unica saida seria rodar comando no terminal.
+
+    409 apenas quando a transcricao esta rodando DENTRO do prazo. Uma orfa
+    vencida e' aceita de proposito — e' exatamente o caso em que a tela oferece
+    o botao, e recusa-la faria o botao nunca funcionar.
+    """
+    # O ULTIMO trecho: uma aula pode ter varios periodos de gravacao (o professor
+    # desligou e religou o microfone), e `buscar_transcricao_da_sessao` mostra a
+    # transcricao mais recente — reprocessar precisa bater com o que a tela exibe.
+    caminhos = listar_wavs_da_sessao(sessao_id, AUDIO_DIR)
+    if not caminhos:
+        raise HTTPException(
+            status_code=404,
+            detail=f"sessao {sessao_id} nao tem audio guardado para reprocessar",
+        )
+    caminho = caminhos[-1]
+
+    atual = consultas.montar_transcricao_da_sessao(sessao_id)
+    if atual is not None and atual["estado"] == ESTADO_TRANSCREVENDO:
+        raise HTTPException(
+            status_code=409, detail="esta aula ja esta sendo transcrita"
+        )
+
+    # Import TARDIO de proposito: cupcam.main importa de cupcam.web
+    # (comando_modo, estado_camera), entao trazer main pro topo deste arquivo
+    # fecharia um ciclo de import.
+    from cupcam.main import disparar_pos_sessao
+
+    disparar_pos_sessao(sessao_id, caminho)
+    return {"reprocessando": True}
+
+
+@app.get("/sessoes/{sessao_id}/audio")
+def audio_da_sessao(sessao_id: int):
+    """Serve o WAV da aula, quando ele ainda existe.
+
+    Existe pro professor escutar e conferir contra o texto. O audio so' fica no
+    disco quando a transcricao falhou, ou com CUPCAM_MANTER_AUDIO=1 — no fluxo
+    normal ele e' apagado assim que a transcricao sai.
+
+    O caminho e' montado de sessao_id, ja validado como int pelo FastAPI: nao ha
+    string do cliente entrando aqui, entao nao ha como pedir outro arquivo.
+    """
+    caminhos = listar_wavs_da_sessao(sessao_id, AUDIO_DIR)
+    if not caminhos:
+        raise HTTPException(status_code=404, detail=f"sessao {sessao_id} nao tem audio")
+    # Ultimo trecho, pelo mesmo motivo da rota de reprocessar: e' o que
+    # corresponde a transcricao que a tela esta mostrando.
+    return FileResponse(caminhos[-1], media_type="audio/wav")
+
+
+@app.delete("/sessoes/{sessao_id}/audio")
+def excluir_audio_da_sessao(sessao_id: int):
+    """Apaga o audio da aula a pedido do professor. Devolve quantos arquivos sairam.
+
+    Existe porque a retencao temporaria (RETENCAO_AUDIO_DIAS) segura o WAV por
+    alguns dias pro professor conferir — e ele precisa poder encerrar isso antes
+    do prazo, sem esperar a varredura. Gravacao de sala de aula e' o tipo de dado
+    em que "quero isto fora do disco agora" nao pode depender de um cron.
+
+    Apaga TODOS os trechos da sessao, nao so' o ultimo: com o microfone religado
+    no meio da aula ha varios WAVs, e o professor pediu pra excluir o audio DA
+    AULA. Deixar trechos anteriores seria apagar menos do que ele mandou.
+
+    NAO toca na transcricao: o texto e' o registro da aula dele, o audio e' so'
+    insumo de conferencia. Quem quiser o texto fora usa a expiracao dos 60 dias.
+    """
+    if not listar_wavs_da_sessao(sessao_id, AUDIO_DIR):
+        raise HTTPException(status_code=404, detail=f"sessao {sessao_id} nao tem audio")
+
+    apagados = apagar_wavs_da_sessao(sessao_id, AUDIO_DIR)
+    if not apagados:
+        # Achou arquivo mas nao conseguiu apagar nenhum (travado por outro
+        # processo, permissao): a tela nao pode dizer "excluido" nesse caso.
+        raise HTTPException(
+            status_code=500, detail="nao foi possivel apagar o audio desta aula"
+        )
+    return {"apagados": apagados}
 
 
 @app.post("/camera/desligar")

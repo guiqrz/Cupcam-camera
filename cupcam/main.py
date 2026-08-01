@@ -2,6 +2,7 @@ import datetime
 import logging
 import os
 import signal
+import subprocess
 import sys
 import time
 from logging.handlers import RotatingFileHandler
@@ -11,10 +12,18 @@ from cupcam.analytics.aggregator import Agregador
 from cupcam.analytics.celular import aplicar_deteccao_celular
 from cupcam.analytics.classifier import Classificador
 from cupcam.analytics.insights import gerar_insights_da_sessao
+from cupcam.audio.comando_audio import (
+    ler_comando_audio,
+    ler_comando_audio_pedido,
+    limpar_comando_audio,
+)
+from cupcam.audio.gravacao import GravadorDeAudio
+from cupcam.audio.pos_sessao import apagar_wavs_orfaos
 from cupcam.capture.camera import Camera
 from cupcam.comunicacao.mqtt import CupcamMQTT
 from cupcam.gestao.entrada import processar_entrada
 from cupcam.persistencia.banco import (
+    apagar_transcricoes_expiradas,
     buscar_aula_atual,
     buscar_turma_por_id,
     encerrar_sessao,
@@ -28,16 +37,20 @@ from cupcam.reconhecimento.reconhecedor import Reconhecedor
 from cupcam.vision.detector import Detector
 from cupcam.vision.landmarks import ExtractorLandmarks
 from cupcam.visualizacao.painel import Painel
-from cupcam.web.comando_modo import ler_modo
+from cupcam.web.comando_modo import ler_modo, ler_modo_pedido
 from cupcam.web.estado_camera import escrever_estado, montar_estado
 from cupcam.config import (
     ATUALIZACAO_AGREGACAO_SEGUNDOS,
+    AUDIO_ATIVO,
+    AUDIO_DIR,
+    COMANDO_AUDIO_PATH,
     ESTADO_CAMERA_PATH,
     FPS_ALVO,
     INTERVALO_VERIFICACAO_ENTRADA_SEGUNDOS,
     LOG_PATH,
     MODO_CALIBRACAO,
     MOSTRAR_DEBUG,
+    RAIZ_PROJETO,
     SALA_ID,
 )
 
@@ -114,6 +127,53 @@ def _modo_inicial():
     return modos.normalizar(os.environ.get("CUPCAM_MODO_INICIAL", "").strip())
 
 
+def _audio_inicial():
+    """Se o professor marcou o microfone na tela ANTES de ligar a camera.
+
+    A tela de Camera mostra o controle do microfone junto do modo inicial, e a
+    API passa a escolha por CUPCAM_AUDIO_INICIAL ao disparar o main — mesmo
+    caminho de CUPCAM_MODO_INICIAL.
+
+    Qualquer valor diferente de "1" (inclusive ausente ou lixo) e' DESLIGADO:
+    gravar audio de uma sala com menores nunca pode acontecer por omissao.
+    """
+    return os.environ.get("CUPCAM_AUDIO_INICIAL", "").strip() == "1"
+
+
+def _audio_pedido(audio_em_vigor, caminho_comando=COMANDO_AUDIO_PATH):
+    """Se o microfone deve estar gravando AGORA. Devolve bool.
+
+    `audio_em_vigor` e' a escolha que ja esta valendo (a inicial, no primeiro
+    ciclo; a do ciclo anterior, dali em diante). O comando em disco, quando
+    existe, VENCE — e' o professor mexendo no toggle com a aula rodando.
+
+    Por que a escolha inicial nao pode ser um `or` fixo (bug de 31/07/2026): o
+    loop decidia `AUDIO_ATIVO or ler_comando_audio(...)`, sem a escolha inicial.
+    `ligar()` apaga o comando ao subir a camera, entao no primeiro ciclo — ~1s
+    depois — o arquivo estava ausente, o pedido dava False e o `elif` matava o
+    gravador que a guarda tinha acabado de criar. O professor marcava o
+    microfone na tela e ele "ja comecava desligado".
+
+    A correcao NAO e' somar `_audio_inicial()` aqui dentro: ele le os.environ,
+    que e' FIXO no processo, e viraria um piso permanente — desligar o microfone
+    no meio da aula seria impossivel, porque o proximo ciclo o religaria. A
+    escolha inicial vale como ESTADO INICIAL (entra por `audio_em_vigor`) e o
+    comando em disco pode revoga-la a qualquer momento.
+
+    AUDIO_ATIVO continua sendo piso de proposito: e' a config global da
+    instalacao ("esta camera sempre grava"), nao a escolha pontual da tela.
+
+    Comando ausente/ilegivel devolve `audio_em_vigor` em vez de False: manter o
+    que ja valia e' o unico jeito de a escolha inicial sobreviver ao primeiro
+    ciclo. Isso nunca LIGA audio sozinho — so' preserva um "ligado" que o
+    professor ja tinha pedido, na tela ou no toggle.
+    """
+    if AUDIO_ATIVO:
+        return True
+    pedido = ler_comando_audio_pedido(caminho_comando)
+    return audio_em_vigor if pedido is None else pedido
+
+
 def _registrar_modo_seguro(sessao_id, modo):
     """Grava o periodo de modo sem deixar uma falha derrubar a captura.
 
@@ -134,6 +194,85 @@ def _registrar_modo_seguro(sessao_id, modo):
         logging.getLogger("cupcam").warning(
             f"[modo] falha ao registrar o periodo de modo: {erro!r}"
         )
+
+
+def disparar_pos_sessao(sessao_id, caminho_wav):
+    """Transcreve num processo SEPARADO, pra nao competir com a visao.
+
+    Usa subprocess em vez de thread por um motivo concreto: o modelo de ASR
+    carrega centenas de MB e o GIL nao ajuda em nada aqui — e quando o main
+    encerrar, a transcricao continua sozinha ate o fim.
+
+    CREATE_NEW_PROCESS_GROUP nao e' detalhe (bug achado ao vivo em 31/07/2026):
+    sem ele o filho HERDA o grupo de processo do main, e no Windows um evento de
+    console vai pro GRUPO INTEIRO, nao so' pro PID de destino. Como
+    `camera_control.desligar()` para a camera com CTRL_BREAK_EVENT, o transcritor
+    recem-disparado levava o mesmo sinal e morria entre `iniciar_transcricao` e
+    `concluir_transcricao` — deixando a linha presa em 'transcrevendo' pra
+    sempre. Foi o que aconteceu com as sessoes 23 e 24: o professor desligou o
+    microfone e a camera em seguida, e as duas transcricoes ficaram orfas.
+
+    O gancho de fechamento e' justamente o pior momento pra isso: `parar()` do
+    gravador dispara a transcricao no `finally` do main, milissegundos antes de
+    o processo terminar. Com o grupo proprio, o filho ignora o CTRL_BREAK do pai
+    e sobrevive ate terminar o trabalho — que era a intencao declarada na
+    primeira linha desta docstring.
+
+    DETACHED_PROCESS foi descartado: ele tambem isolaria o sinal, mas tira o
+    console do filho e com ele o stderr que hoje cai no log quando a transcricao
+    quebra feio.
+    """
+    # O flag so' existe no Windows; em outros sistemas o valor nem e' definido
+    # no modulo subprocess, entao o getattr mantem o codigo portavel (a suite
+    # roda em CI Linux) sem `if sys.platform`.
+    criacao = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+    subprocess.Popen(
+        [
+            sys.executable,
+            "-m",
+            "cupcam.audio.transcrever_sessao",
+            str(sessao_id),
+            caminho_wav,
+        ],
+        cwd=str(RAIZ_PROJETO),
+        creationflags=criacao,
+    )
+
+
+def _gravador_de_audio_seguro(sessao_id):
+    """Comeca a gravar o audio da aula, se o professor tiver pedido.
+
+    Devolve o gravador, ou None quando o audio esta desligado OU quando falhou.
+    Falha aqui nunca derruba a captura: audio e' secundario, chamada nao e' —
+    mesmo padrao de _registrar_modo_seguro.
+    """
+    if not (AUDIO_ATIVO or _audio_inicial() or ler_comando_audio(COMANDO_AUDIO_PATH)):
+        return None
+    try:
+        gravador = GravadorDeAudio(sessao_id, AUDIO_DIR)
+        gravador.iniciar()
+        logging.getLogger("cupcam").info("[audio] gravando o audio da aula")
+        return gravador
+    except Exception as erro:
+        logging.getLogger("cupcam").warning(
+            f"[audio] falha ao iniciar a gravacao: {erro!r}"
+        )
+        return None
+
+
+def _parar_audio_seguro(gravador, sessao_id):
+    """Fecha o WAV e dispara a transcricao. Tolera gravador None ou quebrado."""
+    if gravador is None:
+        return
+    try:
+        caminho = gravador.parar()
+    except Exception as erro:
+        logging.getLogger("cupcam").warning(
+            f"[audio] falha ao encerrar a gravacao: {erro!r}"
+        )
+        return
+    if caminho is not None:
+        disparar_pos_sessao(sessao_id, caminho)
 
 
 def limpar_estado_camera():
@@ -197,6 +336,19 @@ def main():
     sessao_id = None
     mqtt_bus = None
     painel = None
+    # Fora do try junto das irmas: o finally le esta variavel, e uma falha na
+    # abertura da camera (antes da atribuicao la' dentro) viraria UnboundLocalError
+    # — mascarando o erro real do encerramento.
+    gravador_audio = None
+    # Escolha de microfone em vigor. Nasce da MESMA condicao que a guarda
+    # _gravador_de_audio_seguro usa pra decidir criar o gravador — as duas
+    # precisam concordar, senao o loop desfaz no primeiro ciclo o que a guarda
+    # acabou de fazer (foi exatamente o bug de 31/07/2026). O loop carrega esta
+    # variavel de um ciclo pro outro ate o professor mexer no toggle.
+    # Aqui, e nao dentro do try, pelo mesmo motivo de gravador_audio.
+    audio_em_vigor = (
+        AUDIO_ATIVO or _audio_inicial() or ler_comando_audio(COMANDO_AUDIO_PATH)
+    )
 
     try:
         camera = Camera()
@@ -258,6 +410,30 @@ def main():
             # Abre o primeiro periodo de modo junto com a sessao, pra o
             # relatorio ter a linha do tempo completa desde o segundo zero.
             _registrar_modo_seguro(sessao_id, modo_atual)
+
+            # Limpeza dos 60 dias no gancho que ja existe: sem cron, sem
+            # processo extra. Falha nao pode impedir a aula de comecar.
+            try:
+                apagadas = apagar_transcricoes_expiradas()
+                if apagadas:
+                    logger.info(
+                        f"[audio] {apagadas} transcricao(oes) expirada(s) apagada(s)"
+                    )
+            except Exception as erro:
+                logger.warning(f"[audio] falha na limpeza de transcricoes: {erro!r}")
+
+            # Varredura de WAV orfao: quando o processo de transcricao morre no
+            # meio (kill, queda de energia), nenhum dos caminhos de pos_sessao
+            # roda e o audio ficaria no disco pra sempre. Mesmo gancho da
+            # limpeza acima, e igualmente incapaz de impedir a aula de comecar.
+            try:
+                orfaos = apagar_wavs_orfaos(AUDIO_DIR)
+                if orfaos:
+                    logger.info(f"[audio] {orfaos} WAV(s) orfao(s) apagado(s)")
+            except Exception as erro:
+                logger.warning(f"[audio] falha na varredura de WAVs orfaos: {erro!r}")
+
+            gravador_audio = _gravador_de_audio_seguro(sessao_id)
             logger.info(
                 f"Chamada ativa: turma '{turma_atual['nome']}' (sessao {sessao_id}) "
                 f"| modo {modo_atual}"
@@ -420,8 +596,13 @@ def main():
                 if time.monotonic() - ultima_leitura_modo >= ATUALIZACAO_AGREGACAO_SEGUNDOS:
                     ultima_leitura_modo = time.monotonic()
 
-                    modo_pedido = ler_modo()
-                    if modo_pedido != modo_atual:
+                    # ler_modo_pedido (nao ler_modo): None = "sem pedido", que
+                    # e' diferente de "pediu Aula". Ligar() apaga o arquivo de
+                    # comando a cada captura, entao com ler_modo() uma camera
+                    # iniciada em Descanso pela tela voltava pra Aula ~1s depois
+                    # de subir, sem ninguem ter pedido.
+                    modo_pedido = ler_modo_pedido()
+                    if modo_pedido is not None and modo_pedido != modo_atual:
                         logger.info(f"[modo] {modo_atual} -> {modo_pedido}")
                         modo_atual = modo_pedido
                         _registrar_modo_seguro(sessao_id, modo_atual)
@@ -429,6 +610,21 @@ def main():
                         # medidos no modo anterior nao podem entrar na primeira
                         # leitura do modo novo.
                         agregador.reiniciar()
+
+                    # Microfone pode ser ligado/desligado com a aula rodando.
+                    # Lido no mesmo ritmo do modo (nao por frame) pra nao fazer
+                    # I/O na taxa de quadros.
+                    #
+                    # `audio_em_vigor` carrega a escolha de um ciclo pro outro,
+                    # comecando na que o professor fez na tela antes de ligar.
+                    # Sem isso a escolha inicial morria no primeiro ciclo — ver
+                    # o racional completo em _audio_pedido.
+                    audio_em_vigor = _audio_pedido(audio_em_vigor)
+                    if audio_em_vigor and gravador_audio is None and sessao_id is not None:
+                        gravador_audio = _gravador_de_audio_seguro(sessao_id)
+                    elif not audio_em_vigor and gravador_audio is not None:
+                        _parar_audio_seguro(gravador_audio, sessao_id)
+                        gravador_audio = None
 
                     # Estado ao vivo pro site ler via API (Task 5) — reusa os
                     # valores que ja estao em maos neste ciclo, sem recalcular.
@@ -452,6 +648,7 @@ def main():
                                 fps=fps,
                                 mqtt=mqtt_conectado,
                                 modo=modo_atual,
+                                audio_ativo=gravador_audio is not None,
                             ),
                         )
                     except Exception as erro:
@@ -500,6 +697,12 @@ def main():
         logger.info("Encerrando...")
 
     finally:
+        # Antes de encerrar_sessao: fecha o WAV e dispara a transcricao no
+        # processo separado. Fora do `if sessao_id` porque o gravador so' existe
+        # quando ha sessao — e uma falha aqui nao pode impedir o encerramento
+        # limpo da camera logo abaixo (a propria funcao ja engole excecao).
+        _parar_audio_seguro(gravador_audio, sessao_id)
+
         if sessao_id is not None:
             encerrar_sessao(sessao_id)
             # Insights (Fase 8) leem encerrada_em, entao rodam DEPOIS de encerrar.

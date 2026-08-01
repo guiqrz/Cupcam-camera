@@ -1482,7 +1482,7 @@ def test_camera_estado_parada(cliente, monkeypatch):
 def test_camera_ligar_ja_rodando_devolve_409(cliente, monkeypatch):
     from cupcam.web.camera_control import CameraJaRodando
 
-    def _levanta(turma_id=None, modo=None):
+    def _levanta(turma_id=None, modo=None, audio=None):
         raise CameraJaRodando("uma camera ja esta em execucao")
 
     monkeypatch.setattr(api.camera_control, "ligar", _levanta)
@@ -1494,7 +1494,7 @@ def test_camera_ligar_ja_rodando_devolve_409(cliente, monkeypatch):
 
 def test_camera_ligar_ok(cliente, monkeypatch):
     monkeypatch.setattr(
-        api.camera_control, "ligar", lambda turma_id=None, modo=None: {"iniciando": True}
+        api.camera_control, "ligar", lambda turma_id=None, modo=None, audio=None: {"iniciando": True}
     )
 
     resposta = cliente.post("/camera/ligar", headers=HEADERS)
@@ -1509,7 +1509,7 @@ def test_camera_ligar_sem_corpo_usa_turma_automatica(cliente, monkeypatch):
     monkeypatch.setattr(
         api.camera_control,
         "ligar",
-        lambda turma_id=None, modo=None: recebido.update(turma_id=turma_id, modo=modo)
+        lambda turma_id=None, modo=None, audio=None: recebido.update(turma_id=turma_id, modo=modo)
         or {"iniciando": True},
     )
 
@@ -1525,7 +1525,7 @@ def test_camera_ligar_com_turma_id_repassa_a_escolha(cliente, monkeypatch):
     monkeypatch.setattr(
         api.camera_control,
         "ligar",
-        lambda turma_id=None, modo=None: recebido.update(turma_id=turma_id, modo=modo)
+        lambda turma_id=None, modo=None, audio=None: recebido.update(turma_id=turma_id, modo=modo)
         or {"iniciando": True},
     )
 
@@ -1558,7 +1558,7 @@ def test_camera_ligar_com_modo_repassa_a_escolha(cliente, monkeypatch):
     monkeypatch.setattr(
         api.camera_control,
         "ligar",
-        lambda turma_id=None, modo=None: recebido.update(turma_id=turma_id, modo=modo)
+        lambda turma_id=None, modo=None, audio=None: recebido.update(turma_id=turma_id, modo=modo)
         or {"iniciando": True},
     )
 
@@ -1576,7 +1576,7 @@ def test_camera_ligar_com_modo_invalido_devolve_422(cliente, monkeypatch):
     monkeypatch.setattr(
         api.camera_control,
         "ligar",
-        lambda turma_id=None, modo=None: chamou.append(True) or {"iniciando": True},
+        lambda turma_id=None, modo=None, audio=None: chamou.append(True) or {"iniciando": True},
     )
 
     resposta = cliente.post("/camera/ligar", headers=HEADERS, json={"modo": "ferias"})
@@ -1628,3 +1628,319 @@ def test_camera_desligar_ok(cliente, monkeypatch):
 def test_camera_estado_sem_chave_devolve_401(cliente):
     resposta = cliente.get("/camera/estado")
     assert resposta.status_code == 401
+
+
+def test_ligar_e_desligar_o_microfone(cliente, tmp_path, monkeypatch):
+    monkeypatch.setattr("cupcam.web.api.COMANDO_AUDIO_PATH", str(tmp_path / "cmd.json"))
+
+    resposta = cliente.post("/camera/audio", json={"ativo": True}, headers=HEADERS)
+    assert resposta.status_code == 200
+    assert resposta.json()["ativo"] is True
+
+    assert cliente.get("/camera/audio", headers=HEADERS).json()["ativo"] is True
+
+    cliente.post("/camera/audio", json={"ativo": False}, headers=HEADERS)
+    assert cliente.get("/camera/audio", headers=HEADERS).json()["ativo"] is False
+
+
+def test_estado_do_audio_sem_comando_e_desligado(cliente, tmp_path, monkeypatch):
+    """Sem comando nenhum o microfone esta desligado — o app nao pode mostrar
+    "gravando" por causa de um arquivo ausente."""
+    monkeypatch.setattr("cupcam.web.api.COMANDO_AUDIO_PATH", str(tmp_path / "nada.json"))
+
+    assert cliente.get("/camera/audio", headers=HEADERS).json()["ativo"] is False
+
+
+def test_corpo_sem_ativo_e_rejeitado(cliente):
+    assert cliente.post("/camera/audio", json={}, headers=HEADERS).status_code == 422
+
+
+def test_transcricao_inexistente_devolve_404(cliente):
+    turma_id = _criar_turma()
+    sessao_id = _criar_sessao(turma_id)
+
+    resposta = cliente.get(f"/sessoes/{sessao_id}/transcricao", headers=HEADERS)
+
+    assert resposta.status_code == 404
+
+
+def test_transcricao_existente_e_devolvida(cliente):
+    turma_id = _criar_turma()
+    sessao_id = _criar_sessao(turma_id)
+    banco.gravar_transcricao(
+        sessao_id, texto="Hoje vimos mitose.", modelo="parakeet", duracao_seg=60,
+        trechos=[{"segundo_inicio": 0, "segundo_fim": 4, "texto": "Hoje vimos mitose."}],
+    )
+
+    resposta = cliente.get(f"/sessoes/{sessao_id}/transcricao", headers=HEADERS)
+
+    assert resposta.status_code == 200
+    corpo = resposta.json()
+    assert corpo["texto"] == "Hoje vimos mitose."
+    # expira_em vai pro app poder dizer ao professor ate' quando aquilo existe.
+    assert corpo["expira_em"]
+
+
+def test_chat_sem_transcricao_devolve_404(cliente):
+    turma_id = _criar_turma()
+    sessao_id = _criar_sessao(turma_id)
+
+    resposta = cliente.post(
+        f"/sessoes/{sessao_id}/chat", json={"pergunta": "resume"}, headers=HEADERS
+    )
+
+    assert resposta.status_code == 404
+
+
+def test_chat_sem_chave_devolve_503(cliente, monkeypatch):
+    """503 e nao 500: nao e' bug do servidor, e' capacidade nao configurada."""
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    turma_id = _criar_turma()
+    sessao_id = _criar_sessao(turma_id)
+    banco.gravar_transcricao(
+        sessao_id, texto="aula", modelo="parakeet", duracao_seg=1, trechos=[]
+    )
+
+    resposta = cliente.post(
+        f"/sessoes/{sessao_id}/chat", json={"pergunta": "resume"}, headers=HEADERS
+    )
+
+    assert resposta.status_code == 503
+
+
+def test_chat_responde_com_a_transcricao(cliente, monkeypatch):
+    monkeypatch.setenv("GEMINI_API_KEY", "chave-de-teste")
+    turma_id = _criar_turma()
+    sessao_id = _criar_sessao(turma_id)
+    banco.gravar_transcricao(
+        sessao_id, texto="Hoje vimos mitose.", modelo="parakeet", duracao_seg=1,
+        trechos=[],
+    )
+    monkeypatch.setattr(
+        "cupcam.web.api.chat_ia.responder",
+        lambda **kwargs: {"resposta": "Você falou de mitose.", "modelo": "falso"},
+    )
+
+    resposta = cliente.post(
+        f"/sessoes/{sessao_id}/chat", json={"pergunta": "do que falei?"}, headers=HEADERS
+    )
+
+    assert resposta.status_code == 200
+    assert resposta.json()["resposta"] == "Você falou de mitose."
+
+
+def test_pergunta_vazia_e_rejeitada(cliente):
+    turma_id = _criar_turma()
+    sessao_id = _criar_sessao(turma_id)
+
+    resposta = cliente.post(
+        f"/sessoes/{sessao_id}/chat", json={"pergunta": "   "}, headers=HEADERS
+    )
+
+    assert resposta.status_code == 422
+
+
+def test_reprocessar_dispara_a_transcricao(cliente, monkeypatch, tmp_path):
+    turma_id = _criar_turma()
+    sessao_id = _criar_sessao(turma_id)
+    banco.iniciar_transcricao(sessao_id)
+    banco.falhar_transcricao(1, "modelo nao carregou")
+    wav = tmp_path / f"sessao-{sessao_id}.wav"
+    wav.write_bytes(b"audio")
+    monkeypatch.setattr("cupcam.web.api.AUDIO_DIR", str(tmp_path))
+    disparos = []
+    # Patch no MODULO DE ORIGEM, nao no api: o import de disparar_pos_sessao e'
+    # tardio (dentro da funcao), pra evitar o ciclo main <-> web.
+    monkeypatch.setattr(
+        "cupcam.main.disparar_pos_sessao",
+        lambda s, c: disparos.append((s, c)),
+    )
+
+    resposta = cliente.post(
+        f"/sessoes/{sessao_id}/transcricao/reprocessar", headers=HEADERS
+    )
+
+    assert resposta.status_code == 200
+    assert resposta.json()["reprocessando"] is True
+    assert disparos == [(sessao_id, str(wav))]
+
+
+def test_reprocessar_sem_wav_devolve_404(cliente, monkeypatch, tmp_path):
+    """Sem audio nao ha o que reprocessar. A tela nem mostra o botao nesse caso,
+    mas a rota nao pode confiar nisso."""
+    turma_id = _criar_turma()
+    sessao_id = _criar_sessao(turma_id)
+    monkeypatch.setattr("cupcam.web.api.AUDIO_DIR", str(tmp_path))
+
+    resposta = cliente.post(
+        f"/sessoes/{sessao_id}/transcricao/reprocessar", headers=HEADERS
+    )
+
+    assert resposta.status_code == 404
+
+
+def test_reprocessar_enquanto_roda_devolve_409(cliente, monkeypatch, tmp_path):
+    turma_id = _criar_turma()
+    sessao_id = _criar_sessao(turma_id)
+    banco.iniciar_transcricao(sessao_id)  # fica em 'transcrevendo', dentro do prazo
+    wav = tmp_path / f"sessao-{sessao_id}.wav"
+    wav.write_bytes(b"audio")
+    monkeypatch.setattr("cupcam.web.api.AUDIO_DIR", str(tmp_path))
+
+    resposta = cliente.post(
+        f"/sessoes/{sessao_id}/transcricao/reprocessar", headers=HEADERS
+    )
+
+    assert resposta.status_code == 409
+
+
+def test_audio_da_sessao_e_servido(cliente, monkeypatch, tmp_path):
+    turma_id = _criar_turma()
+    sessao_id = _criar_sessao(turma_id)
+    wav = tmp_path / f"sessao-{sessao_id}.wav"
+    wav.write_bytes(b"RIFF....WAVEfmt ")
+    monkeypatch.setattr("cupcam.web.api.AUDIO_DIR", str(tmp_path))
+
+    resposta = cliente.get(f"/sessoes/{sessao_id}/audio", headers=HEADERS)
+
+    assert resposta.status_code == 200
+    assert resposta.headers["content-type"] == "audio/wav"
+    assert resposta.content == b"RIFF....WAVEfmt "
+
+
+def test_audio_inexistente_devolve_404(cliente, monkeypatch, tmp_path):
+    turma_id = _criar_turma()
+    sessao_id = _criar_sessao(turma_id)
+    monkeypatch.setattr("cupcam.web.api.AUDIO_DIR", str(tmp_path))
+
+    assert cliente.get(f"/sessoes/{sessao_id}/audio", headers=HEADERS).status_code == 404
+
+
+def test_audio_com_sessao_nao_numerica_e_rejeitado(cliente):
+    """O caminho do WAV e' montado a partir do sessao_id. O FastAPI ja o valida
+    como int, entao nao ha string do cliente entrando no caminho — este teste
+    trava essa garantia contra uma mudanca futura de assinatura."""
+    resposta = cliente.get("/sessoes/abc/audio", headers=HEADERS)
+
+    assert resposta.status_code == 422
+
+
+def test_audio_com_path_traversal_e_rejeitado(cliente):
+    """Barra codificada (%2F) nem chega a validacao de tipo do FastAPI: o
+    roteador do Starlette ja nao casa a rota com esse payload e devolve 404
+    antes disso. A defesa acontece numa camada anterior a que o handler
+    exerce, mas o resultado pratico e' o mesmo: nao ha como pedir outro
+    arquivo, seja qual for a camada que recuse o pedido."""
+    resposta = cliente.get("/sessoes/..%2F..%2Fcupcam.db/audio", headers=HEADERS)
+
+    assert resposta.status_code == 404
+
+
+def test_audio_serve_o_ultimo_trecho_da_sessao(cliente, monkeypatch, tmp_path):
+    """Com o microfone religado no meio da aula existem varios WAVs da mesma
+    sessao. A rota serve o ULTIMO, que e' o trecho correspondente a transcricao
+    que a tela mostra (buscar_transcricao_da_sessao pega a mais recente)."""
+    turma_id = _criar_turma()
+    sessao_id = _criar_sessao(turma_id)
+    (tmp_path / f"sessao-{sessao_id}-1.wav").write_bytes(b"primeiro trecho")
+    (tmp_path / f"sessao-{sessao_id}-2.wav").write_bytes(b"segundo trecho")
+    monkeypatch.setattr("cupcam.web.api.AUDIO_DIR", str(tmp_path))
+
+    resposta = cliente.get(f"/sessoes/{sessao_id}/audio", headers=HEADERS)
+
+    assert resposta.status_code == 200
+    assert resposta.content == b"segundo trecho"
+
+
+def test_reprocessar_usa_o_wav_numerado(cliente, monkeypatch, tmp_path):
+    """A rota de reprocessar tambem tem que achar o WAV no formato novo — o
+    nome do arquivo mudou de sessao-{id}.wav para sessao-{id}-{n}.wav."""
+    turma_id = _criar_turma()
+    sessao_id = _criar_sessao(turma_id)
+    transcricao_id = banco.iniciar_transcricao(sessao_id)
+    banco.falhar_transcricao(transcricao_id, "modelo nao carregou")
+    wav = tmp_path / f"sessao-{sessao_id}-1.wav"
+    wav.write_bytes(b"audio")
+    monkeypatch.setattr("cupcam.web.api.AUDIO_DIR", str(tmp_path))
+    disparos = []
+    monkeypatch.setattr(
+        "cupcam.main.disparar_pos_sessao", lambda s, c: disparos.append((s, c))
+    )
+
+    resposta = cliente.post(
+        f"/sessoes/{sessao_id}/transcricao/reprocessar", headers=HEADERS
+    )
+
+    assert resposta.status_code == 200
+    assert disparos == [(sessao_id, str(wav))]
+
+def test_excluir_audio_apaga_todos_os_trechos(cliente, monkeypatch, tmp_path):
+    """O professor pede pra excluir "o audio da aula", nao "o ultimo trecho".
+
+    Com o microfone religado no meio da aula ha varios WAVs da mesma sessao.
+    Apagar so' o ultimo deixaria audio da sala no disco depois de o professor ter
+    mandado apagar — exatamente o contrario do que ele pediu.
+    """
+    turma_id = _criar_turma()
+    sessao_id = _criar_sessao(turma_id)
+    primeiro = tmp_path / f"sessao-{sessao_id}-1.wav"
+    segundo = tmp_path / f"sessao-{sessao_id}-2.wav"
+    primeiro.write_bytes(b"primeiro trecho")
+    segundo.write_bytes(b"segundo trecho")
+    monkeypatch.setattr("cupcam.web.api.AUDIO_DIR", str(tmp_path))
+
+    resposta = cliente.delete(f"/sessoes/{sessao_id}/audio", headers=HEADERS)
+
+    assert resposta.status_code == 200
+    assert resposta.json() == {"apagados": 2}
+    assert not primeiro.exists()
+    assert not segundo.exists()
+
+
+def test_excluir_audio_preserva_a_transcricao(cliente, monkeypatch, tmp_path):
+    """Excluir o AUDIO nunca apaga o TEXTO.
+
+    Sao coisas diferentes pro professor: o audio e' insumo de conferencia, a
+    transcricao e' o registro da aula dele. A rota mexe so' em disco, nunca na
+    tabela transcricoes.
+    """
+    from cupcam.persistencia import banco
+
+    turma_id = _criar_turma()
+    sessao_id = _criar_sessao(turma_id)
+    banco.gravar_transcricao(sessao_id, "aula sobre mitose", "parakeet", 42, [])
+    (tmp_path / f"sessao-{sessao_id}-1.wav").write_bytes(b"audio")
+    monkeypatch.setattr("cupcam.web.api.AUDIO_DIR", str(tmp_path))
+
+    cliente.delete(f"/sessoes/{sessao_id}/audio", headers=HEADERS)
+
+    resposta = cliente.get(f"/sessoes/{sessao_id}/transcricao", headers=HEADERS)
+    assert resposta.status_code == 200
+    assert resposta.json()["texto"] == "aula sobre mitose"
+
+
+def test_excluir_audio_inexistente_devolve_404(cliente, monkeypatch, tmp_path):
+    """Sem audio nao ha o que excluir. 404 em vez de 200 pra tela nao dizer
+    "excluido" sobre algo que nunca esteve la'."""
+    turma_id = _criar_turma()
+    sessao_id = _criar_sessao(turma_id)
+    monkeypatch.setattr("cupcam.web.api.AUDIO_DIR", str(tmp_path))
+
+    resposta = cliente.delete(f"/sessoes/{sessao_id}/audio", headers=HEADERS)
+
+    assert resposta.status_code == 404
+
+
+def test_excluir_audio_sem_chave_e_recusado(cliente, monkeypatch, tmp_path):
+    """Rota destrutiva: sem a chave nao passa. A dependency global do app cobre,
+    e este teste trava a garantia contra uma mudanca futura nela."""
+    turma_id = _criar_turma()
+    sessao_id = _criar_sessao(turma_id)
+    wav = tmp_path / f"sessao-{sessao_id}-1.wav"
+    wav.write_bytes(b"audio")
+    monkeypatch.setattr("cupcam.web.api.AUDIO_DIR", str(tmp_path))
+
+    resposta = cliente.delete(f"/sessoes/{sessao_id}/audio")
+
+    assert resposta.status_code == 401
+    assert wav.exists(), "o audio nao pode sumir numa requisicao recusada"

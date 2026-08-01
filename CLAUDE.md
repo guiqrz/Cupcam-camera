@@ -31,7 +31,8 @@
 **Nome:** CUPCAM — Plataforma de visão computacional pedagógica  
 **Objetivo:** Capturar vídeo de sala de aula e gerar indicadores coletivos e anônimos de engajamento da turma.
 
-**Stack aprovada:** Python 3.10+, OpenCV, MediaPipe, YOLOv8 (Ultralytics), NumPy, paho-mqtt, SQLite, scikit-learn, pandas, pytest, insightface, onnxruntime  
+**Stack aprovada:** Python 3.10+, OpenCV, MediaPipe, YOLOv8 (Ultralytics), NumPy, paho-mqtt, SQLite, scikit-learn, pandas, pytest, insightface, onnxruntime, FastAPI  
+**Áudio e assistente (aprovado em 29-30/07/2026):** `sounddevice` (captura do microfone), `onnx-asr` (roda o Parakeet TDT 0.6B v3 **int8** — pura Python, sem PyTorch/NeMo, reusa o `onnxruntime` que o insightface já traz), SDK do Gemini (`google-genai`, só pro chat sobre a aula — **ainda não instalado**)  
 **Outras dependências:** permitidas se houver necessidade técnica clara — ainda assim consultar o usuário antes de adicionar.
 
 **Privacidade (princípio orientador):**
@@ -40,14 +41,17 @@
 - A foto original enviada nunca é guardada em tamanho cheio — vira embedding facial + uma miniatura reduzida, ambos em memória, e a original é descartada. Apenas a miniatura (rosto do aluno cadastrado, ~96–128px no maior lado, JPEG de baixa qualidade, coluna `alunos.foto_thumb`) pode ser persistida, com base pedagógica de identificação visual na tela de Administração — decisão consciente do usuário (23/07/2026). NUNCA salvar frames de vídeo, ou a foto original em tamanho cheio, em disco ou banco.
 - NUNCA usar dados individuais para punir, pressionar, ranquear ou vigiar alunos ou professores.
 - Métricas de engajamento são sempre coletivas e estatísticas — nunca vinculadas a um indivíduo específico. **Esclarecido em 06/07/2026:** telas do site (Figma) que mostram "engajamento" por aluno usaram o nome errado — o que essas telas devem calcular é a partir de **presença/frequência** (dado legitimamente individual, já disponível em `chamada`), nunca a partir da classificação de comportamento por pessoa (`atento`/`desatento`/`usando_celular`), que continua exclusivamente coletiva e nunca é gravada vinculada a um RA.
+- **Áudio da aula (29/07/2026):** a regra definitiva é que o WAV é apagado assim que a transcrição sai — mesmo princípio da foto original do aluno. **Exceção TEMPORÁRIA (31/07/2026, sai antes do lançamento):** `RETENCAO_AUDIO_DIAS` (padrão 5) segura o arquivo por alguns dias para o professor ouvir a aula na tela de relatório e conferir o áudio contra o texto, enquanto o microfone e o modelo estão sendo calibrados. É prazo, não guarda indefinida — vencido, `apagar_wavs_orfaos` leva o arquivo na varredura normal; e é diferente de `MANTER_AUDIO`, que desliga a varredura inteira e nunca apaga. Pôr o prazo em `0` restaura o comportamento definitivo, e os testes do ciclo de vida em `tests/test_pos_sessao.py` rodam sempre com `0` justamente para a regra permanente continuar provada. A transcrição é do **PROFESSOR**, expira em **60 dias** (`transcricoes.expira_em` é coluna, não regra escondida no código), e **nunca vira métrica de avaliação dele**: este `CLAUDE.md` já proíbe vigiar professores, e transcrição de fala é exatamente o dado que uma direção usaria pra isso. Nenhuma tela de coordenação mostra transcrição. Gravar áudio é **desligado por padrão** (`AUDIO_ATIVO = False`) e o professor precisa **ver** que está gravando (`audio_ativo` no estado da câmera). Nenhuma tabela de áudio guarda RA ou nome de aluno. A transcrição tem estado explícito (`transcrevendo`/`pronta`/`falhou`) desde 30/07/2026, e o professor vê a data de expiração na própria tela — o prazo dos 60 dias é informação dele, não detalhe interno.
 - Rastreamento de visão é temporário e anônimo — vive apenas em memória durante o processamento.
 - Antes de implementar qualquer uso novo de dado individual, parar e discutir com o usuário.
 
 **Ambiente do usuário:**
 - Python 3.14.6 (via launcher `py`), VS Code com extensão Claude Code (conta Pro).
 - Bibliotecas instaladas: opencv-python 4.13.0, mediapipe 0.10.35, ultralytics 8.4.83, numpy 2.5.0, scikit-learn 1.9.0, pandas 3.0.3, pytest 9.1.1, insightface 1.0.1, onnxruntime 1.27.0.
-- Câmera disponível: apenas webcam de notebook Acer (2013) — câmera definitiva (Logitech C920S) ainda não chegou.
-- Atenção ao desempenho: hardware limitado exige uso do modelo mais leve (yolov8n) e resolução fixa em 640×480. Revisitar quando a C920S chegar.
+- Câmera disponível: apenas webcam de notebook Acer Nitro V15 — câmera definitiva (Logitech C920S) ainda não chegou.
+- **Máquina (verificado em 30/07/2026):** Acer Nitro V15 — Intel Core i7-13620H, 10 núcleos / 16 threads, 7,7 GB de RAM, **NVIDIA RTX 3050 6 GB (Laptop)**. A linha anterior dizia "notebook Acer (2013)", o que estava **errado** e invertia qualquer recomendação de modelo pesado: num i5 de 2010 o Whisper `small` roda ~3,6× **mais lento** que o tempo real (inviável); neste i7, ~6× mais rápido — medido em 30/07 com o Parakeet.
+- **A GPU existe mas NÃO está em uso:** o `onnxruntime` instalado é a build **CPU-only** (só expõe `CPUExecutionProvider`). Usar a RTX exigiria trocar pelo `onnxruntime-gpu` — que é o mesmo pacote do `insightface`, em produção na chamada facial. Decisão adiada em 30/07/2026 por não valer o risco. Antes de propor GPU pra qualquer coisa, **verificar `ort.get_available_providers()`** em vez de assumir.
+- Atenção ao desempenho: o gargalo real não é a CPU, é a **RAM de 7,7 GB** com YOLO + MediaPipe + insightface já carregados. Por isso o modelo mais leve (yolov8n), resolução fixa em 640×480, e transcrição em **processo separado, depois da aula** — nunca disputando memória com a visão durante a captura. Revisitar quando a C920S chegar.
 
 **Fluxo de dados:**
 - Câmera → nosso código → SQLite (fonte principal para o site) + MQTT (tempo real durante a aula).
@@ -114,6 +118,7 @@ Cada subpasta de `cupcam/` tem seu próprio `__init__.py`.
 **Condições de parada — PARE e pergunte antes de:**
 - Usar dado individual de forma que possa prejudicar, punir ou pressionar alunos ou professores.
 - Persistir qualquer imagem além da miniatura de identificação do aluno já autorizada (ver Privacidade) — frames de vídeo e foto original em tamanho cheio continuam proibidos.
+- Persistir áudio além do necessário pra transcrever, ou expor transcrição a quem não é o professor.
 - Adicionar dependência fora da lista aprovada sem avisar.
 - Iniciar dashboard, app, IoT, nuvem ou qualquer item de escalabilidade futura.
 - Criar arquivos fora de `cupcam/`, `models/` ou `tools/`, apagar arquivos ou mudar estrutura de pastas.

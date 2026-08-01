@@ -101,3 +101,36 @@ def test_escrever_nao_deixa_arquivo_temporario(tmp_path):
     caminho = tmp_path / "modo.json"
     comando_modo.escrever_modo(modos.DESCANSO, str(caminho))
     assert not (tmp_path / "modo.json.tmp").exists()
+
+
+def test_ler_modo_pedido_sem_arquivo_devolve_none(tmp_path):
+    """None = "o professor nao pediu nada", diferente de "pediu Aula".
+
+    Sem essa distincao, a camera ligada em Descanso pela tela era jogada de
+    volta pra Aula no primeiro ciclo: Ligar apaga o arquivo de comando, e o
+    ler_modo() antigo lia essa ausencia como um pedido explicito de Aula.
+    """
+    assert comando_modo.ler_modo_pedido(str(tmp_path / "nao_existe.json")) is None
+
+
+def test_ler_modo_pedido_com_arquivo_devolve_o_modo(tmp_path):
+    caminho = str(tmp_path / "modo.json")
+    comando_modo.escrever_modo(modos.DESCANSO, caminho)
+
+    assert comando_modo.ler_modo_pedido(caminho) == modos.DESCANSO
+
+
+def test_ler_modo_pedido_com_arquivo_corrompido_devolve_none(tmp_path):
+    """Comando ilegivel nao pode virar troca de modo: no pior caso a captura
+    segue no modo em que ja estava."""
+    caminho = tmp_path / "modo.json"
+    caminho.write_text("{lixo", encoding="utf-8")
+
+    assert comando_modo.ler_modo_pedido(str(caminho)) is None
+
+
+def test_ler_modo_pedido_com_modo_desconhecido_devolve_none(tmp_path):
+    caminho = tmp_path / "modo.json"
+    caminho.write_text('{"modo": "inventado"}', encoding="utf-8")
+
+    assert comando_modo.ler_modo_pedido(str(caminho)) is None

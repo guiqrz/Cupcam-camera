@@ -32,3 +32,18 @@ skills-lock.json
 # Planos/specs de trabalho do assistente (superpowers) — doc de processo local,
 # nao faz parte do codigo entregue.
 docs/
+
+# Audio bruto da aula: temporario e sensivel, apagado quando a transcricao sai.
+# A barra inicial e' obrigatoria: sem ela a regra tambem casaria com o PACOTE
+# cupcam/audio/, escondendo o codigo-fonte do repositorio.
+/audio/
+comando_audio.json
+
+# Chave da API do Gemini e outros segredos. NUNCA versionar — o .env.example
+# do lado mostra quais variaveis existem, sem valor nenhum.
+.env
+
+# Modelo do Parakeet (~650 MB), baixado sozinho na primeira transcricao.
+# Os outros modelos em models/ SAO versionados de proposito (pra funcionar sem
+# internet numa apresentacao); este e' grande demais pro repositorio.
+/models/parakeet/

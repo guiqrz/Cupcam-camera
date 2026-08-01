@@ -581,3 +581,145 @@ def test_reconciliar_fecha_varias_orfas_de_uma_vez(banco_temporario):
     assert banco.reconciliar_sessoes_abertas() == [orfa_a, orfa_b]
     assert _encerrada_em(orfa_a) == "2026-07-20 08:45:00"
     assert _encerrada_em(orfa_b) == "2026-07-21 10:30:00"
+
+
+def test_gravar_transcricao_guarda_texto_e_trechos(banco_temporario):
+    turma_id = _criar_turma()
+    sessao_id = banco.iniciar_sessao(turma_id)
+
+    transcricao_id = banco.gravar_transcricao(
+        sessao_id,
+        texto="Hoje vamos falar de mitose.",
+        modelo="parakeet-tdt-0.6b-v3",
+        duracao_seg=120,
+        trechos=[
+            {"segundo_inicio": 0, "segundo_fim": 5, "texto": "Hoje vamos falar"},
+            {"segundo_inicio": 5, "segundo_fim": 9, "texto": "de mitose."},
+        ],
+    )
+
+    assert transcricao_id > 0
+    guardada = banco.buscar_transcricao_da_sessao(sessao_id)
+    assert guardada["texto"] == "Hoje vamos falar de mitose."
+    assert guardada["modelo"] == "parakeet-tdt-0.6b-v3"
+    assert guardada["duracao_seg"] == 120
+    # Os trechos com tempo existem pra feature R ("a turma travou quando voce
+    # explicava X") cruzar com o minuto do engajamento.
+    assert [t["texto"] for t in guardada["trechos"]] == ["Hoje vamos falar", "de mitose."]
+    assert guardada["trechos"][1]["segundo_inicio"] == 5
+
+
+def test_buscar_transcricao_de_sessao_sem_audio_devolve_none(banco_temporario):
+    turma_id = _criar_turma()
+    sessao_id = banco.iniciar_sessao(turma_id)
+
+    assert banco.buscar_transcricao_da_sessao(sessao_id) is None
+
+
+def test_gravar_transcricao_marca_expiracao_60_dias(banco_temporario):
+    """expira_em e' coluna de proposito: "por que isso ainda existe?" se responde
+    com um SELECT, em vez de depender de regra escondida no codigo."""
+    turma_id = _criar_turma()
+    sessao_id = banco.iniciar_sessao(turma_id)
+
+    banco.gravar_transcricao(
+        sessao_id, texto="oi", modelo="parakeet", duracao_seg=1, trechos=[]
+    )
+
+    guardada = banco.buscar_transcricao_da_sessao(sessao_id)
+    gerada = datetime.datetime.strptime(guardada["gerada_em"], "%Y-%m-%d %H:%M:%S")
+    expira = datetime.datetime.strptime(guardada["expira_em"], "%Y-%m-%d %H:%M:%S")
+    assert (expira - gerada).days == 60
+
+
+def test_apagar_transcricoes_expiradas_leva_os_trechos(banco_temporario):
+    turma_id = _criar_turma()
+    velha = banco.iniciar_sessao(turma_id)
+    nova = banco.iniciar_sessao(turma_id)
+
+    # Retencao negativa = expirou ontem. Evita esperar 60 dias no teste.
+    banco.gravar_transcricao(
+        velha, texto="antiga", modelo="parakeet", duracao_seg=1,
+        trechos=[{"segundo_inicio": 0, "segundo_fim": 1, "texto": "antiga"}],
+        dias_retencao=-1,
+    )
+    banco.gravar_transcricao(
+        nova, texto="recente", modelo="parakeet", duracao_seg=1, trechos=[]
+    )
+
+    assert banco.apagar_transcricoes_expiradas() == 1
+    assert banco.buscar_transcricao_da_sessao(velha) is None
+    assert banco.buscar_transcricao_da_sessao(nova) is not None
+    with banco.get_connection() as conn:
+        orfaos = conn.execute("SELECT COUNT(*) FROM transcricao_trechos").fetchone()[0]
+    assert orfaos == 0
+
+
+def test_iniciar_transcricao_nasce_em_transcrevendo(banco_temporario):
+    """A linha nasce ANTES de haver texto: e' isso que deixa a tela dizer
+    "transcrevendo" em vez de "esta aula nao teve audio"."""
+    turma_id = _criar_turma()
+    sessao_id = banco.iniciar_sessao(turma_id)
+
+    transcricao_id = banco.iniciar_transcricao(sessao_id)
+
+    assert transcricao_id > 0
+    guardada = banco.buscar_transcricao_da_sessao(sessao_id)
+    assert guardada["estado"] == banco.ESTADO_TRANSCREVENDO
+    assert guardada["texto"] == ""
+    assert guardada["erro"] is None
+
+
+def test_concluir_transcricao_preenche_texto_e_trechos(banco_temporario):
+    turma_id = _criar_turma()
+    sessao_id = banco.iniciar_sessao(turma_id)
+    transcricao_id = banco.iniciar_transcricao(sessao_id)
+
+    banco.concluir_transcricao(
+        transcricao_id,
+        texto="Hoje vimos mitose.",
+        modelo="parakeet",
+        duracao_seg=85,
+        trechos=[{"segundo_inicio": 0, "segundo_fim": 4, "texto": "Hoje vimos mitose."}],
+    )
+
+    guardada = banco.buscar_transcricao_da_sessao(sessao_id)
+    assert guardada["estado"] == banco.ESTADO_PRONTA
+    assert guardada["texto"] == "Hoje vimos mitose."
+    assert guardada["modelo"] == "parakeet"
+    assert guardada["duracao_seg"] == 85
+    assert len(guardada["trechos"]) == 1
+
+
+def test_falhar_transcricao_guarda_o_motivo(banco_temporario):
+    """O motivo e' lido pelo PROFESSOR na tela, horas depois, sem acesso ao log —
+    "nao foi possivel transcrever" sozinho nao diz se falta modelo ou disco."""
+    turma_id = _criar_turma()
+    sessao_id = banco.iniciar_sessao(turma_id)
+    transcricao_id = banco.iniciar_transcricao(sessao_id)
+
+    banco.falhar_transcricao(transcricao_id, "modelo nao carregou")
+
+    guardada = banco.buscar_transcricao_da_sessao(sessao_id)
+    assert guardada["estado"] == banco.ESTADO_FALHOU
+    assert "modelo nao carregou" in guardada["erro"]
+
+
+def test_migracao_marca_transcricoes_antigas_como_prontas(banco_temporario):
+    """Banco real ja tem transcricoes gravadas pelo codigo anterior. Elas SAO
+    prontas — nascer sem estado nao pode vira-las "falhou" na tela."""
+    turma_id = _criar_turma()
+    sessao_id = banco.iniciar_sessao(turma_id)
+    with banco.get_connection() as conn:
+        # Simula a linha do schema antigo: sem estado, sem erro.
+        conn.execute(
+            "INSERT INTO transcricoes "
+            "(sessao_id, texto, modelo, duracao_seg, gerada_em, expira_em, estado) "
+            "VALUES (?, 'texto antigo', 'parakeet', 10, "
+            "        datetime('now','localtime'), datetime('now','localtime','60 days'), 'pronta')",
+            (sessao_id,),
+        )
+
+    guardada = banco.buscar_transcricao_da_sessao(sessao_id)
+    assert guardada["estado"] == banco.ESTADO_PRONTA
+    assert guardada["texto"] == "texto antigo"

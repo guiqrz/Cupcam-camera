@@ -32,7 +32,10 @@ from cupcam.config import (
 from cupcam import modos
 from cupcam.gestao.turmas import DIAS_SEMANA
 from cupcam.persistencia.banco import (
+    ESTADO_FALHOU,
+    ESTADO_TRANSCREVENDO,
     buscar_engajamento_da_sessao,
+    buscar_transcricao_da_sessao,
     get_connection,
     listar_modos_da_sessao,
 )
@@ -41,6 +44,16 @@ from cupcam.persistencia.banco import (
 # usado em analytics/insights.py — duplicado de proposito: persistencia nao deve
 # importar de analytics (a dependencia entre camadas e' analytics -> persistencia).
 _FORMATO_TIMESTAMP = "%Y-%m-%d %H:%M:%S"
+
+# Quantas vezes a duracao do audio esperamos antes de considerar a transcricao
+# perdida. Medido em 30/07/2026: o Parakeet leva ~1/6 do tempo do audio, entao
+# 10x e' folga larga — uma maquina mais ocupada pode ser bem mais lenta, e
+# marcar como falha algo que ainda roda seria pior que esperar demais.
+FATOR_TIMEOUT_TRANSCRICAO = 10
+# Piso do prazo, em segundos. Cobre duracao_seg NULL (WAV ilegivel) e audios
+# curtos: sem ele, um audio de 3s daria 30s de prazo, e uma maquina lenta
+# carregando o modelo de 670 MB estouraria isso facil.
+TIMEOUT_MINIMO_TRANSCRICAO_SEG = 600
 
 
 def listar_turmas():
@@ -511,8 +524,14 @@ def montar_aulas_da_turma(turma_id):
     vem com engajamento_pct/status/resumo em None — o site mostra "sem dados";
     nao inventamos zero (zero significaria "turma 100% desatenta").
 
-    hora_inicio/hora_fim/materia vem da AULA que a sessao registrou, nao da turma
-    (que nao tem mais horario). Vem None numa sessao sem aula vinculada.
+    Dois pares de horario, de fontes diferentes:
+    - hora_inicio/hora_fim: o AGENDADO, da aula da grade que a sessao registrou.
+      None numa sessao sem aula vinculada (camera ligada na mao).
+    - hora_real_inicio/hora_real_fim: o que de fato aconteceu, de
+      sessoes.iniciada_em/encerrada_em. O inicio sempre existe; o fim e' None
+      enquanto a aula esta em andamento.
+
+    materia tambem vem da aula, e e' None pelo mesmo motivo do par agendado.
     """
     turma = _buscar_turma(turma_id)
     if turma is None:
@@ -531,6 +550,7 @@ def montar_aulas_da_turma(turma_id):
             )
 
         inicio = _para_datetime(sessao["iniciada_em"])
+        fim = _para_datetime(sessao["encerrada_em"]) if sessao["encerrada_em"] else None
         aulas.append(
             {
                 "sessao_id": sessao["id"],
@@ -540,6 +560,13 @@ def montar_aulas_da_turma(turma_id):
                 "dia_semana": DIAS_SEMANA[int(inicio.strftime("%w"))],
                 "hora_inicio": sessao["hora_inicio"],
                 "hora_fim": sessao["hora_fim"],
+                # Horario REAL da captura, sempre disponivel (a sessao existe no
+                # banco com iniciada_em). Diferente do par acima, que e' o
+                # AGENDADO da grade e vem None na sessao ligada na mao. Fim None
+                # enquanto a aula roda: inventar um horario de termino faria o
+                # card afirmar que ela acabou.
+                "hora_real_inicio": inicio.strftime("%H:%M"),
+                "hora_real_fim": fim.strftime("%H:%M") if fim else None,
                 "materia": sessao["materia_nome"],
                 "engajamento_pct": engajamento_pct,
                 "status": _status_engajamento(engajamento_pct),
@@ -851,3 +878,64 @@ def buscar_thumb_do_aluno(ra):
     if linha is None:
         return None
     return linha["foto_thumb"]
+
+
+def montar_transcricao_da_sessao(sessao_id):
+    """Transcricao da aula com turma/materia/data, ou None se nao houver.
+
+    Junta a identificacao da aula porque o chat precisa dela no prompt: "de que
+    aula estamos falando" muda a resposta. None cobre os dois casos — sessao
+    inexistente e sessao sem audio — e o site trata os dois igual: nao ha
+    transcricao pra mostrar.
+    """
+    sessao = _buscar_sessao_com_turma(sessao_id)
+    if sessao is None:
+        return None
+
+    transcricao = buscar_transcricao_da_sessao(sessao_id)
+    if transcricao is None:
+        return None
+
+    estado, erro = _estado_efetivo(transcricao)
+
+    return {
+        "sessao_id": sessao_id,
+        "turma": sessao["turma_nome"],
+        "materia": sessao["materia_nome"],
+        "data": sessao["iniciada_em"],
+        "texto": transcricao["texto"],
+        "modelo": transcricao["modelo"],
+        "duracao_seg": transcricao["duracao_seg"],
+        "gerada_em": transcricao["gerada_em"],
+        "expira_em": transcricao["expira_em"],
+        "estado": estado,
+        "erro": erro,
+        "trechos": transcricao["trechos"],
+    }
+
+
+def _estado_efetivo(transcricao):
+    """Estado da transcricao, tratando a que ficou presa em 'transcrevendo'.
+
+    Devolve (estado, erro). O timeout e' DERIVADO aqui, nao gravado no banco: um
+    processo lento que termine depois ainda consegue gravar seu resultado, em vez
+    de encontrar a propria linha ja marcada como falha.
+    """
+    if transcricao["estado"] != ESTADO_TRANSCREVENDO:
+        return transcricao["estado"], transcricao["erro"]
+
+    prazo = max(
+        (transcricao["duracao_seg"] or 0) * FATOR_TIMEOUT_TRANSCRICAO,
+        TIMEOUT_MINIMO_TRANSCRICAO_SEG,
+    )
+    # gerada_em vem cru do banco: um texto corrompido/ilegivel nao pode derrubar
+    # a leitura inteira do relatorio. Melhor deixar o estado como esta do que
+    # inventar uma falha por causa de um timestamp que nao parseou.
+    try:
+        inicio = _para_datetime(transcricao["gerada_em"])
+    except (ValueError, TypeError):
+        return transcricao["estado"], transcricao["erro"]
+
+    if (datetime.datetime.now() - inicio).total_seconds() > prazo:
+        return ESTADO_FALHOU, "a transcricao nao terminou (processo interrompido)"
+    return transcricao["estado"], transcricao["erro"]

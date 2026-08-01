@@ -202,10 +202,20 @@ Cupcam/
 │   ├── persistencia/banco.py          ← schema SQLite (turmas, alunos, faces, sessões, chamada, engajamento, insights) + funções de acesso
 │   ├── reconhecimento/reconhecedor.py ← classe Reconhecedor (identifica aluno por similaridade de embedding facial; roster atualizável em runtime)
 │   ├── comunicacao/mqtt.py            ← classe CupcamMQTT (publica no Mosquitto local; degrada graciosamente se o broker estiver ausente)
-│   └── gestao/                        (Fase 7 — lógica pura de cadastro/gestão, sem input()/print())
-│       ├── turmas.py                  ← cadastrar_turma()
-│       ├── alunos.py                  ← gerar_embedding(), cadastrar_aluno(), mudar_turma(), deletar_aluno()
-│       └── entrada.py                 ← processar_entrada() — varre a pasta entrada/ e aplica os pedidos sozinho
+│   ├── gestao/                        (Fase 7 — lógica pura de cadastro/gestão, sem input()/print())
+│   │   ├── turmas.py                  ← cadastrar_turma()
+│   │   ├── alunos.py                  ← gerar_embedding(), cadastrar_aluno(), mudar_turma(), deletar_aluno()
+│   │   └── entrada.py                 ← processar_entrada() — varre a pasta entrada/ e aplica os pedidos sozinho
+│   ├── audio/                         (assistente do professor — grava e transcreve, sem saber que IA existe)
+│   │   ├── comando_audio.py           ← canal API ↔ captura pra ligar/desligar o microfone (padrão seguro: desligado)
+│   │   ├── gravacao.py                ← GravadorDeAudio — WAV 16 kHz mono, backend injetável (teste roda sem microfone)
+│   │   ├── transcricao.py             ← interface trocável `transcrever()` (padrão Parakeet, escolhido por `CUPCAM_MODELO_ASR`)
+│   │   ├── parakeet_runtime.py        ← roda o Parakeet TDT 0.6B v3 (int8) via onnx-asr; agrupa os tempos por token em trechos
+│   │   ├── pos_sessao.py              ← transcreve → grava no banco → apaga o WAV; falha preserva o áudio pra nova tentativa
+│   │   └── transcrever_sessao.py      ← entrada do subprocess: `py -m cupcam.audio.transcrever_sessao <sessao_id> <wav>`
+│   └── ia/                            (chat sobre a aula — a única parte que fala com serviço externo)
+│       ├── prompt.py                  ← montar_prompt_da_aula() — função pura, testável sem rede nem chave
+│       └── chat.py                    ← cliente do Gemini; chave só do ambiente, nunca de config.py
 │
 ├── tools/                          (conveniências manuais, nunca importado por cupcam/)
 │   ├── collect_data.py                ← coleta dados de treino (landmarks rotulados → CSV)
@@ -249,6 +259,9 @@ Quando um colega clona o repositório, alguns arquivos e pastas **não vêm junt
 | `reinicios_automaticos.log` | Log do loop de reinício automático (Fase 6/7) | Nada — só existe se você usar `iniciar_automatico.bat` em vez do `iniciar.bat` normal |
 | `entrada/` | Fila de cadastro/gestão automático, com suas 6 subpastas (Fase 7) | Nada — a pasta inteira é criada sozinha na primeira verificação de `cupcam.main` (a cada 10s) |
 | `fotos_teste/*` (exceto `.gitkeep`) | Fotos reais usadas pra testar cadastro facial | Coloque suas próprias fotos aqui se for testar `tools/cadastrar_aluno.py` ou a automação de aluno via `entrada/cadastrar_aluno/` — nunca serão commitadas (regra de privacidade do projeto) |
+| `audio/` | WAV da aula em andamento; apagado assim que a transcrição sai (hoje, com a retenção temporária, depois de 5 dias) | Nada — criada sozinha quando o professor liga o microfone. Áudio bruto **nunca** vai pro repositório |
+| `comando_audio.json` | Canal API → captura pra ligar/desligar o microfone | Nada — criado e apagado sozinho; cada "Ligar" da câmera começa sem ele |
+| `.env` | Segredos locais (`GEMINI_API_KEY`) | Copie o `.env.example` pra `.env` e preencha, **só se** for usar o chat. Nunca é commitado |
 | `__pycache__/`, `*.pyc`, `.pytest_cache/` | Cache do Python/pytest | Nada — sempre regenerado sozinho, pode ignorar completamente |
 | `Thumbs.db`, `desktop.ini` | Arquivos de sistema do Windows Explorer | Nada — irrelevantes pro projeto |
 | `.claude/settings.local.json`, `.claude/skills/`, `skills-lock.json` | Configuração pessoal de quem usa o Claude Code (assistente de IA usado no desenvolvimento deste projeto) | Nada — não é parte do CUPCAM; ignore completamente se você não usar Claude Code |
@@ -549,6 +562,157 @@ O site aponta o `fetch()` pra URL que o cloudflared imprimir. Fechou o túnel, a
 
 Testada em `tests/test_api.py` (TestClient, sem servidor) e ao vivo com o banco real. Dependências: `fastapi`, `uvicorn` (+ `httpx2` pros testes), aprovadas em 17/07/2026.
 
+## 🎙️ Áudio e assistente do professor
+
+Grava o áudio da aula, transcreve **local** depois que a sessão encerra, e deixa o professor conversar com a transcrição daquela aula. É a fundação: 7 das 9 features do assistente (resumo, "onde eu parei nesta turma?", diário de classe, "a turma travou quando você explicava X") nascem daqui.
+
+### O contrato de privacidade, em 5 linhas
+
+Isto não é detalhe de implementação — é o motivo de a feature ter sido aceita.
+
+| Regra | Como é garantida no código |
+|---|---|
+| 🔇 **Desligado por padrão** | `AUDIO_ATIVO = False` em `config.py`. Gravar uma sala com menores nunca pode acontecer por descuido de configuração |
+| 👁️ **O professor vê que está gravando** | `audio_ativo` no `estado_camera.json` e no `GET /camera/audio` — sem aviso visível seria gravação silenciosa |
+| 🗑️ **O áudio morre cedo** | O WAV é apagado assim que a transcrição sai. Mesmo princípio que o projeto já aplica à foto original do aluno. ⏳ **Exceção temporária até o lançamento:** hoje ele fica guardado por 5 dias pra você ouvir a aula na tela de relatório — ver abaixo |
+| ⏳ **A transcrição expira em 60 dias** | `transcricoes.expira_em` é **coluna**, não regra escondida: "por que isso ainda existe?" se responde com um `SELECT`. A limpeza roda no início da sessão seguinte |
+| 🧑‍🏫 **É do professor, não da direção** | Nenhuma tela de coordenação consome `/sessoes/{id}/transcricao`. Transcrição de fala é exatamente o dado que uma direção usaria pra avaliar desempenho docente — e isso o `CLAUDE.md` proíbe |
+
+Nenhuma tabela de áudio guarda RA ou nome de aluno.
+
+### Como ligar a gravação
+
+Pelo app (recomendado — é o caminho que o professor usa):
+
+```bash
+# liga o microfone com a câmera já rodando
+curl -X POST http://localhost:8000/camera/audio -H "X-API-Key: SUA_CHAVE" -H "Content-Type: application/json" -d "{\"ativo\": true}"
+
+# confere o estado
+curl http://localhost:8000/camera/audio -H "X-API-Key: SUA_CHAVE"
+```
+
+A troca leva alguns segundos pra valer: o `main` lê o comando uma vez por ciclo de agregação, não a cada frame. Cada "Ligar" da câmera começa com o microfone **desligado** — um comando esquecido de ontem não faz a aula de hoje gravar.
+
+Pra ligar sempre, sem passar pelo app: `CUPCAM_AUDIO_ATIVO=1` no `.env`.
+
+Também dá pra marcar o microfone **antes** de ligar a câmera, na própria tela de
+Câmera, abaixo dos modos. Em **Configurações → Privacidade** existe "Sempre
+iniciar a câmera gravando áudio", que define como esse controle já vem marcado —
+mas o professor sempre vê o estado antes de clicar Ligar.
+
+Essa preferência vive no navegador e **não afeta a câmera automática** (que sobe
+por horário, sem ninguém na tela): para essa, vale `CUPCAM_AUDIO_ATIVO` no `.env`.
+
+### O que acontece quando a aula termina
+
+```
+sessão encerra
+  ↓
+WAV fechado (16 kHz mono, pasta audio/, gitignorada)
+  ↓
+subprocess separado: py -m cupcam.audio.transcrever_sessao <sessao_id> <wav>
+  ↓
+transcreve → grava em transcricoes + transcricao_trechos → APAGA o WAV
+```
+
+**Processo separado, e depois da aula, de propósito.** O modelo de ASR carrega centenas de MB e a máquina tem 7,7 GB com YOLO + MediaPipe + insightface já dentro. Transcrever durante a aula roubaria memória da captura — e a chamada, que já está em produção, não pode regredir por causa de feature nova. Falha no áudio **nunca** derruba a captura (mesmo padrão de `_registrar_modo_seguro`).
+
+Se a transcrição falhar, o WAV **fica no lugar** pra tentar de novo. Só some no sucesso, ou quando o áudio não tinha fala nenhuma.
+
+### ⏳ Ouvir o áudio da aula (temporário, sai antes do lançamento)
+
+Hoje o WAV **fica guardado por 5 dias** depois de transcrito, e um player aparece no relatório da aula pra você ouvir e conferir contra o texto. É um apoio pra fase de calibração do microfone e do modelo — **não é o comportamento definitivo**.
+
+| | |
+|---|---|
+| Quanto tempo | `CUPCAM_RETENCAO_AUDIO_DIAS` no `.env`, padrão `5` |
+| Desligar | Ponha `0`: o áudio volta a sumir assim que a transcrição sai |
+| Quando some | Vencido o prazo, a varredura de órfãos leva o arquivo sozinha, no início da sessão seguinte |
+
+Isso é **prazo**, não guarda pra sempre — diferente de `CUPCAM_MANTER_AUDIO=1`, que preserva o WAV indefinidamente e desliga a varredura inteira. Aquela flag continua existindo pro caso de você querer escutar `audio/sessao-N.wav` direto no disco, e continua **desligada por padrão**: ligar em produção significa acumular áudio de sala com menores sem prazo nenhum.
+
+Quando o recurso sair, a regra permanente do projeto volta a valer sem exceção: o áudio é apagado assim que a transcrição sai, mesmo princípio da foto original do aluno.
+
+### Onde ver a transcrição
+
+No relatório da aula (`/relatorios/sessao/{id}`), seção "Transcrição da aula".
+Quatro estados possíveis:
+
+| Estado | O que significa |
+|---|---|
+| Sem áudio | A aula não gravou. Normal — o microfone é opt-in |
+| Transcrevendo | Rodando agora; a tela atualiza sozinha a cada 10s |
+| Falhou | Mostra o motivo e o botão **Tentar de novo** |
+| Pronta | O texto, com modelo, duração e a data de expiração |
+
+O botão "Tentar de novo" aparece sempre que a transcrição falhou. Quando o áudio
+já foi descartado (aula sem fala reconhecida), a tentativa devolve erro — não há
+o que reprocessar. Uma transcrição interrompida (queda de energia) é considerada
+falha depois de 10× a duração do áudio, e vira reprocessável.
+
+### Instalando o transcritor
+
+```bash
+py -m pip install "onnx-asr[cpu,hub]"
+```
+
+Pura Python, sem PyTorch nem NeMo — reusa o `onnxruntime` que o projeto já tem por causa do `insightface`.
+
+O modelo (**670 MB**, int8) baixa sozinho na primeira transcrição, pra `models/parakeet/` (gitignorada — os outros modelos continuam versionados de propósito).
+
+> **Se o download travar:** o transporte novo do Hugging Face (`hf_xet`) pendura a conexão em algumas redes — aconteceu aqui em 30/07. Rode com `HF_HUB_DISABLE_XET=1` que ele volta pro HTTP comum, mais lento e estável. O progresso é preservado entre tentativas.
+
+Usamos a variante **int8** e não a fp32: são 670 MB contra **2,55 GB**, e a máquina tem 7,7 GB de RAM com YOLO + MediaPipe + insightface já carregados. Se um dia a precisão não bastar, `QUANTIZACAO = None` em `parakeet_runtime.py` volta pra fp32.
+
+### Chave do Gemini (só pro chat)
+
+```bash
+copy .env.example .env
+# preencha GEMINI_API_KEY — pegue em https://aistudio.google.com/apikey
+```
+
+Sem chave, o resto do sistema funciona igual: só o chat responde **HTTP 503 "não configurado"**. Nunca ponha a chave no `config.py` — só no `.env`, que é gitignorado.
+
+Modelo usado: **`gemini-3.5-flash-lite`** (free tier, 1M tokens de contexto). ID versionado de propósito — a família Flash-Lite **não tem** alias `-latest` na API (conferido em 30/07/2026); um alias inventado passa em todo teste com duble e só quebra na primeira chamada real.
+
+### Rotas
+
+| Rota | O que faz |
+|---|---|
+| `GET /camera/audio` | Se o microfone está ligado (alimenta o aviso "gravando" na tela) |
+| `POST /camera/audio` | Liga/desliga a gravação, com a câmera rodando |
+| `GET /sessoes/{id}/transcricao` | Transcrição da aula + turma/matéria/data + trechos com tempo. 404 se a aula não teve áudio |
+| `POST /sessoes/{id}/chat` | Pergunta sobre aquela aula. 404 sem transcrição, 503 sem chave, 502 se a API do Gemini falhar |
+
+O chat é sobre **uma aula**, não sobre o histórico: uma aula cabe inteira no prompt (~9 mil tokens), enquanto "com base nas últimas 3 aulas" exigiria busca semântica e seria impossível de testar antes de haver histórico gravado.
+
+Os **trechos com timestamp** são gravados desde já mesmo sem nada consumi-los ainda: são eles que vão permitir cruzar "o que estava sendo dito" com a queda de atenção daquele minuto. Sem gravar agora, essa feature exigiria re-transcrever — e o áudio já foi apagado.
+
+### ✅ Validado ao vivo em 30/07/2026
+
+Gravação e transcrição rodaram de ponta a ponta com áudio real: botão na tela → captura → WAV → subprocess → texto.
+
+| Medida | Resultado |
+|---|---|
+| Gravação | 75s, 16 kHz mono 16 bits, piso de ruído **zero** |
+| Transcrição | **~12s para 75s de áudio** (≈6× mais rápido que tempo real) |
+| Aula de 50 min | ~8 min de transcrição, rodando **depois** da aula |
+| Acentuação | correta (`ç`, `ã`, `õ`, `é`) |
+| Trechos | 16, cortados nas pausas |
+
+O texto saiu legível e utilizável. Frases longas e naturais saem bem; palavras curtas e soltas erram mais ("Teste" virou "Tested"). Isso é comportamento normal de ASR, não defeito da configuração.
+
+**Roda em CPU.** A máquina tem uma RTX 3050 6 GB, mas o `onnxruntime` instalado é a build CPU-only. Migrar exigiria trocar pelo `onnxruntime-gpu` — o mesmo pacote que o `insightface` usa pra chamada facial em produção. Decisão adiada: 6× tempo real já basta pra algo que roda depois da aula.
+
+### ⚠️ A pendência que continua aberta
+
+**O teste de microfone na sala real não foi feito.** Gravar ~10 min na sala, do lugar da câmera, com o professor andando e escrevendo na lousa. **É isso que decide se as features B, C, D, E, I, R e U são viáveis** — é no microfone que projetos assim morrem, não no modelo.
+
+O teste de 30/07 foi a ~1 m, em sala quieta: prova que a pilha funciona, **não** que funciona a 4 m com turma fazendo barulho. O embutido do Acer Nitro V15 captou fala limpa a 1 m. Se não servir na sala: lapela (~R$ 50), e só `cupcam/audio/gravacao.py` muda.
+
+**Por que Parakeet e não Whisper:** o motivo decisivo não é velocidade, é o **silêncio**. O Whisper inventa frases em trechos sem fala; numa aula com prova, exercício e pausa isso encheria o resumo de coisa que ninguém disse. O Parakeet é transducer/CTC — emite vazio. (Não afirmamos que ele é mais preciso em português: os números comparativos que existem são WER em inglês.) O modelo é trocável por `CUPCAM_MODELO_ASR`, justamente pra comparar os dois com o áudio da sala real.
+
 ## Critérios de aceitação
 
 Checklist verificado em 03/07/2026 e revisado em 06/07/2026, com base no escopo descrito neste README e nas regras de privacidade do projeto.
@@ -615,4 +779,6 @@ Nenhum destes itens bloqueia o funcionamento atual do sistema — são testes/va
 - [ ] **Validação com a câmera definitiva** (Logitech C920S) — todo o desenvolvimento e teste ao vivo até aqui usou a webcam do notebook Acer 2013. Quando a C920S chegar, revisitar com teste de FPS real: `RESOLUCAO_PROCESSAMENTO` e `FPS_ALVO` em `config.py`, e o `det_size=(320, 320)` do `Reconhecedor` (reduzido em 11/07 pela performance — com alunos longe da câmera o recorte da pessoa fica pequeno e pode precisar voltar pra 640). Inclui o **teste multi-pessoa real** (o roteiro da seção "Como testar com 4 alunos" com gente de verdade — fotos na tela se mostraram pequenas demais pro YOLO valer como simulação) e uma **recalibração do limiar facial** se as similaridades mudarem com a nova qualidade de imagem.
 - [ ] **Rodada de coleta de dados de comportamento mais variada** (Fase 2) — dataset atual veio de uma única sessão longa; múltiplas sessões/condições (ângulo, distância, iluminação) melhorariam a generalização.
 - [ ] **Fase 7 opção 2** (API formal de integração com o site, outro repositório) — decisão futura, deliberadamente adiada até o projeto avançar mais.
+- [ ] **Teste de microfone na sala real** (bloqueia o assistente do professor) — ver "🎙️ Áudio e assistente" acima. É o que decide se as features derivadas da transcrição são viáveis.
+- [x] ~~**`cupcam/audio/parakeet_runtime.py`**~~ — feito e validado ao vivo em 30/07/2026 (ver "🎙️ Áudio e assistente"). Transcreve português com acentuação correta, ~6× mais rápido que tempo real em CPU.
 - [ ] **Checklist de produção** (quando for pra escola de verdade): desligar `MOSTRAR_DEBUG` (o painel é ferramenta de acompanhamento/teste, tem custo de CPU), cadastrar a grade horária real (a turma de teste `32TB - Teste` teve o horário estendido até 23:59 só pro dia do teste de 11/07) e cadastrar turmas/alunos reais.

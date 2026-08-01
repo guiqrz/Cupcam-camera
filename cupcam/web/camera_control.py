@@ -38,6 +38,7 @@ import time
 
 from cupcam.config import CAMERA_PID_PATH, ESTADO_CAMERA_PATH
 from cupcam.persistencia.banco import reconciliar_sessoes_abertas
+from cupcam.audio.comando_audio import limpar_comando_audio
 from cupcam.web.comando_modo import limpar_modo
 
 if sys.platform == "win32":
@@ -145,7 +146,7 @@ def _esperar_morte(pid, timeout):
     return not _pid_vivo(pid)
 
 
-def ligar(turma_id=None, modo=None):
+def ligar(turma_id=None, modo=None, audio=None):
     """Dispara cupcam.main como processo filho desacoplado. Recusa se ja rodando.
 
     turma_id (opcional): turma escolhida a mao na tela de Camera. Passada ao
@@ -154,6 +155,9 @@ def ligar(turma_id=None, modo=None):
 
     modo (opcional): modo inicial da captura (ver cupcam/modos.py), tambem
     escolhido a mao antes de ligar. None = o main sobe no padrao (Aula).
+
+    audio (opcional): True se o professor marcou o microfone antes de ligar.
+    None/False = a captura sobe sem gravar audio.
     """
     if _camera_ativa():
         raise CameraJaRodando("uma camera ja esta em execucao")
@@ -162,6 +166,10 @@ def ligar(turma_id=None, modo=None):
     # anterior nao pode calar o engajamento da proxima aula. O modo inicial
     # escolhido a mao vai por ambiente, nao por este arquivo.
     limpar_modo()
+    # O mesmo pro microfone, com um motivo mais forte: um comando esquecido de
+    # ontem faria a aula de hoje gravar audio sem ninguem ter pedido. Toda
+    # captura comeca com o microfone DESLIGADO.
+    limpar_comando_audio()
 
     # Daqui pra baixo nao ha camera em execucao, entao NENHUMA sessao aberta no
     # banco pode estar legitimamente em andamento: o que sobrou e' orfao de um
@@ -179,6 +187,10 @@ def ligar(turma_id=None, modo=None):
         ambiente["CUPCAM_TURMA_ID"] = str(turma_id)
     if modo is not None:
         ambiente["CUPCAM_MODO_INICIAL"] = str(modo)
+    if audio:
+        # So' quando True: sem a var, o main cai no padrao (desligado). Passar
+        # "0" seria equivalente, mas a ausencia deixa o padrao explicito.
+        ambiente["CUPCAM_AUDIO_INICIAL"] = "1"
     # CREATE_NEW_PROCESS_GROUP: necessario pra depois enviar CTRL_BREAK_EVENT so'
     # a este processo. DETACHED nao — queremos que ele sobreviva se a API cair,
     # o que ja acontece por ser um processo separado sem esperar por ele.
@@ -201,6 +213,7 @@ def desligar():
     if pid is None or not _pid_vivo(pid):
         _limpar_pid()
         limpar_modo()
+        limpar_comando_audio()
         return {"parado": False}
     os.kill(pid, signal.CTRL_BREAK_EVENT)
     if not _esperar_morte(pid, _TIMEOUT_PARADA_SEGUNDOS):
@@ -226,6 +239,7 @@ def desligar():
     # Sem camera rodando o comando nao tem quem o leia: deixa-lo pendurado so'
     # criaria um arquivo enganoso ate' o proximo Ligar.
     limpar_modo()
+    limpar_comando_audio()
     return {"parado": True}
 
 

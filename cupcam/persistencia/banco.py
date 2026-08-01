@@ -98,6 +98,44 @@ CREATE TABLE IF NOT EXISTS sessao_modos (
     iniciado_em  TEXT NOT NULL,
     encerrado_em TEXT
 );
+
+-- Transcricao da fala do PROFESSOR numa sessao (ver docs/superpowers/specs/
+-- 2026-07-29-audio-transcricao-e-chat-design.md). Nao guarda RA nem nome de
+-- aluno: nada individual entra aqui.
+--
+-- `expira_em` e' coluna e nao regra escondida no codigo pra "por que isso ainda
+-- existe?" se responder com um SELECT. Retencao decidida pelo usuario: 60 dias.
+-- Passado o prazo fica so' o que o professor revisou (resumo, conteudo dado),
+-- nunca o texto cru — texto cru guardado pra sempre e' o que viabilizaria usar
+-- isto pra avaliar desempenho docente, o que o CLAUDE.md proibe.
+CREATE TABLE IF NOT EXISTS transcricoes (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    sessao_id    INTEGER NOT NULL REFERENCES sessoes(id),
+    texto        TEXT NOT NULL,
+    modelo       TEXT NOT NULL,
+    duracao_seg  INTEGER,
+    gerada_em    TEXT NOT NULL,
+    expira_em    TEXT NOT NULL,
+    -- 'transcrevendo' | 'pronta' | 'falhou'. A linha nasce em 'transcrevendo'
+    -- pra tela distinguir "processando" de "esta aula nao teve audio" — antes,
+    -- a ausencia da linha significava os dois.
+    estado       TEXT NOT NULL DEFAULT 'pronta',
+    -- Motivo da falha, lido pelo professor na tela horas depois. NULL quando
+    -- nao houve falha.
+    erro         TEXT
+);
+
+-- Trechos com tempo. Existem desde a primeira versao mesmo sem consumidor: sao
+-- eles que vao permitir dizer "a turma travou quando voce explicava mitose",
+-- cruzando segundo_inicio com o minuto do engajamento. Sem gravar agora, a
+-- feature depois exigiria re-transcrever — e o audio ja foi apagado.
+CREATE TABLE IF NOT EXISTS transcricao_trechos (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    transcricao_id  INTEGER NOT NULL REFERENCES transcricoes(id),
+    segundo_inicio  INTEGER NOT NULL,
+    segundo_fim     INTEGER NOT NULL,
+    texto           TEXT NOT NULL
+);
 """
 
 
@@ -163,6 +201,23 @@ def _migrar_coluna_cor_materia(conn):
     colunas = {r["name"] for r in conn.execute("PRAGMA table_info(materias)").fetchall()}
     if "cor" not in colunas:
         conn.execute("ALTER TABLE materias ADD COLUMN cor TEXT")
+
+
+def _migrar_colunas_transcricao(conn):
+    """Adiciona transcricoes.estado e transcricoes.erro num banco que nao as tenha.
+
+    Mesma tecnica das outras migracoes: PRAGMA antes, porque o SQLite nao tem
+    'ADD COLUMN IF NOT EXISTS'.
+
+    O default 'pronta' e' o valor CERTO pras linhas antigas: elas foram gravadas
+    pelo codigo que so' inseria no sucesso, entao sao transcricoes concluidas.
+    Nascer sem estado as faria aparecer como falha na tela.
+    """
+    colunas = {r["name"] for r in conn.execute("PRAGMA table_info(transcricoes)").fetchall()}
+    if "estado" not in colunas:
+        conn.execute("ALTER TABLE transcricoes ADD COLUMN estado TEXT NOT NULL DEFAULT 'pronta'")
+    if "erro" not in colunas:
+        conn.execute("ALTER TABLE transcricoes ADD COLUMN erro TEXT")
 
 
 # Normaliza 'H:MM' -> 'HH:MM' em SQL puro, pra migracao copiar horario antigo ja'
@@ -283,6 +338,7 @@ def inicializar_banco():
         _migrar_coluna_aula_id(conn)
         _migrar_coluna_cor_materia(conn)
         _migrar_turma_aula(conn)
+        _migrar_colunas_transcricao(conn)
 
 
 def buscar_aula_atual(sala_id):
@@ -615,3 +671,166 @@ def buscar_engajamento_da_sessao(sala_id, inicio, fim):
             """,
             (sala_id, inicio, fim),
         ).fetchall()
+
+
+def gravar_transcricao(sessao_id, texto, modelo, duracao_seg, trechos, dias_retencao=60):
+    """Grava a transcricao da sessao e seus trechos. Devolve o id criado.
+
+    `trechos`: lista de dicts {segundo_inicio, segundo_fim, texto}. Lista vazia e'
+    valida (audio sem fala reconhecida).
+
+    `dias_retencao` e' parametro em vez de constante fixa pra o teste poder criar
+    uma transcricao ja expirada sem esperar 60 dias.
+
+    NOTA: isto e' um atalho de TESTE (insere ja pronta, num INSERT so'). O
+    caminho de PRODUCAO agora e' iniciar_transcricao + concluir_transcricao,
+    que separa a criacao da linha (antes de transcrever) da conclusao — o que
+    da' estado 'transcrevendo' enquanto roda. Esta funcao nao grava `estado`
+    de proposito: a coluna tem DEFAULT 'pronta', que e' o valor certo pra uma
+    transcricao que ja nasce concluida.
+    """
+    with get_connection() as conn:
+        cursor = conn.execute(
+            "INSERT INTO transcricoes "
+            "(sessao_id, texto, modelo, duracao_seg, gerada_em, expira_em) "
+            "VALUES (?, ?, ?, ?, datetime('now', 'localtime'), "
+            "        datetime('now', 'localtime', ?))",
+            (sessao_id, texto, modelo, duracao_seg, f"{dias_retencao} days"),
+        )
+        transcricao_id = cursor.lastrowid
+        conn.executemany(
+            "INSERT INTO transcricao_trechos "
+            "(transcricao_id, segundo_inicio, segundo_fim, texto) VALUES (?, ?, ?, ?)",
+            [
+                (transcricao_id, t["segundo_inicio"], t["segundo_fim"], t["texto"])
+                for t in trechos
+            ],
+        )
+        return transcricao_id
+
+
+def buscar_transcricao_da_sessao(sessao_id):
+    """Transcricao da sessao com seus trechos, ou None se a aula nao tem audio.
+
+    None e' resultado normal: gravar audio e' opcional e desligado por padrao.
+    """
+    with get_connection() as conn:
+        linha = conn.execute(
+            "SELECT id, texto, modelo, duracao_seg, gerada_em, expira_em, estado, erro "
+            "FROM transcricoes WHERE sessao_id = ? ORDER BY id DESC LIMIT 1",
+            (sessao_id,),
+        ).fetchone()
+        if linha is None:
+            return None
+
+        trechos = conn.execute(
+            "SELECT segundo_inicio, segundo_fim, texto FROM transcricao_trechos "
+            "WHERE transcricao_id = ? ORDER BY segundo_inicio, id",
+            (linha["id"],),
+        ).fetchall()
+
+    resultado = dict(linha)
+    resultado["trechos"] = [dict(t) for t in trechos]
+    return resultado
+
+
+def apagar_transcricoes_expiradas():
+    """Apaga transcricoes que passaram do prazo, com seus trechos. Devolve quantas.
+
+    Chamada no inicio da sessao seguinte: o sistema ja passa por ali, entao a
+    limpeza nao precisa de cron nem de processo extra.
+    """
+    with get_connection() as conn:
+        expiradas = [
+            linha["id"]
+            for linha in conn.execute(
+                "SELECT id FROM transcricoes WHERE expira_em <= datetime('now', 'localtime')"
+            )
+        ]
+        if not expiradas:
+            return 0
+
+        marcadores = ",".join("?" for _ in expiradas)
+        # Trechos primeiro: a FK aponta pra transcricoes, e o projeto liga
+        # PRAGMA foreign_keys em get_connection.
+        conn.execute(
+            f"DELETE FROM transcricao_trechos WHERE transcricao_id IN ({marcadores})",
+            expiradas,
+        )
+        conn.execute(f"DELETE FROM transcricoes WHERE id IN ({marcadores})", expiradas)
+        return len(expiradas)
+
+
+# Estados de uma transcricao. Constantes em vez de string solta pra um erro de
+# digitacao virar AttributeError na hora, e nao um estado que a tela nao entende.
+ESTADO_TRANSCREVENDO = "transcrevendo"
+ESTADO_PRONTA = "pronta"
+ESTADO_FALHOU = "falhou"
+
+
+def iniciar_transcricao(sessao_id, duracao_seg=None, dias_retencao=60):
+    """Cria a linha da transcricao ANTES de transcrever. Devolve o id.
+
+    Nasce com texto vazio e modelo vazio de proposito: o que importa neste
+    momento e' existir, pra tela poder dizer "transcrevendo" em vez de "esta
+    aula nao teve audio" — que eram indistinguiveis quando a linha so' nascia no
+    sucesso.
+
+    `duracao_seg` chega JA AQUI (nao so' no concluir) porque e' o unico estado em
+    que o prazo de timeout de `_estado_efetivo` a consulta: enquanto ela nascia
+    NULL, `duracao * FATOR_TIMEOUT_TRANSCRICAO` dava sempre zero e toda
+    transcricao caia no piso de 600s. Uma aula de 90 min, que deveria ter 15h de
+    folga, era exibida como "falhou" apos 10 min — e o "tentar de novo" da tela
+    disparava um segundo processo em cima do mesmo WAV.
+
+    Continua aceitando None: `_duracao_do_wav` devolve None num WAV ilegivel, e
+    nesse caso o piso de 600s e' justamente a rede de seguranca.
+
+    `expira_em` ja e' calculado aqui: o prazo conta do momento em que o audio
+    foi capturado, nao de quando o modelo terminou.
+    """
+    with get_connection() as conn:
+        cursor = conn.execute(
+            "INSERT INTO transcricoes "
+            "(sessao_id, texto, modelo, duracao_seg, gerada_em, expira_em, estado) "
+            "VALUES (?, '', '', ?, datetime('now', 'localtime'), "
+            "        datetime('now', 'localtime', ?), ?)",
+            (sessao_id, duracao_seg, f"{dias_retencao} days", ESTADO_TRANSCREVENDO),
+        )
+        return cursor.lastrowid
+
+
+def concluir_transcricao(transcricao_id, texto, modelo, duracao_seg, trechos):
+    """Marca a transcricao como pronta e grava texto + trechos.
+
+    Substitui a antiga gravar_transcricao no caminho de sucesso: agora a linha
+    ja existe, entao isto e' UPDATE + INSERT dos trechos.
+    """
+    with get_connection() as conn:
+        conn.execute(
+            "UPDATE transcricoes SET texto = ?, modelo = ?, duracao_seg = ?, "
+            "estado = ?, erro = NULL WHERE id = ?",
+            (texto, modelo, duracao_seg, ESTADO_PRONTA, transcricao_id),
+        )
+        conn.executemany(
+            "INSERT INTO transcricao_trechos "
+            "(transcricao_id, segundo_inicio, segundo_fim, texto) VALUES (?, ?, ?, ?)",
+            [
+                (transcricao_id, t["segundo_inicio"], t["segundo_fim"], t["texto"])
+                for t in trechos
+            ],
+        )
+
+
+def falhar_transcricao(transcricao_id, erro):
+    """Marca a transcricao como falha, guardando o motivo.
+
+    O motivo aparece na tela pro professor: ele le isso horas depois da aula,
+    sem acesso ao log, e "nao foi possivel transcrever" sozinho nao diz se
+    faltou o modelo, se o WAV estava corrompido ou se o disco encheu.
+    """
+    with get_connection() as conn:
+        conn.execute(
+            "UPDATE transcricoes SET estado = ?, erro = ? WHERE id = ?",
+            (ESTADO_FALHOU, str(erro), transcricao_id),
+        )

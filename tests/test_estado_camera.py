@@ -122,3 +122,24 @@ def test_resultado_vazio_nao_estoura():
     )
     assert estado["media_pessoas"] == 0.0
     assert estado["fps"] is None
+
+
+def test_estado_traz_audio_ativo_quando_gravando():
+    """O app so' pode mostrar o aviso "gravando audio" se o estado disser. Sem
+    aviso visivel, seria gravacao silenciosa de uma sala com menores."""
+    estado = montar_estado(
+        pid=1, turma=None, sessao_id=None, presentes=0, total=0,
+        resultado=_resultado(), fps=8.0, mqtt=False, audio_ativo=True,
+    )
+
+    assert estado["audio_ativo"] is True
+
+
+def test_audio_ativo_e_falso_por_padrao():
+    """Chamada antiga sem o parametro nao pode virar "gravando" por acidente."""
+    estado = montar_estado(
+        pid=1, turma=None, sessao_id=None, presentes=0, total=0,
+        resultado=_resultado(), fps=8.0, mqtt=False,
+    )
+
+    assert estado["audio_ativo"] is False

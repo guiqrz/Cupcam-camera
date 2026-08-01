@@ -107,6 +107,43 @@ def test_ligar_com_turma_injeta_id_no_ambiente(caminhos, monkeypatch):
     assert kwargs["env"]["CUPCAM_TURMA_ID"] == "7"
 
 
+def test_ligar_passa_audio_inicial_no_ambiente(caminhos, monkeypatch):
+    """A escolha do microfone na tela viaja pro subprocess pelo ambiente, mesmo
+    caminho de CUPCAM_MODO_INICIAL."""
+    chamadas = []
+
+    class FakePopen:
+        def __init__(self, *a, **k):
+            chamadas.append((a, k))
+            self.pid = 4242
+
+    monkeypatch.setattr(cc.subprocess, "Popen", FakePopen)
+    monkeypatch.setattr(cc, "_camera_ativa", lambda: False)
+
+    cc.ligar(audio=True)
+
+    _args, kwargs = chamadas[0]
+    assert kwargs["env"]["CUPCAM_AUDIO_INICIAL"] == "1"
+
+
+def test_ligar_sem_audio_nao_poe_a_variavel(caminhos, monkeypatch):
+    """Sem escolha, a var nao existe e o main cai no padrao (desligado)."""
+    chamadas = []
+
+    class FakePopen:
+        def __init__(self, *a, **k):
+            chamadas.append((a, k))
+            self.pid = 4243
+
+    monkeypatch.setattr(cc.subprocess, "Popen", FakePopen)
+    monkeypatch.setattr(cc, "_camera_ativa", lambda: False)
+
+    cc.ligar()
+
+    _args, kwargs = chamadas[0]
+    assert "CUPCAM_AUDIO_INICIAL" not in kwargs["env"]
+
+
 def test_ligar_recusa_se_ja_rodando(caminhos, monkeypatch):
     monkeypatch.setattr(cc, "_camera_ativa", lambda: True)
     with pytest.raises(cc.CameraJaRodando):

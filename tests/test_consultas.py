@@ -1039,3 +1039,195 @@ def test_buscar_thumb_devolve_bytes_ou_none(banco_temporario):
     assert buscar_thumb_do_aluno("111") == b"thumbjpeg"
     assert buscar_thumb_do_aluno("222") is None
     assert buscar_thumb_do_aluno("999") is None
+
+
+def test_montar_transcricao_junta_dados_da_aula(banco_temporario):
+    """O chat precisa de turma e materia pro prompt saber de que aula se fala."""
+    turma_id = _criar_turma("12A")
+    materia_id = _criar_materia("Biologia")
+    aula_id = _criar_aula(turma_id, materia_id=materia_id)
+    sessao_id = _criar_sessao(turma_id, aula_id=aula_id)
+    banco.gravar_transcricao(
+        sessao_id, texto="Hoje vimos mitose.", modelo="parakeet", duracao_seg=60,
+        trechos=[{"segundo_inicio": 0, "segundo_fim": 4, "texto": "Hoje vimos mitose."}],
+    )
+
+    resultado = consultas.montar_transcricao_da_sessao(sessao_id)
+
+    assert resultado["texto"] == "Hoje vimos mitose."
+    assert resultado["turma"] == "12A"
+    assert resultado["materia"] == "Biologia"
+    assert resultado["modelo"] == "parakeet"
+    assert len(resultado["trechos"]) == 1
+
+
+def test_montar_transcricao_de_sessao_sem_audio_devolve_none(banco_temporario):
+    turma_id = _criar_turma()
+    sessao_id = _criar_sessao(turma_id)
+
+    assert consultas.montar_transcricao_da_sessao(sessao_id) is None
+
+
+def test_montar_transcricao_de_sessao_inexistente_devolve_none(banco_temporario):
+    assert consultas.montar_transcricao_da_sessao(9999) is None
+
+
+def test_transcricao_orfa_e_lida_como_falha(banco_temporario):
+    """Processo morto no meio (queda de energia) deixa a linha em
+    'transcrevendo' pra sempre. Passado o prazo, a leitura a apresenta como
+    falha reprocessavel — senao a tela ficaria "transcrevendo" eternamente."""
+    turma_id = _criar_turma()
+    sessao_id = _criar_sessao(turma_id)
+    transcricao_id = banco.iniciar_transcricao(sessao_id)
+    with banco.get_connection() as conn:
+        # 85s de audio x fator 10 = 850s de prazo. 2h atras esta muito vencido.
+        conn.execute(
+            "UPDATE transcricoes SET duracao_seg = 85, "
+            "gerada_em = datetime('now','localtime','-2 hours') WHERE id = ?",
+            (transcricao_id,),
+        )
+
+    resultado = consultas.montar_transcricao_da_sessao(sessao_id)
+
+    assert resultado["estado"] == banco.ESTADO_FALHOU
+    assert "nao terminou" in resultado["erro"]
+
+
+def test_transcricao_recem_iniciada_continua_transcrevendo(banco_temporario):
+    """Dentro do prazo, continua 'transcrevendo' — marcar como falha uma
+    transcricao que ainda esta rodando seria pior que esperar demais."""
+    turma_id = _criar_turma()
+    sessao_id = _criar_sessao(turma_id)
+    banco.iniciar_transcricao(sessao_id)
+
+    resultado = consultas.montar_transcricao_da_sessao(sessao_id)
+
+    assert resultado["estado"] == banco.ESTADO_TRANSCREVENDO
+
+
+def test_transcricao_pronta_nao_e_afetada_pelo_timeout(banco_temporario):
+    """Uma transcricao antiga e concluida continua pronta — o timeout so' vale
+    pra quem ficou preso em 'transcrevendo'."""
+    turma_id = _criar_turma()
+    sessao_id = _criar_sessao(turma_id)
+    transcricao_id = banco.iniciar_transcricao(sessao_id)
+    banco.concluir_transcricao(
+        transcricao_id, texto="aula antiga", modelo="parakeet", duracao_seg=85, trechos=[]
+    )
+    with banco.get_connection() as conn:
+        conn.execute(
+            "UPDATE transcricoes SET gerada_em = datetime('now','localtime','-30 days') "
+            "WHERE id = ?",
+            (transcricao_id,),
+        )
+
+    resultado = consultas.montar_transcricao_da_sessao(sessao_id)
+
+    assert resultado["estado"] == banco.ESTADO_PRONTA
+    assert resultado["texto"] == "aula antiga"
+
+
+def test_transcricao_sem_duracao_usa_prazo_minimo(banco_temporario):
+    """duracao_seg e' NULL enquanto a transcricao roda se o WAV nao pode ser
+    medido. Sem o piso o prazo seria zero (0 * fator = 0) e uma transcricao
+    recem-iniciada ja nasceria vencida. 60s de recuo fica dentro do piso de
+    600s mas venceria um prazo zero, entao so' o piso mantem 'transcrevendo'."""
+    turma_id = _criar_turma()
+    sessao_id = _criar_sessao(turma_id)
+    transcricao_id = banco.iniciar_transcricao(sessao_id)  # duracao_seg fica NULL
+    with banco.get_connection() as conn:
+        conn.execute(
+            "UPDATE transcricoes SET gerada_em = datetime('now','localtime','-60 seconds') "
+            "WHERE id = ?",
+            (transcricao_id,),
+        )
+
+    resultado = consultas.montar_transcricao_da_sessao(sessao_id)
+
+    assert resultado["estado"] == banco.ESTADO_TRANSCREVENDO
+
+
+def test_aula_longa_ganha_prazo_proporcional_a_duracao(banco_temporario):
+    """Uma aula de 90 min ainda transcrevendo ha 1h continua 'transcrevendo'.
+
+    Este era o bug do FATOR_TIMEOUT_TRANSCRICAO virar codigo morto: o INSERT
+    gravava duracao_seg NULL, entao o prazo caia sempre no piso de 600s e uma
+    transcricao legitima de aula longa aparecia como "falhou" apos 10 min. A
+    tela entao oferecia "Tentar de novo", e o 409 da rota nao protegia — o
+    estado efetivo ja nao era 'transcrevendo'. Resultado: dois subprocessos
+    sobre o mesmo WAV, trechos duplicados na mesma transcricao_id.
+
+    5400s x fator 10 = 15h de prazo; 1h de recuo cabe folgado. Sem a duracao no
+    iniciar, o prazo seria 600s e 1h ja teria vencido.
+    """
+    turma_id = _criar_turma()
+    sessao_id = _criar_sessao(turma_id)
+    transcricao_id = banco.iniciar_transcricao(sessao_id, duracao_seg=5400)
+    with banco.get_connection() as conn:
+        conn.execute(
+            "UPDATE transcricoes SET gerada_em = datetime('now','localtime','-1 hour') "
+            "WHERE id = ?",
+            (transcricao_id,),
+        )
+
+    resultado = consultas.montar_transcricao_da_sessao(sessao_id)
+
+    assert resultado["estado"] == banco.ESTADO_TRANSCREVENDO
+
+
+def test_montar_aulas_da_turma_traz_o_horario_REAL_da_sessao(banco_temporario):
+    """O card precisa dos dois horarios: o agendado e o que de fato aconteceu.
+
+    Ate 31/07/2026 so' existia o da GRADE (`aulas.hora_inicio`), entao uma aula
+    que comecou atrasada ou terminou cedo aparecia com o horario planejado — e a
+    sessao ligada na mao, sem aula vinculada, nao mostrava horario nenhum.
+    """
+    turma_id = _criar_turma()
+    aula_id = _criar_aula(turma_id, hora_inicio="08:00", hora_fim="09:40")
+    _criar_sessao(
+        turma_id,
+        iniciada_em="2026-07-10 08:07:00",
+        encerrada_em="2026-07-10 09:31:00",
+        aula_id=aula_id,
+    )
+
+    card = consultas.montar_aulas_da_turma(turma_id)["aulas"][0]
+
+    assert card["hora_inicio"] == "08:00", "o agendado continua vindo da grade"
+    assert card["hora_fim"] == "09:40"
+    assert card["hora_real_inicio"] == "08:07"
+    assert card["hora_real_fim"] == "09:31"
+
+
+def test_montar_aulas_da_turma_sessao_manual_tem_horario_real(banco_temporario):
+    """Sessao sem aula vinculada nao tem horario agendado, mas TEM horario real.
+
+    E' o caso da camera ligada na mao: antes o card ficava sem horario nenhum,
+    embora o banco sempre soubesse a que horas aquilo rodou.
+    """
+    turma_id = _criar_turma()
+    _criar_sessao(
+        turma_id, iniciada_em="2026-07-10 14:02:00", encerrada_em="2026-07-10 15:45:00"
+    )
+
+    card = consultas.montar_aulas_da_turma(turma_id)["aulas"][0]
+
+    assert card["hora_inicio"] is None
+    assert card["hora_real_inicio"] == "14:02"
+    assert card["hora_real_fim"] == "15:45"
+
+
+def test_montar_aulas_da_turma_aula_em_andamento_nao_tem_fim_real(banco_temporario):
+    """Aula rodando agora nao terminou: o fim real e' None, nunca 'agora'.
+
+    Inventar um fim faria o card afirmar que a aula acabou num horario em que
+    ela ainda estava acontecendo.
+    """
+    turma_id = _criar_turma()
+    _criar_sessao(turma_id, iniciada_em="2026-07-10 10:00:00", encerrada_em=None)
+
+    card = consultas.montar_aulas_da_turma(turma_id)["aulas"][0]
+
+    assert card["em_andamento"] is True
+    assert card["hora_real_inicio"] == "10:00"
+    assert card["hora_real_fim"] is None
