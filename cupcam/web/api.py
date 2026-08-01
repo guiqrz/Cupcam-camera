@@ -32,6 +32,9 @@ from cupcam.audio.comando_audio import escrever_comando_audio, ler_comando_audio
 from cupcam.audio.gravacao import apagar_wavs_da_sessao, listar_wavs_da_sessao
 from cupcam.config import API_KEY, AUDIO_DIR, COMANDO_AUDIO_PATH
 from cupcam.ia import chat as chat_ia
+from cupcam.ia import conversas as ia_conversas
+from cupcam.ia import modelos as ia_modelos
+from cupcam.ia import preferencias as ia_preferencias
 from cupcam.gestao import aulas as gestao_aulas
 from cupcam.gestao import materias as gestao_materias
 from cupcam.gestao import turmas as gestao_turmas
@@ -56,11 +59,20 @@ from cupcam.web.camera_control import CameraJaRodando
 # contra arquivos absurdamente grandes (a foto nunca toca o disco, so' fica em RAM).
 TAMANHO_MAXIMO_FOTO_BYTES = 8 * 1024 * 1024  # 8 MB
 
-# Limite de tamanho do CORPO INTEIRO da requisicao (foto + resto do envelope
-# multipart: boundaries, headers de cada campo, campos de texto ra/nome/turma_id).
+# Anexo do Cup AI: PDF/imagem que o professor manda pro assistente. Maior que a
+# foto de aluno porque prova digitalizada passa facil de 8 MB. O teto real aqui
+# nao e' o Gemini (aceita 50 MB) e sim a RAM de 7,7 GB desta maquina, com YOLO e
+# insightface ja carregados.
+TAMANHO_MAXIMO_ANEXO_BYTES = 20 * 1024 * 1024  # 20 MB
+
+# Limite de tamanho do CORPO INTEIRO da requisicao (foto ou anexo + resto do
+# envelope multipart: boundaries, headers de cada campo, campos de texto).
 # Usado pelo LimitadorDeCorpo (middleware ASGI abaixo) pra cortar requisicoes
-# grandes ANTES do parser multipart ver um unico byte do corpo.
-LIMITE_CORPO_REQUISICAO_BYTES = TAMANHO_MAXIMO_FOTO_BYTES + 1024 * 1024  # foto + folga do envelope multipart
+# grandes ANTES do parser multipart ver um unico byte do corpo. O maior dos dois
+# uploads possiveis (foto de aluno ou anexo do Cup AI) e' quem manda aqui.
+LIMITE_CORPO_REQUISICAO_BYTES = (
+    max(TAMANHO_MAXIMO_FOTO_BYTES, TAMANHO_MAXIMO_ANEXO_BYTES) + 1024 * 1024
+)  # maior upload aceito + folga do envelope multipart
 
 # O parser multipart do Starlette derrama uploads acima do spool_max_size num
 # arquivo temporario REAL em disco (SpooledTemporaryFile) DURANTE o parse —
@@ -284,6 +296,18 @@ class PerguntaDoChat(BaseModel):
         if not valor.strip():
             raise ValueError("pergunta vazia")
         return valor.strip()
+
+
+class NovaConversa(BaseModel):
+    """Corpo do POST de conversa do Cup AI — so' a primeira pergunta."""
+
+    primeira_pergunta: str = Field(default="", max_length=4000)
+
+
+class TrocaDeModelo(BaseModel):
+    """Corpo do PUT /ia/config — troca o modelo Gemini usado pelo assistente."""
+
+    modelo: str = Field(min_length=1, max_length=100)
 
 
 @app.get("/turmas")
@@ -821,7 +845,7 @@ def conversar_sobre_a_sessao(sessao_id: int, corpo: PerguntaDoChat):
     if not chat_ia.chave_configurada():
         raise HTTPException(
             status_code=503,
-            detail="assistente não configurado: falta GEMINI_API_KEY no servidor",
+            detail="assistente não configurado: falta a chave de API no servidor",
         )
 
     try:
@@ -932,3 +956,136 @@ def desligar_camera():
 def estado_camera():
     """Estado ao vivo da captura pro app (tela de Camera + card de aula ao vivo)."""
     return camera_control.ler_estado()
+
+
+# --- Rotas do Cup AI (conversas + configuracao) --------------------------------
+#
+# Casca fina, mesmo padrao do resto do arquivo: cada rota delega pra
+# cupcam/ia/conversas.py (CRUD), cupcam/ia/preferencias.py (modelo escolhido) ou
+# cupcam/ia/chat.py (chamada ao Gemini). Protegidas so' pela chave de API global
+# (dependencies=[Depends(exigir_chave)] no FastAPI(...) la' em cima).
+
+
+@app.get("/ia/conversas")
+def listar_conversas_do_assistente():
+    """Conversas do professor, da mais recente pra mais antiga."""
+    return ia_conversas.listar_conversas()
+
+
+@app.post("/ia/conversas")
+def criar_conversa_do_assistente(corpo: NovaConversa):
+    """Cria a conversa. O titulo sai da primeira pergunta, cortado."""
+    conversa_id = ia_conversas.criar_conversa(corpo.primeira_pergunta)
+    return ia_conversas.buscar_conversa(conversa_id)
+
+
+@app.get("/ia/conversas/{conversa_id}")
+def buscar_conversa_do_assistente(conversa_id: int):
+    """Conversa com as mensagens em ordem cronologica. 404 se nao existir."""
+    conversa = ia_conversas.buscar_conversa(conversa_id)
+    if conversa is None:
+        raise HTTPException(status_code=404, detail=f"conversa {conversa_id} nao existe")
+    return conversa
+
+
+@app.delete("/ia/conversas/{conversa_id}")
+def apagar_conversa_do_assistente(conversa_id: int):
+    """Apaga a conversa e as mensagens dela. 404 se nao existir."""
+    if not ia_conversas.apagar_conversa(conversa_id):
+        raise HTTPException(status_code=404, detail=f"conversa {conversa_id} nao existe")
+    return {"apagada": True}
+
+
+@app.post("/ia/conversas/{conversa_id}/perguntar")
+async def perguntar_ao_assistente(
+    conversa_id: int,
+    pergunta: str = Form(...),
+    sessao_ids: str = Form(default=""),
+    anexos: list[UploadFile] = File(default=[]),
+):
+    """Pergunta do professor: grava, consulta o modelo e grava a resposta.
+
+    `sessao_ids` e' uma lista separada por virgula. A tela manda so' o ID — o
+    TEXTO da transcricao e' lido aqui, no servidor, e nunca trafega pelo
+    navegador.
+
+    503 sem chave: capacidade nao configurada, nao bug — o resto do app funciona.
+    """
+    if ia_conversas.buscar_conversa(conversa_id) is None:
+        raise HTTPException(status_code=404, detail=f"conversa {conversa_id} nao existe")
+
+    if not chat_ia.chave_configurada():
+        raise HTTPException(
+            status_code=503,
+            detail="assistente não configurado: falta a chave de API no servidor",
+        )
+
+    aulas = []
+    for bruto in (sessao_ids or "").split(","):
+        bruto = bruto.strip()
+        if not bruto:
+            continue
+        try:
+            sessao_id = int(bruto)
+        except ValueError:
+            raise HTTPException(status_code=400, detail=f"sessao invalida: {bruto!r}")
+
+        aula = consultas.montar_transcricao_da_sessao(sessao_id)
+        if aula is None:
+            raise HTTPException(
+                status_code=400, detail=f"sessao {sessao_id} nao tem transcricao"
+            )
+        aulas.append(aula)
+
+    arquivos = []
+    for anexo in anexos:
+        dados = await anexo.read()
+        if len(dados) > TAMANHO_MAXIMO_ANEXO_BYTES:
+            raise HTTPException(
+                status_code=413,
+                detail=f"{anexo.filename} passa de {TAMANHO_MAXIMO_ANEXO_BYTES // (1024 * 1024)} MB",
+            )
+        arquivos.append(
+            {
+                "nome": anexo.filename,
+                "tipo_mime": anexo.content_type or "application/octet-stream",
+                "dados": dados,
+            }
+        )
+
+    ia_conversas.adicionar_mensagem(conversa_id, "professor", pergunta)
+
+    try:
+        resultado = chat_ia.responder_na_conversa(
+            pergunta=pergunta,
+            historico=ia_conversas.historico_para_prompt(conversa_id),
+            aulas=aulas,
+            arquivos=arquivos,
+        )
+    except chat_ia.ErroDeChat as erro:
+        # A pergunta ja esta gravada de proposito: o professor nao perde o que
+        # escreveu por causa de uma falha de rede.
+        raise HTTPException(status_code=502, detail=str(erro)) from erro
+
+    ia_conversas.adicionar_mensagem(conversa_id, "assistente", resultado["resposta"])
+    return resultado
+
+
+@app.get("/ia/config")
+def ler_configuracao_da_ia():
+    """Modelo ativo, lista curada e se ha chave no servidor."""
+    return {
+        "modelo": ia_preferencias.ler_modelo(),
+        "modelos": ia_modelos.MODELOS,
+        "chave_configurada": chat_ia.chave_configurada(),
+    }
+
+
+@app.put("/ia/config")
+def trocar_modelo_da_ia(corpo: TrocaDeModelo):
+    """Troca o modelo. Vale na proxima pergunta, sem reiniciar a API."""
+    try:
+        ia_preferencias.gravar_modelo(corpo.modelo)
+    except ValueError as erro:
+        raise HTTPException(status_code=400, detail=str(erro)) from erro
+    return {"modelo": corpo.modelo}
