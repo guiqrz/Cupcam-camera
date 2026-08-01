@@ -1,0 +1,121 @@
+"""CRUD das conversas do Cup AI.
+
+Uma conversa e' uma thread de perguntas e respostas do professor. O historico
+COMPLETO fica no banco (e' o registro dele), mas so' uma janela das mensagens
+mais recentes vai pro modelo — ver JANELA_MENSAGENS.
+"""
+
+from cupcam.persistencia.banco import get_connection
+
+# 10 trocas = 20 mensagens (pergunta + resposta). O modelo nao tem memoria: cada
+# pergunta reenvia o contexto inteiro, entao sem corte o custo de uma conversa
+# cresce de forma quadratica. Com a janela, conversa de 50 perguntas custa como
+# uma de 10.
+JANELA_MENSAGENS = 20
+
+# Titulo e' a primeira pergunta cortada — nao gastamos uma chamada de modelo pra
+# gerar nome bonito. Serve pra achar a conversa na lista, e so'.
+TITULO_MAX_CARACTERES = 60
+
+_PAPEIS_VALIDOS = ("professor", "assistente")
+
+
+def titulo_da_pergunta(pergunta):
+    """Titulo da conversa a partir da primeira pergunta, cortado no limite."""
+    limpo = (pergunta or "").strip()
+    if not limpo:
+        return "Nova conversa"
+    if len(limpo) <= TITULO_MAX_CARACTERES:
+        return limpo
+    return limpo[: TITULO_MAX_CARACTERES - 1] + "…"
+
+
+def criar_conversa(primeira_pergunta):
+    """Cria a conversa e devolve o id. Nao grava mensagem — quem faz e' a rota.
+
+    datetime('now', 'localtime') no proprio SQL, como todas as escritas deste
+    projeto: o timestamp precisa bater com iniciada_em/encerrada_em das sessoes,
+    e ja houve bug de gravar em UTC.
+    """
+    with get_connection() as conn:
+        cursor = conn.execute(
+            "INSERT INTO conversas (titulo, criada_em, atualizada_em) "
+            "VALUES (?, datetime('now', 'localtime'), datetime('now', 'localtime'))",
+            (titulo_da_pergunta(primeira_pergunta),),
+        )
+        return cursor.lastrowid
+
+
+def listar_conversas():
+    """Conversas da mais recentemente movimentada pra mais antiga."""
+    with get_connection() as conn:
+        linhas = conn.execute(
+            "SELECT id, titulo, atualizada_em FROM conversas "
+            "ORDER BY atualizada_em DESC, id DESC"
+        ).fetchall()
+    return [dict(linha) for linha in linhas]
+
+
+def buscar_conversa(conversa_id):
+    """Conversa com as mensagens em ordem cronologica. None se nao existir."""
+    with get_connection() as conn:
+        conversa = conn.execute(
+            "SELECT id, titulo, criada_em, atualizada_em FROM conversas WHERE id = ?",
+            (conversa_id,),
+        ).fetchone()
+        if conversa is None:
+            return None
+
+        mensagens = conn.execute(
+            "SELECT id, papel, texto, criada_em FROM conversa_mensagens "
+            "WHERE conversa_id = ? ORDER BY id",
+            (conversa_id,),
+        ).fetchall()
+
+    resultado = dict(conversa)
+    resultado["mensagens"] = [dict(m) for m in mensagens]
+    return resultado
+
+
+def adicionar_mensagem(conversa_id, papel, texto):
+    """Grava uma mensagem e traz a conversa pro topo da lista."""
+    if papel not in _PAPEIS_VALIDOS:
+        raise ValueError(f"papel invalido: {papel!r}")
+
+    with get_connection() as conn:
+        cursor = conn.execute(
+            "INSERT INTO conversa_mensagens (conversa_id, papel, texto, criada_em) "
+            "VALUES (?, ?, ?, datetime('now', 'localtime'))",
+            (conversa_id, papel, texto),
+        )
+        conn.execute(
+            "UPDATE conversas SET atualizada_em = datetime('now', 'localtime') "
+            "WHERE id = ?",
+            (conversa_id,),
+        )
+        return cursor.lastrowid
+
+
+def historico_para_prompt(conversa_id):
+    """Ultimas JANELA_MENSAGENS mensagens, em ordem cronologica.
+
+    O SELECT pega as mais recentes (DESC + LIMIT) e a lista e' invertida no fim:
+    o modelo precisa ler a conversa na ordem em que aconteceu.
+    """
+    with get_connection() as conn:
+        linhas = conn.execute(
+            "SELECT papel, texto FROM conversa_mensagens "
+            "WHERE conversa_id = ? ORDER BY id DESC LIMIT ?",
+            (conversa_id, JANELA_MENSAGENS),
+        ).fetchall()
+    return [dict(linha) for linha in reversed(linhas)]
+
+
+def apagar_conversa(conversa_id):
+    """Apaga a conversa e suas mensagens. False se ela nao existia."""
+    with get_connection() as conn:
+        conn.execute(
+            "DELETE FROM conversa_mensagens WHERE conversa_id = ?", (conversa_id,)
+        )
+        cursor = conn.execute("DELETE FROM conversas WHERE id = ?", (conversa_id,))
+        return cursor.rowcount > 0
