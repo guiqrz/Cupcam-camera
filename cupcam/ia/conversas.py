@@ -67,26 +67,43 @@ def buscar_conversa(conversa_id):
             return None
 
         mensagens = conn.execute(
-            "SELECT id, papel, texto, criada_em FROM conversa_mensagens "
+            "SELECT id, papel, texto, criada_em, anexos FROM conversa_mensagens "
             "WHERE conversa_id = ? ORDER BY id",
             (conversa_id,),
         ).fetchall()
 
     resultado = dict(conversa)
-    resultado["mensagens"] = [dict(m) for m in mensagens]
+    # `anexos` sai como LISTA pro site, nao como a string separada por " | " que
+    # o banco guarda: quem exibe nao deveria precisar saber o separador. NULL
+    # (mensagem sem anexo, ou anterior a esta coluna) vira lista vazia.
+    resultado["mensagens"] = [
+        {**dict(m), "anexos": m["anexos"].split(" | ") if m["anexos"] else []}
+        for m in mensagens
+    ]
     return resultado
 
 
-def adicionar_mensagem(conversa_id, papel, texto):
-    """Grava uma mensagem e traz a conversa pro topo da lista."""
+def adicionar_mensagem(conversa_id, papel, texto, anexos=None):
+    """Grava uma mensagem e traz a conversa pro topo da lista.
+
+    `anexos` e' uma lista de ROTULOS ("prova.pdf", "Aula 31/07") — nunca o
+    conteudo do arquivo. Guardar o rotulo deixa o professor ver o que mandou ao
+    reabrir a conversa; guardar o arquivo contrariaria a regra do projeto de
+    nunca persistir o que foi enviado.
+
+    Lista vazia vira NULL, igual a ausencia: os dois querem dizer "sem anexo".
+    """
     if papel not in _PAPEIS_VALIDOS:
         raise ValueError(f"papel invalido: {papel!r}")
 
+    rotulos = " | ".join(anexos) if anexos else None
+
     with get_connection() as conn:
         cursor = conn.execute(
-            "INSERT INTO conversa_mensagens (conversa_id, papel, texto, criada_em) "
-            "VALUES (?, ?, ?, datetime('now', 'localtime'))",
-            (conversa_id, papel, texto),
+            "INSERT INTO conversa_mensagens "
+            "(conversa_id, papel, texto, criada_em, anexos) "
+            "VALUES (?, ?, ?, datetime('now', 'localtime'), ?)",
+            (conversa_id, papel, texto, rotulos),
         )
         conn.execute(
             "UPDATE conversas SET atualizada_em = datetime('now', 'localtime') "
