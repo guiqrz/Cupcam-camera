@@ -1053,7 +1053,21 @@ async def perguntar_ao_assistente(
             }
         )
 
-    ia_conversas.adicionar_mensagem(conversa_id, "professor", pergunta)
+    # Rotulos do que foi anexado, pro professor ver na propria mensagem ao
+    # reabrir a conversa depois. So' o rotulo: o arquivo em si nunca e' gravado.
+    rotulos = []
+    for aula in aulas:
+        # `data` vem como "AAAA-MM-DD HH:MM:SS" (iniciada_em da sessao). O
+        # rotulo usa DD/MM, igual ao chip que a tela mostra ao anexar.
+        dia = str(aula.get("data") or "").split(" ")[0]
+        partes = dia.split("-")
+        curta = f"{partes[2]}/{partes[1]}" if len(partes) == 3 else dia
+        rotulos.append(
+            f"Aula {curta} · {aula['materia']}" if aula.get("materia") else f"Aula {curta}"
+        )
+    rotulos.extend(arquivo["nome"] for arquivo in arquivos if arquivo["nome"])
+
+    ia_conversas.adicionar_mensagem(conversa_id, "professor", pergunta, anexos=rotulos)
 
     try:
         resultado = chat_ia.responder_na_conversa(
@@ -1089,3 +1103,42 @@ def trocar_modelo_da_ia(corpo: TrocaDeModelo):
     except ValueError as erro:
         raise HTTPException(status_code=400, detail=str(erro)) from erro
     return {"modelo": corpo.modelo}
+
+
+@app.post("/sessoes/{sessao_id}/resumo")
+def resumir_a_aula(sessao_id: int):
+    """Resumo da aula, gerado na hora pro botao do relatorio.
+
+    SOB DEMANDA, nao gravado: o professor clica quando quer. Resumir toda aula
+    no encerramento gastaria chamada ao modelo em aula que ninguem vai abrir —
+    e a maioria nao e' aberta duas vezes.
+
+    404 sem transcricao (a aula nao gravou audio, caso normal); 409 quando a
+    transcricao existe mas ainda nao esta pronta — sao coisas diferentes pra
+    tela, e so' a segunda pede "tente daqui a pouco".
+    """
+    aula = consultas.montar_transcricao_da_sessao(sessao_id)
+    if aula is None:
+        raise HTTPException(
+            status_code=404, detail=f"sessao {sessao_id} nao tem transcricao"
+        )
+    if aula.get("estado") != "pronta":
+        raise HTTPException(
+            status_code=409,
+            detail="a transcrição desta aula ainda não está pronta",
+        )
+
+    try:
+        resultado = chat_ia.resumir_aula(
+            aula["texto"],
+            turma=aula.get("turma"),
+            materia=aula.get("materia"),
+            data=aula.get("data"),
+        )
+    except chat_ia.ErroDeChat as erro:
+        # 503 sem chave (capacidade nao configurada, nao bug); 502 quando o
+        # modelo falhou de fato. A tela distingue os dois.
+        status = 503 if not chat_ia.chave_configurada() else 502
+        raise HTTPException(status_code=status, detail=str(erro)) from erro
+
+    return resultado

@@ -124,3 +124,46 @@ def test_apagar_conversa_leva_as_mensagens():
 
 def test_apagar_conversa_inexistente_devolve_false():
     assert conversas.apagar_conversa(9999) is False
+
+
+def test_mensagem_guarda_o_rotulo_do_anexo():
+    """So' o ROTULO, nunca o arquivo.
+
+    Sem isto o professor reabria a conversa e nao lembrava o que tinha mandado
+    pro assistente — a pergunta ficava sem o contexto que a gerou.
+    """
+    conversa_id = conversas.criar_conversa("sobre a prova")
+    conversas.adicionar_mensagem(
+        conversa_id, "professor", "faz questoes", anexos=["prova.pdf", "Aula 31/07"]
+    )
+
+    conversa = conversas.buscar_conversa(conversa_id)
+
+    assert conversa["mensagens"][0]["anexos"] == ["prova.pdf", "Aula 31/07"]
+
+
+def test_mensagem_sem_anexo_devolve_lista_vazia():
+    """Lista vazia, nao None: a tela itera sem precisar checar nulo."""
+    conversa_id = conversas.criar_conversa("oi")
+    conversas.adicionar_mensagem(conversa_id, "professor", "tudo bem?")
+
+    conversa = conversas.buscar_conversa(conversa_id)
+
+    assert conversa["mensagens"][0]["anexos"] == []
+
+
+def test_rotulo_com_o_separador_no_nome_do_arquivo():
+    """Nome de arquivo com ' | ' quebraria a divisao na leitura.
+
+    Documenta o limite conhecido do formato: o separador e' simples de
+    proposito, e um nome assim e' raro — mas o teste registra o comportamento
+    em vez de deixar a surpresa pro professor.
+    """
+    conversa_id = conversas.criar_conversa("teste")
+    conversas.adicionar_mensagem(
+        conversa_id, "professor", "olha isso", anexos=["a | b.pdf"]
+    )
+
+    conversa = conversas.buscar_conversa(conversa_id)
+
+    assert conversa["mensagens"][0]["anexos"] == ["a", "b.pdf"]

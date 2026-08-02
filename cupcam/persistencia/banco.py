@@ -154,12 +154,17 @@ CREATE TABLE IF NOT EXISTS conversas (
 -- `papel` e' 'professor' ou 'assistente' — quem escreveu a mensagem. O historico
 -- enviado ao modelo e' cortado na leitura (janela deslizante), nao aqui: apagar
 -- mensagem antiga tiraria do professor o registro do que ele ja perguntou.
+-- `anexos` guarda so' o ROTULO do que foi enviado ("prova.pdf", "Aula 31/07"),
+-- separado por " | ", nunca o conteudo. E' o suficiente pro professor lembrar o
+-- que mandou ao reabrir a conversa, e mantem a regra do projeto de nunca
+-- persistir o arquivo em si. NULL nas mensagens sem anexo e nas antigas.
 CREATE TABLE IF NOT EXISTS conversa_mensagens (
     id          INTEGER PRIMARY KEY AUTOINCREMENT,
     conversa_id INTEGER NOT NULL REFERENCES conversas(id),
     papel       TEXT NOT NULL,
     texto       TEXT NOT NULL,
-    criada_em   TEXT NOT NULL
+    criada_em   TEXT NOT NULL,
+    anexos      TEXT
 );
 """
 
@@ -243,6 +248,21 @@ def _migrar_colunas_transcricao(conn):
         conn.execute("ALTER TABLE transcricoes ADD COLUMN estado TEXT NOT NULL DEFAULT 'pronta'")
     if "erro" not in colunas:
         conn.execute("ALTER TABLE transcricoes ADD COLUMN erro TEXT")
+
+
+def _migrar_coluna_anexos(conn):
+    """Adiciona conversa_mensagens.anexos num banco que nao a tenha.
+
+    Sem default: mensagem antiga fica NULL, que e' a verdade — ninguem sabe se
+    ela teve anexo, porque o rotulo nunca foi gravado. Melhor NULL do que uma
+    string vazia que a tela leria como "nao teve anexo".
+    """
+    colunas = {
+        r["name"]
+        for r in conn.execute("PRAGMA table_info(conversa_mensagens)").fetchall()
+    }
+    if "anexos" not in colunas:
+        conn.execute("ALTER TABLE conversa_mensagens ADD COLUMN anexos TEXT")
 
 
 # Normaliza 'H:MM' -> 'HH:MM' em SQL puro, pra migracao copiar horario antigo ja'
@@ -364,6 +384,7 @@ def inicializar_banco():
         _migrar_coluna_cor_materia(conn)
         _migrar_turma_aula(conn)
         _migrar_colunas_transcricao(conn)
+        _migrar_coluna_anexos(conn)
 
 
 def buscar_aula_atual(sala_id):

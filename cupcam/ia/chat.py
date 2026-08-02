@@ -14,7 +14,11 @@ gastar a cota do Pro nisso seria desperdicio de um limite escasso.
 import os
 
 from cupcam.ia import preferencias
-from cupcam.ia.prompt import montar_prompt_da_aula, montar_prompt_do_assistente
+from cupcam.ia.prompt import (
+    montar_prompt_da_aula,
+    montar_prompt_do_assistente,
+    montar_prompt_do_resumo,
+)
 
 # ID VERSIONADO de proposito. O plano original pedia "gemini-flash-lite-latest",
 # que NAO EXISTE: conferido em 30/07/2026 na doc oficial (ai.google.dev), a
@@ -121,3 +125,34 @@ def responder_na_conversa(
         raise ErroDeChat(f"falha ao consultar o assistente: {erro}") from erro
 
     return {"resposta": texto, "modelo": modelo}
+
+
+def resumir_aula(transcricao, turma=None, materia=None, data=None, enviar=None):
+    """Resumo da aula pro botao do relatorio.
+
+    Usa o modelo escolhido pelo professor (lido AGORA, nao na inicializacao),
+    igual a `responder_na_conversa` — trocar o modelo na tela vale aqui tambem.
+
+    Transcricao vazia levanta ErroDeChat em vez de chamar o modelo: sem texto
+    ele inventaria uma aula inteira, que e' o pior resultado possivel num
+    resumo que o professor vai ler como registro do que aconteceu.
+    """
+    if not chave_configurada():
+        raise ErroDeChat(
+            "assistente não configurado: defina GEMINI_API_KEY no .env para gerar o resumo"
+        )
+    if not (transcricao or "").strip():
+        raise ErroDeChat("esta aula está sem transcrição para resumir")
+
+    enviar = enviar or _enviar_ao_gemini
+    modelo = preferencias.ler_modelo()
+    prompt = montar_prompt_do_resumo(
+        transcricao, turma=turma, materia=materia, data=data
+    )
+
+    try:
+        texto = enviar(prompt, modelo, os.environ[_VARIAVEL_DA_CHAVE].strip())
+    except Exception as erro:
+        raise ErroDeChat(f"falha ao gerar o resumo: {erro}") from erro
+
+    return {"resumo": texto, "modelo": modelo}
