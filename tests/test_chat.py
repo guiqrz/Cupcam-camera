@@ -73,3 +73,45 @@ def test_transcricao_vazia_e_rejeitada_antes_da_api(monkeypatch):
         chat.responder("x", "   ", enviar=lambda *a, **k: chamou.append(a))
 
     assert chamou == []
+
+
+def test_responder_na_conversa_usa_o_modelo_da_preferencia(monkeypatch):
+    monkeypatch.setenv("GEMINI_API_KEY", "chave-de-teste")
+    monkeypatch.setattr(
+        "cupcam.ia.chat.preferencias.ler_modelo", lambda: "gemini-3.5-flash"
+    )
+    capturado = {}
+
+    def enviar_falso(prompt, modelo, chave, arquivos=None):
+        capturado["modelo"] = modelo
+        capturado["prompt"] = prompt
+        return "resposta do modelo"
+
+    resultado = chat.responder_na_conversa(
+        "e aí?", enviar=enviar_falso
+    )
+
+    assert resultado["resposta"] == "resposta do modelo"
+    assert resultado["modelo"] == "gemini-3.5-flash"
+    assert capturado["modelo"] == "gemini-3.5-flash"
+
+
+def test_responder_na_conversa_sem_chave_levanta(monkeypatch):
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    with pytest.raises(chat.ErroDeChat):
+        chat.responder_na_conversa("e aí?")
+
+
+def test_responder_na_conversa_aceita_pergunta_sem_anexo(monkeypatch):
+    """Diferente do chat de aula unica, aqui pergunta solta e' valida."""
+    monkeypatch.setenv("GEMINI_API_KEY", "chave-de-teste")
+    resultado = chat.responder_na_conversa(
+        "quanto é 2+2?", enviar=lambda *a, **k: "4"
+    )
+    assert resultado["resposta"] == "4"
+
+
+def test_pergunta_vazia_e_recusada(monkeypatch):
+    monkeypatch.setenv("GEMINI_API_KEY", "chave-de-teste")
+    with pytest.raises(chat.ErroDeChat):
+        chat.responder_na_conversa("   ", enviar=lambda *a, **k: "nunca chega")

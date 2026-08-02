@@ -13,7 +13,8 @@ gastar a cota do Pro nisso seria desperdicio de um limite escasso.
 
 import os
 
-from cupcam.ia.prompt import montar_prompt_da_aula
+from cupcam.ia import preferencias
+from cupcam.ia.prompt import montar_prompt_da_aula, montar_prompt_do_assistente
 
 # ID VERSIONADO de proposito. O plano original pedia "gemini-flash-lite-latest",
 # que NAO EXISTE: conferido em 30/07/2026 na doc oficial (ai.google.dev), a
@@ -40,12 +41,26 @@ def chave_configurada():
     return bool(os.environ.get(_VARIAVEL_DA_CHAVE, "").strip())
 
 
-def _enviar_ao_gemini(prompt, modelo, chave):
-    """Chamada real. Import tardio: sem chave ninguem precisa do SDK instalado."""
+def _enviar_ao_gemini(prompt, modelo, chave, arquivos=None):
+    """Chamada real. Import tardio: sem chave ninguem precisa do SDK instalado.
+
+    `arquivos` viram partes inline (base64) na mesma requisicao — e' assim que o
+    Gemini le PDF e imagem sem a gente extrair texto no servidor.
+    """
     from google import genai
+    from google.genai import types
 
     cliente = genai.Client(api_key=chave)
-    resposta = cliente.models.generate_content(model=modelo, contents=prompt)
+
+    partes = [prompt]
+    for arquivo in arquivos or []:
+        partes.append(
+            types.Part.from_bytes(
+                data=arquivo["dados"], mime_type=arquivo["tipo_mime"]
+            )
+        )
+
+    resposta = cliente.models.generate_content(model=modelo, contents=partes)
     return resposta.text
 
 
@@ -72,3 +87,37 @@ def responder(pergunta, transcricao, turma=None, materia=None, data=None, enviar
         raise ErroDeChat(f"falha ao consultar o assistente: {erro}") from erro
 
     return {"resposta": texto, "modelo": MODELO_PADRAO}
+
+
+def responder_na_conversa(
+    pergunta, historico=None, aulas=None, arquivos=None, enviar=None
+):
+    """Responde dentro de uma conversa do Cup AI.
+
+    Diferente de responder(): aqui a pergunta pode vir SEM aula anexada — o
+    professor conversa sobre o que quiser. O modelo vem da preferencia, lida
+    agora e nao na inicializacao, pra a troca pela tela valer sem reiniciar.
+
+    `arquivos` sao dicts {nome, tipo_mime, dados} ja lidos em memoria.
+    """
+    if not chave_configurada():
+        raise ErroDeChat(
+            "chat não configurado: defina GEMINI_API_KEY no .env para usar o assistente"
+        )
+    if not (pergunta or "").strip():
+        raise ErroDeChat("escreva uma pergunta")
+
+    enviar = enviar or _enviar_ao_gemini
+    modelo = preferencias.ler_modelo()
+    texto_do_prompt = montar_prompt_do_assistente(
+        pergunta, historico=historico, aulas=aulas
+    )
+
+    try:
+        texto = enviar(
+            texto_do_prompt, modelo, os.environ[_VARIAVEL_DA_CHAVE].strip(), arquivos
+        )
+    except Exception as erro:
+        raise ErroDeChat(f"falha ao consultar o assistente: {erro}") from erro
+
+    return {"resposta": texto, "modelo": modelo}

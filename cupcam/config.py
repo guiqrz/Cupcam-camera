@@ -43,6 +43,9 @@ AUDIO_ATIVO = os.environ.get("CUPCAM_AUDIO_ATIVO", "").strip() == "1"
 # WAV da sessao em andamento. Pasta gitignorada, como entrada/: audio bruto
 # nunca vai pro repositorio, e o arquivo e' apagado quando a transcricao sai.
 AUDIO_DIR = str(RAIZ_PROJETO / "audio")
+# Modelo de IA escolhido pelo professor na tela de Configuracoes. Estado de
+# runtime, como estado_camera.json — gitignorado.
+IA_CONFIG_PATH = str(RAIZ_PROJETO / "ia_config.json")
 # Canal API -> main pra ligar/desligar o microfone com a camera rodando, mesmo
 # mecanismo de MODO_CAMERA_PATH.
 COMANDO_AUDIO_PATH = str(RAIZ_PROJETO / "comando_audio.json")

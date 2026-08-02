@@ -427,21 +427,20 @@ def test_cadastrar_aluno_content_type_invalido_devolve_422(cliente):
 
 
 def test_cadastrar_aluno_arquivo_grande_devolve_413(cliente):
-    """Foto de 9 MB (acima do limite de 8 MB da rota) — com o envelope multipart
-    (boundaries, headers dos campos, ra/nome/turma_id), o corpo total da
-    requisicao ultrapassa LIMITE_CORPO_REQUISICAO_BYTES (8 MB + 1 MB de folga)
-    e e' cortado pelo LimitadorDeCorpo ANTES do parser multipart rodar — 413,
-    nao mais 422. O 422 (validado dentro da rota, checando so' os bytes da
-    foto) so' apareceria pra uma foto que passa pelo corpo mas estoura o
-    limite de 8 MB especifico da foto sem estourar o limite do corpo inteiro
-    — janela estreita demais pra testar aqui sem depender do overhead exato
-    do multipart; o teste abaixo (guardiao de 20 MB) cobre esse caminho com
-    folga.
+    """Foto de 22 MB (acima do limite do CORPO INTEIRO, hoje 21 MB — o teto do
+    anexo do Cup AI, 20 MB, e' maior que o teto de foto de aluno, 8 MB, entao e'
+    ele quem define LIMITE_CORPO_REQUISICAO_BYTES desde a Task 5) — o
+    LimitadorDeCorpo corta ANTES do parser multipart rodar: 413, nao 422. O 422
+    (validado dentro da rota, so' nos bytes da foto) e' pra uma foto que passa
+    pelo corpo mas estoura o limite de 8 MB especifico da foto sem estourar o
+    limite do corpo inteiro — janela estreita demais pra testar aqui sem
+    depender do overhead exato do multipart; o teste abaixo (guardiao maior)
+    cobre esse caminho com folga.
     """
     turma_id = _criar_turma()
-    conteudo_9mb = b"x" * (9 * 1024 * 1024)
+    conteudo_22mb = b"x" * (22 * 1024 * 1024)
 
-    resposta = _postar_aluno(cliente, turma_id=turma_id, conteudo=conteudo_9mb)
+    resposta = _postar_aluno(cliente, turma_id=turma_id, conteudo=conteudo_22mb)
 
     assert resposta.status_code == 413
 
@@ -508,16 +507,17 @@ def test_cadastrar_aluno_nunca_grava_arquivo_em_disco(cliente, monkeypatch):
 
 
 def test_cadastrar_aluno_payload_gigante_devolve_413_sem_ler_o_corpo(cliente):
-    """Content-Length declarado de 20 MB deve virar 413 pelo LimitadorDeCorpo
-    na Camada 1 (so' olhando o header), sem nem precisar ler um byte do corpo.
+    """Content-Length declarado de 30 MB (acima do limite do corpo inteiro, hoje
+    21 MB) deve virar 413 pelo LimitadorDeCorpo na Camada 1 (so' olhando o
+    header), sem nem precisar ler um byte do corpo.
 
-    Monta um multipart real de ~20 MB (mais simples e mais realista que forjar
+    Monta um multipart real de ~30 MB (mais simples e mais realista que forjar
     so' o header) — o TestClient calcula e manda o Content-Length sozinho.
     """
     turma_id = _criar_turma()
-    conteudo_20mb = b"x" * (20 * 1024 * 1024)
+    conteudo_30mb = b"x" * (30 * 1024 * 1024)
 
-    resposta = _postar_aluno(cliente, turma_id=turma_id, conteudo=conteudo_20mb)
+    resposta = _postar_aluno(cliente, turma_id=turma_id, conteudo=conteudo_30mb)
 
     assert resposta.status_code == 413
     assert "limite" in resposta.json()["detail"].lower()
@@ -526,13 +526,14 @@ def test_cadastrar_aluno_payload_gigante_devolve_413_sem_ler_o_corpo(cliente):
 def test_cadastrar_aluno_payload_gigante_nunca_faz_rollover(cliente, monkeypatch):
     """Guardiao estendido: a prova de que o CRITICAL morreu.
 
-    Antes desta correcao, um upload de 20 MB passava pelo Content-Length check
+    Antes desta correcao, um upload grande passava pelo Content-Length check
     tardio (dentro da rota, so' depois do parse) e o parser multipart chegava
     a rolar bytes da foto pra disco antes do handler barrar o tamanho. Este
     teste usa o mesmo espiao de SpooledTemporaryFile.rollover do teste guardiao
-    acima, mas com um payload BEM acima do limite (20 MB vs. o limite de corpo
-    de 9 MB) — se o LimitadorDeCorpo falhar em cortar a requisicao cedo, o
-    parser vai tentar materializar os >9 MB no spool e o rollover dispara.
+    acima, mas com um payload BEM acima do limite do corpo inteiro (30 MB vs.
+    os 21 MB de LIMITE_CORPO_REQUISICAO_BYTES desde a Task 5) — se o
+    LimitadorDeCorpo falhar em cortar a requisicao cedo, o parser vai tentar
+    materializar os bytes excedentes no spool e o rollover dispara.
 
     Duas asserções compõem a prova: resposta 413 (a requisicao foi barrada) E
     rollovers_detectados == [] (nenhum byte da foto tocou o disco durante a
@@ -550,9 +551,9 @@ def test_cadastrar_aluno_payload_gigante_nunca_faz_rollover(cliente, monkeypatch
 
     monkeypatch.setattr(tempfile.SpooledTemporaryFile, "rollover", rollover_espiao)
 
-    conteudo_20mb = b"\xff\xd8" + b"x" * (20 * 1024 * 1024)  # ~20 MB, bem acima do limite
+    conteudo_30mb = b"\xff\xd8" + b"x" * (30 * 1024 * 1024)  # ~30 MB, bem acima do limite
 
-    resposta = _postar_aluno(cliente, turma_id=turma_id, conteudo=conteudo_20mb)
+    resposta = _postar_aluno(cliente, turma_id=turma_id, conteudo=conteudo_30mb)
 
     assert resposta.status_code == 413
     assert rollovers_detectados == [], (
@@ -1944,3 +1945,126 @@ def test_excluir_audio_sem_chave_e_recusado(cliente, monkeypatch, tmp_path):
 
     assert resposta.status_code == 401
     assert wav.exists(), "o audio nao pode sumir numa requisicao recusada"
+
+
+# --- Cup AI ------------------------------------------------------------------
+
+
+def test_listar_conversas_comeca_vazio(cliente):
+    resposta = cliente.get("/ia/conversas", headers=HEADERS)
+    assert resposta.status_code == 200
+    assert resposta.json() == []
+
+
+def test_criar_conversa_devolve_id_e_titulo(cliente):
+    resposta = cliente.post(
+        "/ia/conversas",
+        json={"primeira_pergunta": "resuma a aula de hoje"},
+        headers=HEADERS,
+    )
+    assert resposta.status_code == 200
+    corpo = resposta.json()
+    assert corpo["id"] > 0
+    assert corpo["titulo"] == "resuma a aula de hoje"
+
+
+def test_buscar_conversa_inexistente_da_404(cliente):
+    resposta = cliente.get("/ia/conversas/9999", headers=HEADERS)
+    assert resposta.status_code == 404
+
+
+def test_apagar_conversa(cliente):
+    criada = cliente.post(
+        "/ia/conversas", json={"primeira_pergunta": "oi"}, headers=HEADERS
+    ).json()
+    assert (
+        cliente.delete(f"/ia/conversas/{criada['id']}", headers=HEADERS).status_code
+        == 200
+    )
+    assert (
+        cliente.get(f"/ia/conversas/{criada['id']}", headers=HEADERS).status_code
+        == 404
+    )
+
+
+def test_perguntar_sem_chave_da_503(cliente, monkeypatch):
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    criada = cliente.post(
+        "/ia/conversas", json={"primeira_pergunta": "oi"}, headers=HEADERS
+    ).json()
+
+    resposta = cliente.post(
+        f"/ia/conversas/{criada['id']}/perguntar",
+        data={"pergunta": "e aí?"},
+        headers=HEADERS,
+    )
+    assert resposta.status_code == 503
+
+
+def test_perguntar_grava_pergunta_e_resposta(cliente, monkeypatch):
+    monkeypatch.setenv("GEMINI_API_KEY", "chave-de-teste")
+    monkeypatch.setattr(
+        "cupcam.web.api.chat_ia.responder_na_conversa",
+        lambda **kwargs: {"resposta": "claro que sim", "modelo": "gemini-3.5-flash-lite"},
+    )
+    criada = cliente.post(
+        "/ia/conversas", json={"primeira_pergunta": "oi"}, headers=HEADERS
+    ).json()
+
+    resposta = cliente.post(
+        f"/ia/conversas/{criada['id']}/perguntar",
+        data={"pergunta": "tudo bem?"},
+        headers=HEADERS,
+    )
+    assert resposta.status_code == 200
+    assert resposta.json()["resposta"] == "claro que sim"
+
+    conversa = cliente.get(
+        f"/ia/conversas/{criada['id']}", headers=HEADERS
+    ).json()
+    assert [m["papel"] for m in conversa["mensagens"]] == ["professor", "assistente"]
+    assert conversa["mensagens"][0]["texto"] == "tudo bem?"
+
+
+def test_perguntar_em_conversa_inexistente_da_404(cliente, monkeypatch):
+    monkeypatch.setenv("GEMINI_API_KEY", "chave-de-teste")
+    resposta = cliente.post(
+        "/ia/conversas/9999/perguntar",
+        data={"pergunta": "oi"},
+        headers=HEADERS,
+    )
+    assert resposta.status_code == 404
+
+
+def test_config_traz_modelo_ativo_e_lista(cliente):
+    resposta = cliente.get("/ia/config", headers=HEADERS)
+    assert resposta.status_code == 200
+    corpo = resposta.json()
+    assert corpo["modelo"] == "gemini-3.5-flash-lite"
+    assert any(m["id"] == "gemini-3.5-flash" for m in corpo["modelos"])
+    assert "chave_configurada" in corpo
+
+
+def test_trocar_modelo(cliente, tmp_path, monkeypatch):
+    monkeypatch.setattr(
+        "cupcam.ia.preferencias.CAMINHO", str(tmp_path / "ia_config.json")
+    )
+    resposta = cliente.put(
+        "/ia/config", json={"modelo": "gemini-3.5-flash"}, headers=HEADERS
+    )
+    assert resposta.status_code == 200
+    assert cliente.get("/ia/config", headers=HEADERS).json()["modelo"] == (
+        "gemini-3.5-flash"
+    )
+
+
+def test_modelo_desconhecido_da_400(cliente):
+    resposta = cliente.put(
+        "/ia/config", json={"modelo": "modelo-inventado"}, headers=HEADERS
+    )
+    assert resposta.status_code == 400
+
+
+def test_rotas_de_ia_exigem_chave(cliente):
+    """Sem o header de API key, as rotas do assistente nao respondem."""
+    assert cliente.get("/ia/conversas").status_code in (401, 403)
