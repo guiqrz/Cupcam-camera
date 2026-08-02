@@ -145,10 +145,16 @@ def test_prompt_diz_a_data_de_hoje():
     assert "domingo" in texto
 
 
-def test_prompt_proibe_markdown():
-    """A tela mostra texto cru: ** e ## apareceriam como sujeira."""
+def test_prompt_orienta_o_markdown_que_a_tela_desenha():
+    """A tela renderiza um SUBCONJUNTO (ver texto-formatado.tsx no app).
+
+    Antes o prompt proibia Markdown, porque a bolha mostrava o texto cru e '**'
+    aparecia como sujeira. Agora ela formata — mas nao desenha tabela, e o
+    prompt precisa dizer isso pro modelo nao produzir o que a tela nao mostra.
+    """
     texto = montar_prompt_do_assistente("resuma")
-    assert "SEM Markdown" in texto
+    assert "Markdown" in texto
+    assert "tabela" in texto.lower()
 
 
 def test_aspas_no_nome_da_turma_nao_quebram_a_tag():

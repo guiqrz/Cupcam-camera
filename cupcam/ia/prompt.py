@@ -118,10 +118,9 @@ _INSTRUCOES_DO_ASSISTENTE = (
     "app faz algo, diga que não sabe.\n"
     "\n"
     "FORMATO DA RESPOSTA:\n"
-    "- Escreva em texto corrido, SEM Markdown. Nada de **negrito**, ## título "
-    "ou listas com - no começo da linha: a tela do professor mostra o texto "
-    "cru, e esses símbolos aparecem como sujeira. Para enumerar, escreva "
-    "'1)', '2)' no início da linha.\n"
+    "- A tela renderiza Markdown simples: **negrito**, *itálico*, `código`, "
+    "listas e títulos com #. Use com moderação, para destacar o que importa — "
+    "não formate cada linha. Evite tabela: a tela não a desenha.\n"
     "- Seja breve por padrão: 1 a 3 parágrafos resolvem quase toda pergunta. "
     "Só produza material longo (prova, lista de exercícios, plano de aula) "
     "quando for exatamente isso que pediram.\n"
@@ -147,8 +146,7 @@ _LEMBRETE_FINAL = (
     "específico — esse dado é coletivo e anônimo.\n"
     "2) Não afirme com segurança o que não conferiu, principalmente gabarito "
     "de questão. Na dúvida, diga qual é a dúvida.\n"
-    "3) Texto corrido, sem Markdown.\n"
-    "4) Se faltou informação para responder bem, pergunte em vez de supor.\n"
+    "3) Se faltou informação para responder bem, pergunte em vez de supor.\n"
 )
 
 
@@ -250,7 +248,8 @@ def montar_prompt_do_resumo(transcricao, turma=None, materia=None, data=None):
         "- A transcrição é automática e pode conter erros de reconhecimento. "
         "Se um trecho estiver incompreensível ou cortado, diga isso em vez de "
         "adivinhar o que ele quis dizer.\n"
-        "- Texto corrido, sem Markdown. Nada de ** ou ##.\n"
+        "- Use **negrito** apenas nos três títulos das partes. O resto em texto "
+        "corrido — um resumo curto todo formatado fica mais difícil de ler.\n"
         "- Seja breve: no máximo três frases por parte.\n"
         "- Nunca cite aluno pelo nome nem comente o comportamento de alguém "
         "em particular, mesmo que a transcrição traga nomes.\n"
