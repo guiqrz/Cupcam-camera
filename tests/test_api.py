@@ -2068,3 +2068,69 @@ def test_modelo_desconhecido_da_400(cliente):
 def test_rotas_de_ia_exigem_chave(cliente):
     """Sem o header de API key, as rotas do assistente nao respondem."""
     assert cliente.get("/ia/conversas").status_code in (401, 403)
+
+
+def test_resumo_devolve_o_texto_do_modelo(cliente, monkeypatch):
+    """Caminho feliz do botao "Resumir aula" do relatorio."""
+    from cupcam.persistencia import banco
+
+    monkeypatch.setenv("GEMINI_API_KEY", "chave-de-teste")
+    monkeypatch.setattr(
+        "cupcam.web.api.chat_ia.resumir_aula",
+        lambda *args, **kwargs: {
+            "resumo": "Conteúdo dado — mitose.",
+            "modelo": "gemini-3.5-flash-lite",
+        },
+    )
+    turma_id = _criar_turma()
+    sessao_id = _criar_sessao(turma_id)
+    banco.gravar_transcricao(sessao_id, "aula sobre mitose", "parakeet", 42, [])
+
+    resposta = cliente.post(f"/sessoes/{sessao_id}/resumo", headers=HEADERS)
+
+    assert resposta.status_code == 200
+    assert resposta.json()["resumo"] == "Conteúdo dado — mitose."
+
+
+def test_resumo_sem_transcricao_da_404(cliente, monkeypatch):
+    """Aula que nao gravou audio. Caso NORMAL — a tela nem mostra o botao."""
+    monkeypatch.setenv("GEMINI_API_KEY", "chave-de-teste")
+    turma_id = _criar_turma()
+    sessao_id = _criar_sessao(turma_id)
+
+    resposta = cliente.post(f"/sessoes/{sessao_id}/resumo", headers=HEADERS)
+
+    assert resposta.status_code == 404
+
+
+def test_resumo_com_transcricao_em_andamento_da_409(cliente, monkeypatch):
+    """409 e nao 404: a transcricao EXISTE, so' nao terminou.
+
+    Sao mensagens diferentes pro professor — "esta aula nao tem audio" versus
+    "tente daqui a pouco".
+    """
+    from cupcam.persistencia import banco
+
+    monkeypatch.setenv("GEMINI_API_KEY", "chave-de-teste")
+    turma_id = _criar_turma()
+    sessao_id = _criar_sessao(turma_id)
+    # Linha criada mas nao concluida: e' o estado "transcrevendo".
+    banco.iniciar_transcricao(sessao_id, duracao_seg=60)
+
+    resposta = cliente.post(f"/sessoes/{sessao_id}/resumo", headers=HEADERS)
+
+    assert resposta.status_code == 409
+
+
+def test_resumo_sem_chave_da_503(cliente, monkeypatch):
+    """Capacidade nao configurada, nao bug: o resto do app funciona."""
+    from cupcam.persistencia import banco
+
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    turma_id = _criar_turma()
+    sessao_id = _criar_sessao(turma_id)
+    banco.gravar_transcricao(sessao_id, "aula sobre mitose", "parakeet", 42, [])
+
+    resposta = cliente.post(f"/sessoes/{sessao_id}/resumo", headers=HEADERS)
+
+    assert resposta.status_code == 503
