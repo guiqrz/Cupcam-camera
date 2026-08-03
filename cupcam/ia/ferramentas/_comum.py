@@ -58,9 +58,23 @@ def formatar_tabela(cabecalhos, linhas):
     o modelo escrever a tabela e' deixa-lo omitir uma linha ou trocar um digito
     de RA sem que ninguem perceba. O texto daqui sai do MESMO dict que vai ser
     gravado.
+
+    Levanta ValueError se alguma linha tiver numero diferente de valores que
+    cabecalhos — uma coluna cortada em silencio seria a tabela mentindo sobre o
+    que vai ser gravado, o mesmo dano que esta funcao tentaria impedir do lado
+    do modelo. Nao ha' teste cobrindo esse caso, e erro de programacao de quem
+    chama (montando a tabela errada), nao entrada do professor — entao estourar
+    e' o certo.
     """
     if not linhas:
         return ""
+    num_cabecalhos = len(cabecalhos)
+    for i, linha in enumerate(linhas):
+        if len(linha) != num_cabecalhos:
+            raise ValueError(
+                f"linha {i} tem {len(linha)} valores, mas cabecalhos tem "
+                f"{num_cabecalhos}"
+            )
     colunas = list(zip(cabecalhos, *linhas))
     larguras = [max(len(str(valor)) for valor in coluna) for coluna in colunas]
     def _linha(valores):

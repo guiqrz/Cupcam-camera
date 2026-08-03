@@ -1,5 +1,6 @@
 """Testes do portao de confirmacao compartilhado."""
 
+import pytest
 from cupcam.ia.ferramentas import _comum
 
 
@@ -39,3 +40,14 @@ def test_formatar_tabela_alinha_as_colunas():
 def test_formatar_tabela_sem_linhas_devolve_vazio():
     """Tabela vazia viraria um cabecalho solto, que o modelo leria como lista de zero."""
     assert _comum.formatar_tabela(["RA"], []) == ""
+
+
+def test_formatar_tabela_recusa_linha_com_colunas_a_menos():
+    """Coluna cortada em silencio faria a tabela mentir sobre o que sera' gravado."""
+    with pytest.raises(ValueError):
+        _comum.formatar_tabela(["RA", "NOME"], [["10234"]])
+
+
+def test_formatar_tabela_recusa_linha_com_colunas_a_mais():
+    with pytest.raises(ValueError):
+        _comum.formatar_tabela(["RA"], [["10234", "sobrando"]])
