@@ -24,8 +24,10 @@ Desenho, em tres regras:
    e' so' a fronteira: validar, traduzir turma -> id e formatar o retorno pro
    modelo.
 
-Escopo do v1 (fechado com o usuario): cadastrar aluno e listar turmas. Deletar e
-editar por voz ficam de fora — errar um delete apaga historico de presenca.
+Escopo do v1 (fechado com o usuario): cadastrar e editar aluno, e listar
+turmas. Editar NUNCA troca o RA (ver editar_aluno) — so' a tela de
+Administracao corrige RA. Deletar por voz continua de fora — errar um delete
+apaga historico de presenca.
 """
 
 from cupcam.ia.ferramentas import aluno, consulta
@@ -39,12 +41,13 @@ EXECUTORES = {
     "buscar_aluno": consulta._buscar_aluno,
     "ver_grade": consulta._ver_grade,
     "cadastrar_alunos": aluno._cadastrar_alunos,
+    "editar_aluno": aluno._editar_aluno,
 }
 
 # Quem recebe os arquivos anexados a' mensagem. Fica explicito (e nao "toda
 # ferramenta ganha anexos") pra uma ferramenta futura nao passar a receber a
 # foto do aluno sem que alguem tenha decidido isso.
-FERRAMENTAS_COM_ANEXO = {"cadastrar_alunos"}
+FERRAMENTAS_COM_ANEXO = {"cadastrar_alunos", "editar_aluno"}
 
 
 def executar(nome, argumentos, anexos=None, **extras):
@@ -220,6 +223,58 @@ def declaracoes():
                     },
                 },
                 "required": ["alunos"],
+            },
+        },
+        {
+            "name": "editar_aluno",
+            "description": (
+                "Altera o nome, a turma e/ou a foto de um aluno JÁ cadastrado, "
+                "identificado pelo RA. Omita os campos que não mudam — campo "
+                "omitido significa manter, nunca apagar. NÃO troca o RA: se o "
+                "professor pedir isso, explique que a correção de RA é feita "
+                "pela tela de Administração, porque o RA amarra o histórico de "
+                "presença. Chame primeiro sem confirmado, mostre o campo "
+                "'resumo' literalmente e só então chame com confirmado=true. "
+                "Não use para cadastrar aluno novo: para isso existe "
+                "cadastrar_alunos."
+            ),
+            "parameters_json_schema": {
+                "type": "object",
+                "properties": {
+                    "ra": {
+                        "type": "string",
+                        "description": (
+                            "RA do aluno a alterar. Use buscar_aluno se não souber."
+                        ),
+                    },
+                    "nome": {
+                        "type": "string",
+                        "description": "Nome novo. Omita para manter o atual.",
+                    },
+                    "turma": {
+                        "type": "string",
+                        "description": (
+                            "Nome da turma nova. Omita para manter a atual."
+                        ),
+                    },
+                    "foto": {
+                        "type": "string",
+                        "description": (
+                            "Nome do arquivo anexado nesta mensagem que passa a "
+                            "ser o rosto deste aluno. Só preencha quando tiver "
+                            "certeza de quem é a foto. Omita para manter a foto "
+                            "atual."
+                        ),
+                    },
+                    "confirmado": {
+                        "type": "boolean",
+                        "description": (
+                            "true apenas depois que o professor confirmou as "
+                            "alterações nesta conversa."
+                        ),
+                    },
+                },
+                "required": ["ra"],
             },
         },
     ]

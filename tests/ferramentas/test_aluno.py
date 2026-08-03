@@ -11,8 +11,9 @@ foto sem rosto, anexo inexistente) continuam valendo no lote.
 import pytest
 
 import cupcam.persistencia.banco as _banco
-from cupcam.gestao import turmas
+from cupcam.gestao import alunos, turmas
 from cupcam.ia.ferramentas import aluno, consulta
+from cupcam.persistencia.banco import get_connection
 
 
 # --- Propor sem gravar --------------------------------------------------------
@@ -438,3 +439,113 @@ def test_proposta_com_foto_mostra_qual_arquivo_sera_usado(banco):
 
     assert resposta["precisa_confirmacao"] is True
     assert resposta["proposta"][0]["foto"] == "ana.jpg"
+
+
+# --- Editar aluno (Task 5) -----------------------------------------------------
+# O RA e' a chave do aluno em chamada/presenca/historico: estes testes provam
+# que editar_aluno nunca o troca, mesmo confirmado, e que campo omitido
+# significa "manter", nunca "apagar".
+
+def test_editar_recusa_troca_de_ra_mesmo_confirmado(banco):
+    """O RA amarra a presenca ja' gravada. Trocar por voz desamarraria o historico."""
+    turma_id = turmas.cadastrar_turma("3A", "sala-01")
+    alunos.cadastrar_aluno_por_id("10234", "Ana Souza", turma_id)
+
+    resposta = aluno._editar_aluno(
+        {"confirmado": True, "ra": "10234", "ra_novo": "99999"}
+    )
+
+    assert resposta["ok"] is False
+    assert "RA" in resposta["erro"]
+    assert consulta._buscar_aluno({"termo": "10234"})["alunos"][0]["nome"] == "Ana Souza"
+
+
+def test_editar_sem_confirmacao_nao_grava(banco):
+    turma_id = turmas.cadastrar_turma("3A", "sala-01")
+    alunos.cadastrar_aluno_por_id("10234", "Ana Souza", turma_id)
+
+    resposta = aluno._editar_aluno({"ra": "10234", "nome": "Ana Soares"})
+
+    assert resposta["precisa_confirmacao"] is True
+    assert consulta._buscar_aluno({"termo": "10234"})["alunos"][0]["nome"] == "Ana Souza"
+
+
+def test_resumo_mostra_o_valor_antigo_e_o_novo(banco):
+    turma_id = turmas.cadastrar_turma("3A", "sala-01")
+    alunos.cadastrar_aluno_por_id("10234", "Ana Souza", turma_id)
+
+    resposta = aluno._editar_aluno({"ra": "10234", "nome": "Ana Soares"})
+
+    assert "Ana Souza" in resposta["resumo"]
+    assert "Ana Soares" in resposta["resumo"]
+
+
+def test_editar_so_o_nome_mantem_a_turma(banco):
+    """Campo omitido significa "nao mexer", nunca "apagar"."""
+    turma_a = turmas.cadastrar_turma("3A", "sala-01")
+    alunos.cadastrar_aluno_por_id("10234", "Ana Souza", turma_a)
+
+    aluno._editar_aluno({"confirmado": True, "ra": "10234", "nome": "Ana Soares"})
+
+    achado = consulta._buscar_aluno({"termo": "10234"})["alunos"][0]
+    assert achado["nome"] == "Ana Soares"
+    assert achado["turma"] == "3A"
+
+
+def test_mudar_de_turma(banco):
+    turma_a = turmas.cadastrar_turma("3A", "sala-01")
+    turmas.cadastrar_turma("3B", "sala-02")
+    alunos.cadastrar_aluno_por_id("10234", "Ana Souza", turma_a)
+
+    resposta = aluno._editar_aluno({"confirmado": True, "ra": "10234", "turma": "3B"})
+
+    assert resposta["ok"] is True
+    assert consulta._buscar_aluno({"termo": "10234"})["alunos"][0]["turma"] == "3B"
+
+
+def test_trocar_a_foto_nomeia_o_arquivo_na_proposta(banco):
+    turma_id = turmas.cadastrar_turma("3A", "sala-01")
+    alunos.cadastrar_aluno_por_id("10234", "Ana Souza", turma_id)
+
+    resposta = aluno._editar_aluno(
+        {"ra": "10234", "foto": "nova.jpg"},
+        anexos=[{"nome": "nova.jpg", "dados": b"boa"}],
+    )
+
+    assert "nova.jpg" in resposta["resumo"]
+
+
+def test_trocar_a_foto_grava_o_embedding_novo(banco):
+    turma_id = turmas.cadastrar_turma("3A", "sala-01")
+    alunos.cadastrar_aluno_por_id("10234", "Ana Souza", turma_id)
+
+    resposta = aluno._editar_aluno(
+        {"confirmado": True, "ra": "10234", "foto": "nova.jpg"},
+        anexos=[{"nome": "nova.jpg", "dados": b"boa"}],
+        gerar_embedding=lambda dados: b"embedding-novo",
+        gerar_thumb=lambda dados: b"thumb-novo",
+    )
+
+    assert resposta["ok"] is True
+    with get_connection() as conn:
+        linha = conn.execute(
+            "SELECT embedding FROM faces_cadastradas WHERE aluno_ra = ?", ("10234",)
+        ).fetchone()
+    assert linha["embedding"] == b"embedding-novo"
+
+
+def test_editar_aluno_inexistente_recusa(banco):
+    resposta = aluno._editar_aluno({"confirmado": True, "ra": "00000", "nome": "X"})
+
+    assert resposta["ok"] is False
+    assert "00000" in resposta["erro"]
+
+
+def test_editar_sem_nenhum_campo_recusa(banco):
+    """Sem campo a mudar nao ha' o que confirmar — evita um "pode" vazio."""
+    turma_id = turmas.cadastrar_turma("3A", "sala-01")
+    alunos.cadastrar_aluno_por_id("10234", "Ana Souza", turma_id)
+
+    resposta = aluno._editar_aluno({"ra": "10234"})
+
+    assert resposta["ok"] is False

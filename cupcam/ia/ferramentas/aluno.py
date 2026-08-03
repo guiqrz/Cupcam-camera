@@ -9,6 +9,7 @@ from cupcam.ia.ferramentas._comum import (
     formatar_tabela,
     pedir_confirmacao,
 )
+from cupcam.persistencia.banco import get_connection
 
 
 def _validar_um(item, anexos):
@@ -164,4 +165,133 @@ def _cadastrar_alunos(argumentos, anexos=None, gerar_embedding=None, gerar_thumb
             "ainda não o reconhece: a foto precisa ser anexada pela tela de "
             "Administração."
         ),
+    }
+
+
+def _editar_aluno(argumentos, anexos=None, gerar_embedding=None, gerar_thumb=None):
+    """Edita nome, turma e/ou foto de um aluno. O RA NUNCA muda.
+
+    Campo omitido significa "nao mexer", nunca "apagar" — a mesma semantica do
+    acao_foto="manter" de gestao/alunos.py.
+
+    Recusar ra_novo e' explicito, e nao um esquecimento: o RA e' chave em
+    chamada/presenca/historico, e troca-lo por voz desamarraria a presenca ja'
+    gravada do aluno a quem ela pertence. Correcao de RA so' pela tela de
+    Administracao, onde o professor ve' o registro inteiro.
+    """
+    if _texto(argumentos.get("ra_novo")):
+        return {
+            "ok": False,
+            "erro": (
+                "não é possível trocar o RA por aqui: ele é a chave do aluno na "
+                "chamada e no histórico de presença. Se o RA está errado, o "
+                "professor precisa corrigir pela tela de Administração."
+            ),
+        }
+
+    ra = _texto(argumentos.get("ra"))
+    if not ra:
+        return {
+            "ok": False,
+            "erro": "informe o RA do aluno a editar. Use buscar_aluno se não souber.",
+        }
+
+    with get_connection() as conn:
+        atual = conn.execute(
+            """
+            SELECT alunos.nome, alunos.turma_id, turmas.nome AS turma
+            FROM alunos JOIN turmas ON turmas.id = alunos.turma_id
+            WHERE alunos.ra = ?
+            """,
+            (ra,),
+        ).fetchone()
+    if atual is None:
+        return {
+            "ok": False,
+            "erro": f"nenhum aluno cadastrado com o RA {ra!r}. Confira com buscar_aluno.",
+        }
+
+    nome_novo = _texto(argumentos.get("nome")) or atual["nome"]
+    turma_nova = _texto(argumentos.get("turma"))
+    turma_id = atual["turma_id"]
+    if turma_nova:
+        turma_id = _buscar_turma_por_nome(turma_nova)
+        if turma_id is None:
+            return {
+                "ok": False,
+                "erro": f"a turma {turma_nova!r} não está cadastrada.",
+            }
+
+    nome_da_foto = _texto(argumentos.get("foto"))
+    anexo = None
+    if nome_da_foto:
+        anexo = _achar_anexo(nome_da_foto, anexos)
+        if anexo is None:
+            disponiveis = [_texto(a.get("nome")) for a in anexos or []]
+            return {
+                "ok": False,
+                "erro": (
+                    f"não há nenhum anexo chamado {nome_da_foto!r} nesta mensagem"
+                    + (f". Anexos recebidos: {', '.join(disponiveis)}." if disponiveis else ".")
+                    + " Não invente o nome do arquivo."
+                ),
+            }
+
+    mudancas = []
+    if nome_novo != atual["nome"]:
+        mudancas.append(["nome", atual["nome"], nome_novo])
+    if turma_nova and turma_id != atual["turma_id"]:
+        mudancas.append(["turma", atual["turma"], turma_nova])
+    if anexo is not None:
+        mudancas.append(["foto", "(a atual)", nome_da_foto])
+
+    if not mudancas:
+        return {
+            "ok": False,
+            "erro": (
+                "nada a alterar: os valores informados são iguais aos atuais. "
+                "Pergunte ao professor o que ele quer mudar."
+            ),
+        }
+
+    if not argumentos.get("confirmado"):
+        resumo = (
+            f"Vou alterar o aluno {atual['nome']} (RA {ra}):\n\n"
+            + formatar_tabela(["CAMPO", "DE", "PARA"], mudancas)
+        )
+        return pedir_confirmacao(resumo, {"ra": ra, "mudancas": mudancas})
+
+    embedding = thumb = None
+    acao_foto = "manter"
+    if anexo is not None:
+        gerar_embedding = gerar_embedding or gestao_alunos.gerar_embedding_de_bytes
+        gerar_thumb = gerar_thumb or gestao_alunos.gerar_thumbnail_de_bytes
+        try:
+            embedding = gerar_embedding(anexo["dados"])
+            thumb = gerar_thumb(anexo["dados"])
+            acao_foto = "nova"
+        except Exception as erro:
+            # Nada e' alterado: gravar o nome novo e perder a foto deixaria o
+            # professor achando que a troca inteira deu certo.
+            return {
+                "ok": False,
+                "erro": (
+                    f"não deu para usar a foto {nome_da_foto!r}: {erro} Nada foi "
+                    "alterado. Peça outra foto, com o rosto visível."
+                ),
+            }
+
+    try:
+        gestao_alunos.editar_aluno(
+            ra, nome_novo, turma_id,
+            embedding=embedding, thumb=thumb, acao_foto=acao_foto,
+        )
+    except Exception as erro:
+        return {"ok": False, "erro": f"não foi possível editar: {erro}"}
+
+    return {
+        "ok": True,
+        "ra": ra,
+        "alteracoes": mudancas,
+        "aviso": "Diga ao professor exatamente o que mudou, campo por campo.",
     }
