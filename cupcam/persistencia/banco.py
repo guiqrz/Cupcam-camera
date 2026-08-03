@@ -122,7 +122,12 @@ CREATE TABLE IF NOT EXISTS transcricoes (
     estado       TEXT NOT NULL DEFAULT 'pronta',
     -- Motivo da falha, lido pelo professor na tela horas depois. NULL quando
     -- nao houve falha.
-    erro         TEXT
+    erro         TEXT,
+    -- Instante em que o microfone abriu. E' a ancora que converte o tempo
+    -- relativo dos trechos ("segundo 40") em horario de relogio, pra cruzar a
+    -- fala do professor com a atencao da turma. NULL nas transcricoes gravadas
+    -- antes desta coluna existir: ali o cruzamento simplesmente nao e' possivel.
+    gravacao_iniciada_em TEXT
 );
 
 -- Trechos com tempo. Existem desde a primeira versao mesmo sem consumidor: sao
@@ -248,6 +253,26 @@ def _migrar_colunas_transcricao(conn):
         conn.execute("ALTER TABLE transcricoes ADD COLUMN estado TEXT NOT NULL DEFAULT 'pronta'")
     if "erro" not in colunas:
         conn.execute("ALTER TABLE transcricoes ADD COLUMN erro TEXT")
+
+
+def _migrar_coluna_gravacao_iniciada(conn):
+    """Adiciona transcricoes.gravacao_iniciada_em num banco que nao a tenha.
+
+    E' o instante em que o microfone abriu. Sem ela, os trechos da transcricao
+    tem tempo RELATIVO ("do segundo 40 ao 52") e o engajamento tem timestamp
+    ABSOLUTO — os dois nunca se encontram, e nao da' pra dizer "a turma dispersou
+    enquanto voce explicava X".
+
+    Sem default: transcricao antiga fica NULL, que e' a verdade — o instante nao
+    foi gravado e nao da' pra deduzir. `gerada_em` NAO serve de substituto: e' a
+    hora em que o MODELO terminou, minutos ou horas depois da aula. Quem lê
+    precisa tratar o NULL como "nao da' pra cruzar", nunca chutar.
+    """
+    colunas = {
+        r["name"] for r in conn.execute("PRAGMA table_info(transcricoes)").fetchall()
+    }
+    if "gravacao_iniciada_em" not in colunas:
+        conn.execute("ALTER TABLE transcricoes ADD COLUMN gravacao_iniciada_em TEXT")
 
 
 def _migrar_coluna_anexos(conn):
@@ -384,6 +409,7 @@ def inicializar_banco():
         _migrar_coluna_cor_materia(conn)
         _migrar_turma_aula(conn)
         _migrar_colunas_transcricao(conn)
+        _migrar_coluna_gravacao_iniciada(conn)
         _migrar_coluna_anexos(conn)
 
 
@@ -814,7 +840,9 @@ ESTADO_PRONTA = "pronta"
 ESTADO_FALHOU = "falhou"
 
 
-def iniciar_transcricao(sessao_id, duracao_seg=None, dias_retencao=60):
+def iniciar_transcricao(
+    sessao_id, duracao_seg=None, dias_retencao=60, gravacao_iniciada_em=None
+):
     """Cria a linha da transcricao ANTES de transcrever. Devolve o id.
 
     Nasce com texto vazio e modelo vazio de proposito: o que importa neste
@@ -834,14 +862,28 @@ def iniciar_transcricao(sessao_id, duracao_seg=None, dias_retencao=60):
 
     `expira_em` ja e' calculado aqui: o prazo conta do momento em que o audio
     foi capturado, nao de quando o modelo terminou.
+
+    `gravacao_iniciada_em` ("YYYY-MM-DD HH:MM:SS") e' o instante em que o
+    microfone abriu — a ancora que converte o tempo relativo dos trechos em
+    horario de relogio. Aceita None: audio gravado antes desta coluna existir,
+    ou caminho que nao sabe informar. Nesse caso o cruzamento com engajamento
+    fica indisponivel pra aquela aula, e quem le trata como "nao da' pra dizer"
+    em vez de estimar.
     """
     with get_connection() as conn:
         cursor = conn.execute(
             "INSERT INTO transcricoes "
-            "(sessao_id, texto, modelo, duracao_seg, gerada_em, expira_em, estado) "
+            "(sessao_id, texto, modelo, duracao_seg, gerada_em, expira_em, estado, "
+            " gravacao_iniciada_em) "
             "VALUES (?, '', '', ?, datetime('now', 'localtime'), "
-            "        datetime('now', 'localtime', ?), ?)",
-            (sessao_id, duracao_seg, f"{dias_retencao} days", ESTADO_TRANSCREVENDO),
+            "        datetime('now', 'localtime', ?), ?, ?)",
+            (
+                sessao_id,
+                duracao_seg,
+                f"{dias_retencao} days",
+                ESTADO_TRANSCREVENDO,
+                gravacao_iniciada_em,
+            ),
         )
         return cursor.lastrowid
 

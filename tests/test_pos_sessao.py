@@ -1,3 +1,6 @@
+import datetime
+import os
+
 import pytest
 import wave
 
@@ -30,8 +33,11 @@ class _Espia:
         self.concluiu = []
         self.falhou = []
 
-    def iniciar(self, sessao_id, duracao_seg=None):
+    def iniciar(self, sessao_id, duracao_seg=None, gravacao_iniciada_em=None):
         self.iniciou.append((sessao_id, duracao_seg))
+        # Guardado a parte pra os testes antigos continuarem comparando a tupla
+        # (sessao_id, duracao) sem saber desta coluna.
+        self.gravacao_iniciada_em = gravacao_iniciada_em
         return 77  # id da transcricao
 
     def concluir(self, **kwargs):
@@ -484,3 +490,66 @@ def test_transcricao_pronta_apaga_o_wav_com_retencao_desligada(tmp_path, monkeyp
     )
 
     assert not caminho.exists(), "sem retencao, o WAV tem que sumir na hora"
+
+
+def _wav_real(caminho, segundos, taxa=16000):
+    """WAV valido de `segundos` de silencio, pra _duracao_do_wav ler de verdade."""
+    with wave.open(str(caminho), "wb") as arquivo:
+        arquivo.setnchannels(1)
+        arquivo.setsampwidth(2)
+        arquivo.setframerate(taxa)
+        arquivo.writeframes(b"\x00\x00" * taxa * segundos)
+    return caminho
+
+
+def test_inicio_da_gravacao_e_o_fim_menos_a_duracao(tmp_path):
+    """A ancora que liga a transcricao ao engajamento.
+
+    Os trechos da transcricao tem tempo RELATIVO ("do segundo 40 ao 52") e o
+    engajamento e' gravado com horario de RELOGIO. Sem saber quando o microfone
+    abriu, os dois nunca se cruzam — e a IA nao consegue dizer "a turma dispersou
+    enquanto voce explicava X".
+
+    Como a transcricao roda depois da aula, num processo separado, o instante e'
+    deduzido do arquivo: mtime (quando fechou) menos a duracao.
+    """
+    caminho = _wav_real(tmp_path / "sessao-90-1.wav", segundos=30)
+
+    # Fecha o arquivo num horario conhecido pra conta ser verificavel.
+    fechou_em = datetime.datetime(2026, 8, 2, 14, 30, 0)
+    os.utime(caminho, (fechou_em.timestamp(), fechou_em.timestamp()))
+
+    inicio = pos_sessao._inicio_da_gravacao(str(caminho), duracao_seg=30)
+
+    assert inicio == "2026-08-02 14:29:30", (
+        "30s de audio fechado as 14:30:00 comecou as 14:29:30"
+    )
+
+
+def test_sem_duracao_nao_inventa_ancora(tmp_path):
+    """WAV ilegivel devolve None, e None significa 'nao da' pra cruzar'.
+
+    Chutar uma ancora seria pior que nao ter: a IA cruzaria a fala do professor
+    com a atencao de outro momento da aula e afirmaria isso com confianca.
+    """
+    caminho = _wav(tmp_path, "sessao-91-1.wav", conteudo=b"nao sou um wav")
+
+    assert pos_sessao._inicio_da_gravacao(str(caminho), duracao_seg=None) is None
+
+
+def test_ancora_chega_no_banco_pelo_caminho_de_producao(tmp_path, monkeypatch):
+    """O valor precisa CHEGAR no iniciar_transcricao, nao so' ser calculavel."""
+    monkeypatch.setattr(pos_sessao, "MANTER_AUDIO", True)
+
+    caminho = _wav_real(tmp_path / "sessao-92-1.wav", segundos=10)
+    fechou_em = datetime.datetime(2026, 8, 2, 9, 15, 20)
+    os.utime(caminho, (fechou_em.timestamp(), fechou_em.timestamp()))
+
+    espia = _Espia()
+    _processar(
+        caminho, espia, lambda c: {"texto": "bom dia", "modelo": "fake", "trechos": []}
+    )
+
+    assert espia.gravacao_iniciada_em == "2026-08-02 09:15:10", (
+        "o inicio da gravacao tem que chegar em iniciar_transcricao"
+    )

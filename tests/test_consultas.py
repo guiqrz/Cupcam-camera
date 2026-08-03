@@ -1231,3 +1231,81 @@ def test_montar_aulas_da_turma_aula_em_andamento_nao_tem_fim_real(banco_temporar
     assert card["em_andamento"] is True
     assert card["hora_real_inicio"] == "10:00"
     assert card["hora_real_fim"] is None
+
+
+# --- Aluno cadastrado DEPOIS do inicio da sessao (bug de 03/08/2026) ---------
+
+def test_aluno_cadastrado_depois_do_inicio_aparece_na_chamada(banco_temporario):
+    """A tela de Chamada precisa mostrar os alunos ATUAIS da turma.
+
+    Bug visto pelo usuario em 03/08/2026: a coordenacao cadastrou 3 alunos na
+    12A e nenhum aparecia na chamada. Causa: iniciar_sessao() cria as linhas de
+    `chamada` uma vez, no comeco da aula — quem entra na turma depois nunca
+    ganha linha naquela sessao, e a consulta partia de `chamada`, entao o aluno
+    sumia da tela.
+
+    A correcao parte de `alunos` (quem esta na turma AGORA) e traz a presenca
+    por LEFT JOIN. Sem linha de chamada = ausente, que e' o default correto.
+    """
+    turma_id = _criar_turma()
+    _criar_aluno("202601", "Guilherme", turma_id)
+    sessao_id = _criar_sessao(turma_id)
+    _marcar_chamada(sessao_id, "202601", presente=1, detectado=1)
+
+    # Cadastrado DEPOIS da sessao comecar: nao tem linha em `chamada`.
+    _criar_aluno("202699", "Aluno Novo", turma_id)
+
+    chamada = consultas.buscar_chamada_da_sessao(sessao_id)
+
+    ras = [linha["ra"] for linha in chamada]
+    assert "202699" in ras
+    novo = next(l for l in chamada if l["ra"] == "202699")
+    assert novo["presente"] == 0
+    assert novo["detectado_automaticamente"] == 0
+    assert novo["confirmado_professor"] == 0
+
+
+def test_aluno_de_outra_turma_nao_entra_na_chamada(banco_temporario):
+    """Partir de `alunos` nao pode vazar aluno de turma vizinha pra sessao."""
+    turma_id = _criar_turma()
+    outra_turma = _criar_turma(nome="9B", sala_id="sala_9B")
+    _criar_aluno("202601", "Guilherme", turma_id)
+    _criar_aluno("909090", "De Outra Turma", outra_turma)
+    sessao_id = _criar_sessao(turma_id)
+
+    ras = [linha["ra"] for linha in consultas.buscar_chamada_da_sessao(sessao_id)]
+
+    assert ras == ["202601"]
+
+
+def test_contagem_da_tela_conta_o_aluno_novo(banco_temporario):
+    """O total da tela vinha das linhas de chamada — ficava menor que a turma."""
+    turma_id = _criar_turma()
+    _criar_aluno("202601", "Guilherme", turma_id)
+    sessao_id = _criar_sessao(turma_id)
+    _marcar_chamada(sessao_id, "202601", presente=1)
+    _criar_aluno("202699", "Aluno Novo", turma_id)
+
+    montada = consultas.montar_chamada_da_sessao(sessao_id)
+
+    assert montada["resumo"]["total"] == 2
+    assert montada["resumo"]["presentes"] == 1
+
+
+def test_aluno_movido_para_outra_turma_sai_da_chamada(banco_temporario):
+    """Aluno transferido nao pode continuar na chamada da turma antiga.
+
+    Efeito colateral de partir de `alunos`: a lista passa a refletir a turma
+    ATUAL, o que e' o comportamento certo — a chamada de hoje e' de quem esta na
+    turma hoje.
+    """
+    turma_id = _criar_turma()
+    outra_turma = _criar_turma(nome="9B", sala_id="sala_9B")
+    _criar_aluno("202601", "Guilherme", turma_id)
+    sessao_id = _criar_sessao(turma_id)
+    _marcar_chamada(sessao_id, "202601", presente=1)
+
+    with banco.get_connection() as conn:
+        conn.execute("UPDATE alunos SET turma_id = ? WHERE ra = ?", (outra_turma, "202601"))
+
+    assert consultas.buscar_chamada_da_sessao(sessao_id) == []

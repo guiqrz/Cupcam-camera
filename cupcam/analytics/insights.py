@@ -44,6 +44,18 @@ LEITURAS_MINIMAS_QUEDA = 30
 # pausa naquele minuto" pra "varie o formato".
 LIMIAR_DESATENCAO_MEDIA_ALTA = 0.4
 
+# Parametros do "pause procedure" (Ruhl, Hughes & Schloss, 1987; revisao em
+# PMC4190777) — a intervencao mais bem documentada pra queda de atencao em aula
+# expositiva. O estudo original usou 3 pausas de 2 min numa aula de 45 min; a
+# revisao consolida 2-3 min por pausa. Ficam como constante e nao soltos no
+# texto porque sao NUMEROS DE PESQUISA: se mudarem, mudam por evidencia nova.
+#
+# O que os alunos fazem na pausa e' o que importa (comparar anotacoes em duplas,
+# explicar a ideia ao colega) — "pausa" sozinha nao e' a recomendacao. Por isso a
+# atividade aparece junto do numero em toda mensagem.
+PAUSA_RECOMENDADA_MIN = "2 a 3"
+PAUSAS_POR_AULA = 3
+
 # Quanto a desatencao media precisa mudar (pra mais ou pra menos) entre uma
 # sessao e o historico pra contar como melhora/piora de verdade. Variacao menor
 # ou igual a isso e' considerada ruido — a tendencia fica "estavel".
@@ -297,13 +309,18 @@ def _gerar_recomendacao(resumo, queda):
     for janela in queda["janelas"][:3]:
         recomendacoes.append(
             f"Queda de atenção sustentada aos ~{janela['minuto_inicio']}min. "
-            "Considere uma pausa ou dinâmica nesse ponto da aula."
+            f"Uma pausa de {PAUSA_RECOMENDADA_MIN} minutos nesse ponto, com os "
+            "alunos comparando e completando anotações em duplas, é a "
+            "intervenção mais bem documentada para isso (Ruhl et al., 1987)."
         )
 
     if resumo["desatencao_media"] >= LIMIAR_DESATENCAO_MEDIA_ALTA:
         recomendacoes.append(
-            "A desatenção média da turma ficou alta ao longo da aula. "
-            "Considere variar o formato (mais interação, exemplos práticos, pausas curtas)."
+            "A desatenção média da turma ficou alta ao longo da aula — o ponto "
+            f"não é um momento isolado. Cerca de {PAUSAS_POR_AULA} pausas curtas "
+            "distribuídas na aula, e verificar o entendimento da turma inteira "
+            "(mini-lousa, think-pair-share) em vez de perguntar 'alguém tem "
+            "dúvida?', são as mudanças de formato com evidência mais sólida."
         )
 
     if not recomendacoes:

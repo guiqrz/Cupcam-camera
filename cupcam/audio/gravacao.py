@@ -16,6 +16,7 @@ import os
 import re
 import threading
 import wave
+from datetime import datetime
 
 # Nome do WAV de um trecho: sessao-{id}-{n}.wav, com n comecando em 1.
 _PADRAO_TRECHO = re.compile(r"^sessao-(\d+)-(\d+)\.wav$")
@@ -190,12 +191,19 @@ class GravadorDeAudio:
         self._thread = None
         self._parar_pedido = threading.Event()
         self.gravando = False
+        # Preenchido em `iniciar()`. None enquanto nunca gravou.
+        self.iniciada_em = None
 
     def iniciar(self):
         """Comeca a capturar. Idempotente: chamar duas vezes nao duplica."""
         if self.gravando:
             return
         self._backend.gravar(self._taxa)
+        # Instante em que o microfone abriu. E' o que transforma o tempo
+        # RELATIVO dos trechos da transcricao ("segundo 40") em horario de
+        # relogio — sem ele nao da' pra cruzar o que o professor falou com a
+        # atencao da turma, que e' gravada com timestamp absoluto.
+        self.iniciada_em = datetime.now()
         self.gravando = True
         self._parar_pedido.clear()
         self._thread = threading.Thread(target=self._consumir, daemon=True)

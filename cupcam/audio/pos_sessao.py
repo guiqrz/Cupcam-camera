@@ -51,6 +51,33 @@ def _duracao_do_wav(caminho):
         return None
 
 
+def _inicio_da_gravacao(caminho, duracao_seg):
+    """Instante em que o microfone abriu, deduzido do proprio WAV.
+
+    A transcricao roda num processo SEPARADO, depois da aula — ele nao tem o
+    objeto do gravador nem o relogio do momento da captura. O que sobra em
+    disco e' o arquivo: a data de modificacao e' quando a gravacao FECHOU, e
+    subtrair a duracao devolve quando ela abriu.
+
+    Nao e' estimativa grosseira: o WAV e' escrito de uma vez em `parar()`, entao
+    a mtime cai no fim da captura, e a duracao vem do proprio cabecalho do
+    arquivo. O erro fica na casa do tempo de escrita — desprezivel diante dos
+    ~15s entre duas leituras de engajamento.
+
+    Devolve None quando nao da' pra saber (arquivo ilegivel, duracao
+    desconhecida). None e' resultado honesto: melhor a IA dizer que nao consegue
+    cruzar do que cruzar com uma ancora inventada.
+    """
+    if duracao_seg is None:
+        return None
+    try:
+        fechou_em = datetime.datetime.fromtimestamp(os.path.getmtime(caminho))
+    except OSError:
+        return None
+    abriu_em = fechou_em - datetime.timedelta(seconds=duracao_seg)
+    return abriu_em.strftime("%Y-%m-%d %H:%M:%S")
+
+
 def processar_audio_da_sessao(
     sessao_id, caminho_wav, transcrever=None, iniciar=None, concluir=None, falhar=None
 ):
@@ -88,7 +115,9 @@ def processar_audio_da_sessao(
         # o prazo de timeout enquanto o estado e' 'transcrevendo'. Sem ela, uma
         # aula longa era dada como perdida em 10 min e a tela oferecia um
         # "tentar de novo" que rodaria um segundo processo sobre o mesmo WAV.
-        transcricao_id = iniciar(sessao_id, duracao)
+        transcricao_id = iniciar(
+            sessao_id, duracao, gravacao_iniciada_em=_inicio_da_gravacao(caminho_wav, duracao)
+        )
     except Exception as erro:
         logger.warning(f"[audio] falha ao abrir a transcricao da sessao {sessao_id}: {erro!r}")
         return None

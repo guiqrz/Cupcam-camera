@@ -68,6 +68,105 @@ def _enviar_ao_gemini(prompt, modelo, chave, arquivos=None):
     return resposta.text
 
 
+# Teto de idas e voltas com ferramenta numa mesma pergunta. Cadastrar 3 alunos
+# gasta ~7 passos (listar turmas + propor e gravar cada um), entao 12 da' folga
+# sem deixar um modelo em loop consumir a cota inteira.
+MAXIMO_PASSOS_DE_FERRAMENTA = 12
+
+
+def _criar_resposta_do_gemini(cliente, modelo, conversa, configuracao):
+    """Uma ida ao modelo. Isolado pro teste substituir sem tocar no loop.
+
+    O valor do loop de ferramentas esta na ORQUESTRACAO (executar, devolver o
+    resultado, respeitar o teto), e e' isso que precisa de teste — nao o cliente
+    HTTP do SDK.
+    """
+    return cliente.models.generate_content(
+        model=modelo, contents=conversa, config=configuracao
+    )
+
+
+def _enviar_com_ferramentas(prompt, modelo, chave, arquivos=None, executar=None):
+    """Igual a _enviar_ao_gemini, mas deixa o modelo EXECUTAR ferramentas.
+
+    Function calling MANUAL (nao o automatico do SDK) de proposito: a confirmacao
+    do professor antes de gravar e o teto de passos precisam ficar sob controle
+    deste codigo, nao de um loop interno do SDK.
+
+    O ciclo e' o da doc oficial do google-genai: manda o pedido com as
+    `tools`; se a resposta trouxer `function_calls`, executa cada uma, devolve o
+    resultado como Part.from_function_response e pergunta de novo. Termina
+    quando o modelo responde texto — ou seja, a frase final dele e' escrita
+    DEPOIS de ver o retorno real da ferramenta.
+
+    Devolve (texto, acoes), onde `acoes` sao as ferramentas efetivamente
+    executadas — a API usa isso pra a tela saber que algo mudou no banco.
+    """
+    from google import genai
+    from google.genai import types
+
+    from cupcam.ia import ferramentas as modulo_de_ferramentas
+
+    executar = executar or modulo_de_ferramentas.executar
+    cliente = genai.Client(api_key=chave)
+
+    ferramenta = types.Tool(
+        function_declarations=[
+            types.FunctionDeclaration(**declaracao)
+            for declaracao in modulo_de_ferramentas.declaracoes()
+        ]
+    )
+    configuracao = types.GenerateContentConfig(tools=[ferramenta])
+
+    partes = [types.Part.from_text(text=prompt)]
+    for arquivo in arquivos or []:
+        partes.append(
+            types.Part.from_bytes(data=arquivo["dados"], mime_type=arquivo["tipo_mime"])
+        )
+    conversa = [types.Content(role="user", parts=partes)]
+
+    acoes = []
+    for _ in range(MAXIMO_PASSOS_DE_FERRAMENTA):
+        resposta = _criar_resposta_do_gemini(cliente, modelo, conversa, configuracao)
+
+        chamadas = resposta.function_calls
+        if not chamadas:
+            return resposta.text, acoes
+
+        # A fala do modelo (com os pedidos de ferramenta) precisa entrar no
+        # historico antes das respostas, senao a proxima requisicao fica com
+        # resultado sem pergunta.
+        conversa.append(resposta.candidates[0].content)
+
+        respostas = []
+        for chamada in chamadas:
+            # Os anexos vao junto: e' assim que a foto anexada no chat chega a'
+            # ferramenta de cadastro, referenciada pelo nome do arquivo.
+            resultado = executar(
+                chamada.name, dict(chamada.args or {}), anexos=arquivos
+            )
+            acoes.append({"ferramenta": chamada.name, "resultado": resultado})
+            respostas.append(
+                types.Part.from_function_response(
+                    name=chamada.name, response=resultado
+                )
+            )
+        # role="user", nao "tool": a doc do SDK mostra "tool", mas a API do
+        # Gemini REJEITA esse papel com 400 INVALID_ARGUMENT ("Role 'tool' is
+        # not supported") — visto na primeira chamada real, em 03/08/2026. Os
+        # papeis aceitos sao SYSTEM/USER/MODEL e afins; o retorno de ferramenta
+        # entra como uma fala do usuario contendo a function_response.
+        conversa.append(types.Content(role="user", parts=respostas))
+
+    # Estourou o teto: o modelo ficou pedindo ferramenta sem concluir. As acoes
+    # ja executadas sao reais e vao junto — o professor precisa saber o que foi
+    # gravado antes de a conversa ser interrompida.
+    raise ErroDeChat(
+        "o assistente não concluiu a ação depois de várias tentativas. "
+        "Verifique na tela de Administração o que foi cadastrado."
+    )
+
+
 def responder(pergunta, transcricao, turma=None, materia=None, data=None, enviar=None):
     """Responde a pergunta do professor sobre aquela aula.
 
@@ -103,6 +202,11 @@ def responder_na_conversa(
     agora e nao na inicializacao, pra a troca pela tela valer sem reiniciar.
 
     `arquivos` sao dicts {nome, tipo_mime, dados} ja lidos em memoria.
+
+    E' o unico caminho com FERRAMENTAS ligadas: aqui o professor pede acoes
+    ("cadastre esses alunos"), enquanto responder()/resumir_aula() so' leem uma
+    transcricao. Devolve tambem `acoes` — o que foi de fato executado no banco,
+    pra a tela poder recarregar a lista de alunos.
     """
     if not chave_configurada():
         raise ErroDeChat(
@@ -111,20 +215,37 @@ def responder_na_conversa(
     if not (pergunta or "").strip():
         raise ErroDeChat("escreva uma pergunta")
 
-    enviar = enviar or _enviar_ao_gemini
+    enviar = enviar or _enviar_com_ferramentas
     modelo = preferencias.ler_modelo()
+    # Os NOMES dos anexos vao no texto do prompt (os bytes vao a' parte, na
+    # requisicao): sem isso o modelo nao tem como citar o arquivo certo ao
+    # dizer de quem e' cada foto.
     texto_do_prompt = montar_prompt_do_assistente(
-        pergunta, historico=historico, aulas=aulas
+        pergunta,
+        historico=historico,
+        aulas=aulas,
+        anexos=[a.get("nome") for a in arquivos or [] if a.get("nome")],
     )
 
     try:
-        texto = enviar(
+        resultado = enviar(
             texto_do_prompt, modelo, os.environ[_VARIAVEL_DA_CHAVE].strip(), arquivos
         )
+    except ErroDeChat:
+        # Ja e' a mensagem pronta pro professor (ex.: teto de passos estourado).
+        raise
     except Exception as erro:
         raise ErroDeChat(f"falha ao consultar o assistente: {erro}") from erro
 
-    return {"resposta": texto, "modelo": modelo}
+    # `enviar` injetado nos testes (e o _enviar_ao_gemini simples) devolve so' o
+    # texto; o caminho com ferramentas devolve (texto, acoes). Aceitar os dois
+    # mantem os testes existentes validos sem duble de ferramenta.
+    if isinstance(resultado, tuple):
+        texto, acoes = resultado
+    else:
+        texto, acoes = resultado, []
+
+    return {"resposta": texto, "modelo": modelo, "acoes": acoes}
 
 
 def resumir_aula(transcricao, turma=None, materia=None, data=None, enviar=None):

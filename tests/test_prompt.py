@@ -200,3 +200,117 @@ def test_resumo_de_aula_gigante_fica_com_o_fim():
 
     assert "FINAL" in texto
     assert "COMECO" not in texto
+
+
+# --- Engajamento no prompt (Etapa 2) -----------------------------------------
+
+def test_atencao_da_aula_entra_dentro_da_tag_da_aula():
+    """O bloco de atencao fica DENTRO da <aula> a que pertence.
+
+    Solto fora da tag, com duas aulas anexadas, o modelo nao teria como saber de
+    qual delas os minutos sao — e atribuiria a queda a' aula errada.
+    """
+    aulas = [
+        {
+            "texto": "aula um",
+            "turma": "3A",
+            "atencao_na_fala": "<atencao_da_turma_durante_a_fala>\nmin 5: 70%\n"
+            "</atencao_da_turma_durante_a_fala>\n",
+        },
+        {"texto": "aula dois", "turma": "3A", "atencao_na_fala": ""},
+    ]
+
+    texto = montar_prompt_do_assistente("quando a turma dispersou?", aulas=aulas)
+
+    inicio_aula_um = texto.index("<aula numero=\"1\"")
+    inicio_aula_dois = texto.index("<aula numero=\"2\"")
+    assert inicio_aula_um < texto.index("min 5: 70%") < inicio_aula_dois
+
+
+def test_aula_sem_bloco_de_atencao_nao_quebra_o_prompt():
+    """Aula vinda de um caminho que nao calcula o cruzamento continua valendo."""
+    texto = montar_prompt_do_assistente("resuma", aulas=[{"texto": "aula sem atencao"}])
+
+    assert "aula sem atencao" in texto
+
+
+def test_instrucoes_liberam_os_numeros_do_bloco_de_atencao():
+    """A regra que dizia 'voce nao tem acesso aos numeros' foi reescrita.
+
+    Era ela que fazia o assistente recusar o dado que agora recebe. Se voltar,
+    o cruzamento inteiro fica no prompt sem ser usado.
+    """
+    texto = montar_prompt_do_assistente("oi")
+
+    assert "<atencao_da_turma_durante_a_fala>" in texto
+    assert "Você não tem acesso aos números da aula" not in texto
+
+
+def test_prompt_mantem_a_regra_de_nao_estimar_numero():
+    """Liberar o bloco nao pode virar licenca pra inventar numero fora dele."""
+    texto = montar_prompt_do_assistente("oi")
+
+    assert "Nunca invente nem arredonde" in texto
+
+
+def test_prompt_traz_a_fronteira_entre_atencao_e_aprendizagem():
+    """Atencao observada NAO e' aprendizagem medida — do outro lado da fronteira
+    a recomendacao vira pseudociencia com cara de dado."""
+    texto = montar_prompt_do_assistente("oi")
+
+    assert "ATENÇÃO OBSERVADA" in texto
+    assert "NÃO é aprendizagem medida" in texto
+
+
+def test_prompt_proibe_o_mito_dos_dez_a_quinze_minutos():
+    """Wilson & Korn (2007) e Bradbury (2016) nao sustentam esse limite fixo, e
+    e' a frase que todo material de dicas repete."""
+    texto = montar_prompt_do_assistente("oi")
+
+    assert "folclore" in texto
+    assert "Bradbury" in texto
+
+
+def test_prompt_traz_o_pause_procedure_com_a_atividade_junto():
+    """'De uma pausa' sozinho nao e' a recomendacao: o que os alunos fazem na
+    pausa e' o que a pesquisa mediu."""
+    texto = montar_prompt_do_assistente("oi")
+
+    assert "Ruhl" in texto
+    assert "EM DUPLAS" in texto
+
+
+def test_privacidade_continua_valendo_com_o_engajamento_liberado():
+    """A regra inegociavel nao pode ter sido afrouxada junto com os numeros."""
+    texto = montar_prompt_do_assistente("oi")
+
+    assert "Nunca diga nem estime que um aluno específico" in texto
+    assert "Nunca atribua atenção, comportamento ou desatenção a um aluno" in texto
+
+
+def test_prompt_lista_os_nomes_dos_arquivos_anexados():
+    """O modelo VE a imagem, mas nao sabe o nome do arquivo dela.
+
+    Sem esta lista ele inventa um nome ("file_0.png") ao preencher o campo
+    `foto` do cadastro, e a ferramenta recusa — o cadastro com foto nunca
+    funcionaria. Visto na chamada real em 03/08/2026.
+    """
+    texto = montar_prompt_do_assistente(
+        "cadastre a Ana", anexos=["ana-souza.jpg", "prova.pdf"]
+    )
+
+    assert "ana-souza.jpg" in texto
+    assert "prova.pdf" in texto
+
+
+def test_prompt_sem_anexo_nao_inventa_bloco_de_arquivos():
+    texto = montar_prompt_do_assistente("oi")
+
+    assert "arquivos_anexados" not in texto
+
+
+def test_prompt_manda_usar_o_nome_exato_do_arquivo():
+    """A instrucao que impede o nome chutado."""
+    texto = montar_prompt_do_assistente("cadastre", anexos=["ana.jpg"])
+
+    assert "exatamente" in texto.lower()
