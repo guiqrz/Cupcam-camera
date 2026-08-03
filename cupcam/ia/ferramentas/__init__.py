@@ -38,13 +38,13 @@ EXECUTORES = {
     "listar_alunos": consulta._listar_alunos,
     "buscar_aluno": consulta._buscar_aluno,
     "ver_grade": consulta._ver_grade,
-    "cadastrar_aluno": aluno._cadastrar_aluno,
+    "cadastrar_alunos": aluno._cadastrar_alunos,
 }
 
 # Quem recebe os arquivos anexados a' mensagem. Fica explicito (e nao "toda
 # ferramenta ganha anexos") pra uma ferramenta futura nao passar a receber a
 # foto do aluno sem que alguem tenha decidido isso.
-FERRAMENTAS_COM_ANEXO = {"cadastrar_aluno"}
+FERRAMENTAS_COM_ANEXO = {"cadastrar_alunos"}
 
 
 def executar(nome, argumentos, anexos=None, **extras):
@@ -149,58 +149,77 @@ def declaracoes():
             },
         },
         {
-            "name": "cadastrar_aluno",
+            "name": "cadastrar_alunos",
             "description": (
-                "Cadastra um aluno no sistema. Chame SEM confirmado (ou com "
-                "confirmado=false) primeiro: a ferramenta devolve a proposta, "
-                "você mostra ao professor e só chama de novo com "
-                "confirmado=true depois que ele confirmar. NUNCA invente o RA, "
-                "o nome ou a turma — se faltar algum, pergunte ao professor. "
-                "Só diga que o aluno foi cadastrado se a ferramenta responder "
-                "ok=true. A foto não é cadastrada por aqui."
+                "Cadastra um ou vários alunos. Mande TODOS numa única chamada, "
+                "com a lista completa — nunca uma chamada por aluno. Chame "
+                "primeiro SEM confirmado: a ferramenta devolve o campo "
+                "'resumo', que você mostra ao professor LITERALMENTE, e só "
+                "então chame de novo com confirmado=true. NUNCA invente RA, "
+                "nome ou turma — se faltar algum, pergunte. Ao final, diga que "
+                "cadastrou APENAS os alunos que voltaram no campo 'gravados', "
+                "e informe os de 'falharam' com o motivo. Não use para alterar "
+                "um aluno que já existe: para isso existe editar_aluno."
             ),
             "parameters_json_schema": {
                 "type": "object",
                 "properties": {
-                    "ra": {
-                        "type": "string",
-                        "description": (
-                            "RA (registro do aluno), exatamente como o professor "
-                            "informou. Obrigatório e nunca inventado."
-                        ),
-                    },
-                    "nome": {
-                        "type": "string",
-                        "description": "Nome completo do aluno.",
-                    },
-                    "turma": {
-                        "type": "string",
-                        "description": "Nome da turma, como aparece em listar_turmas.",
-                    },
-                    "foto": {
-                        "type": "string",
-                        "description": (
-                            "Nome do arquivo, entre os anexados nesta mensagem, "
-                            "que contém o rosto DESTE aluno. Só preencha quando "
-                            "tiver certeza de quem é a foto. Se o nome do "
-                            "arquivo não identificar a pessoa (por exemplo "
-                            "'IMG_2024.jpg', 'foto1.png'), PERGUNTE ao "
-                            "professor de quem é cada foto antes de cadastrar — "
-                            "nunca adivinhe pela ordem dos anexos. Associar a "
-                            "foto errada põe o rosto de um aluno no registro de "
-                            "outro, e a chamada passa a marcar a pessoa errada. "
-                            "Omita este campo para cadastrar sem foto."
-                        ),
+                    "alunos": {
+                        "type": "array",
+                        "description": "Todos os alunos a cadastrar, de uma vez só.",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "ra": {
+                                    "type": "string",
+                                    "description": (
+                                        "RA (registro do aluno), exatamente "
+                                        "como o professor informou. "
+                                        "Obrigatório e nunca inventado nem "
+                                        "deduzido do padrão dos outros."
+                                    ),
+                                },
+                                "nome": {
+                                    "type": "string",
+                                    "description": "Nome completo do aluno.",
+                                },
+                                "turma": {
+                                    "type": "string",
+                                    "description": (
+                                        "Nome da turma, como aparece em "
+                                        "listar_turmas."
+                                    ),
+                                },
+                                "foto": {
+                                    "type": "string",
+                                    "description": (
+                                        "Nome do arquivo, entre os anexados "
+                                        "nesta mensagem, que contém o rosto "
+                                        "DESTE aluno. Se o nome não "
+                                        "identificar a pessoa (por exemplo "
+                                        "'IMG_2024.jpg'), PERGUNTE ao "
+                                        "professor de quem é cada foto — "
+                                        "nunca adivinhe pela ordem dos "
+                                        "anexos. Associar errado põe o rosto "
+                                        "de um aluno no registro de outro, e "
+                                        "o erro só aparece semanas depois, na "
+                                        "chamada. Omita para cadastrar sem "
+                                        "foto."
+                                    ),
+                                },
+                            },
+                            "required": ["ra", "nome", "turma"],
+                        },
                     },
                     "confirmado": {
                         "type": "boolean",
                         "description": (
-                            "true apenas depois que o professor confirmou "
-                            "explicitamente estes dados nesta conversa."
+                            "true apenas depois que o professor confirmou a "
+                            "lista inteira nesta conversa."
                         ),
                     },
                 },
-                "required": ["ra", "nome", "turma"],
+                "required": ["alunos"],
             },
         },
     ]
