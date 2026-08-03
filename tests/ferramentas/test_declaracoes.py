@@ -35,11 +35,27 @@ def test_sao_as_sete_ferramentas_do_escopo():
 
 
 def test_nenhuma_ferramenta_de_delecao_foi_declarada():
-    """Deletar apaga historico de presenca e ficou FORA por decisao do usuario."""
-    nomes = {d["name"] for d in ferramentas.declaracoes()}
+    """Deletar apaga historico de presenca e ficou FORA por decisao do usuario.
 
-    assert not any("deletar" in nome or "excluir" in nome for nome in nomes)
-    assert not any("deletar" in nome for nome in ferramentas.EXECUTORES)
+    Nao e' so' "deletar" e "excluir": um dev futuro poderia nomear uma
+    ferramenta "remover_aluno" ou "apagar_turma" sem conhecer a convencao.
+    Esta lista protege contra o vocabulario plausivel de delecao em portugues.
+    Nenhuma lista fecha 100%, mas estas 4 cobrem o que se usaria aqui.
+    """
+    palavras_delecao = {"deletar", "excluir", "remover", "apagar"}
+
+    nomes_declarados = {d["name"] for d in ferramentas.declaracoes()}
+    for nome in nomes_declarados:
+        palavras_no_nome = nome.lower().split("_")
+        assert not any(
+            palavra in palavras_delecao for palavra in palavras_no_nome
+        ), f"Ferramenta {nome!r} foi declarada com palavra de delecao"
+
+    for nome in ferramentas.EXECUTORES:
+        palavras_no_nome = nome.lower().split("_")
+        assert not any(
+            palavra in palavras_delecao for palavra in palavras_no_nome
+        ), f"Executor {nome!r} foi registrado com palavra de delecao"
 
 
 def test_ferramentas_com_anexo_sao_apenas_as_que_aceitam_foto():
@@ -47,17 +63,52 @@ def test_ferramentas_com_anexo_sao_apenas_as_que_aceitam_foto():
 
 
 def test_ferramenta_desconhecida_nao_derruba_a_conversa():
-    resposta = ferramentas.executar("apagar_tudo", {})
+    """Ferramenta que o modelo alucinou nao derruba a conversa.
+
+    A resposta deve ser um dict com ok=False e um campo erro nao-vazio que
+    MENCIONA O NOME DA FERRAMENTA. Sem mencionar, o modelo nao consegue
+    explicar ao professor o que deu errado — essencial pro assistente ser
+    util. Usamos um nome inventado e distintivo na chamada pra poder verificar
+    que ele aparece no texto do erro.
+    """
+    nome_inventado = "ferramenta_que_ninguem_criou_xyz123"
+    resposta = ferramentas.executar(nome_inventado, {})
 
     assert resposta["ok"] is False
-    assert "não existe" in resposta["erro"]
+    assert "erro" in resposta, "Resposta de ferramenta desconhecida nao tem campo 'erro'"
+    assert resposta["erro"], "Campo 'erro' nao pode estar vazio"
+    assert nome_inventado in resposta["erro"], (
+        f"Erro nao menciona o nome da ferramenta {nome_inventado!r}: "
+        f"{resposta['erro']!r}"
+    )
 
 
 def test_declaracoes_de_escrita_exigem_confirmado():
-    for declaracao in ferramentas.declaracoes():
-        if declaracao["name"] in {"cadastrar_alunos", "editar_aluno", "criar_turma"}:
-            propriedades = declaracao["parameters_json_schema"]["properties"]
-            assert "confirmado" in propriedades
+    """Ferramentas de escrita nao podem rodar sem confirmacao do professor.
+
+    Verifica que TODAS as 3 ferramentas de escrita do escopo existem, sao
+    declaradas e exigem o campo confirmado. O loop com `if` nao valida
+    presenca: se uma das 3 for renomeada ou sumir, o teste passa falsamente.
+    Por isso acumulamos os nomes encontrados e comparamos com o conjunto
+    esperado no final.
+    """
+    ferramentas_escrita_esperadas = {"cadastrar_alunos", "editar_aluno", "criar_turma"}
+    declaracoes = ferramentas.declaracoes()
+    nomes_declarados = {d["name"] for d in declaracoes}
+
+    # Valida que todas as ferramentas esperadas foram declaradas.
+    ferramentas_faltando = ferramentas_escrita_esperadas - nomes_declarados
+    assert not ferramentas_faltando, (
+        f"Ferramentas de escrita faltando em declaracoes(): {ferramentas_faltando}"
+    )
+
+    # Agora valida que cada uma tem o campo "confirmado".
+    mapa_declaracoes = {d["name"]: d for d in declaracoes}
+    for nome in ferramentas_escrita_esperadas:
+        propriedades = mapa_declaracoes[nome]["parameters_json_schema"]["properties"]
+        assert "confirmado" in propriedades, (
+            f"Ferramenta {nome!r} nao tem campo 'confirmado' na declaracao"
+        )
 
 
 def test_o_cadastro_de_um_aluno_so_nao_existe_mais():
