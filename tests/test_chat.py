@@ -115,3 +115,195 @@ def test_pergunta_vazia_e_recusada(monkeypatch):
     monkeypatch.setenv("GEMINI_API_KEY", "chave-de-teste")
     with pytest.raises(chat.ErroDeChat):
         chat.responder_na_conversa("   ", enviar=lambda *a, **k: "nunca chega")
+
+
+# --- Tool calling (cadastro por voz) -----------------------------------------
+
+class _ChamadaFalsa:
+    """Imita types.FunctionCall: o que o SDK devolve em response.function_calls."""
+
+    def __init__(self, name, args):
+        self.name = name
+        self.args = args
+
+
+class _RespostaFalsa:
+    """Imita a resposta do generate_content, com ou sem pedido de ferramenta."""
+
+    def __init__(self, texto=None, chamadas=None):
+        self.text = texto
+        self.function_calls = chamadas or []
+        self.candidates = [type("C", (), {"content": f"fala do modelo: {texto}"})()]
+
+
+def test_loop_de_ferramenta_devolve_o_texto_final_e_as_acoes(monkeypatch):
+    """O modelo pede a ferramenta, ve o resultado e SO' ENTAO escreve a resposta.
+
+    E' o desenho que impede a alucinacao de 02/08: a frase final e' escrita
+    depois do retorno real da ferramenta, nao no lugar dele.
+    """
+    from cupcam.ia import chat as modulo_chat
+
+    respostas = [
+        _RespostaFalsa(chamadas=[_ChamadaFalsa("cadastrar_aluno", {"ra": "1"})]),
+        _RespostaFalsa(texto="Cadastrei a Ana."),
+    ]
+    executadas = []
+
+    def _executar(nome, argumentos, **kwargs):
+        executadas.append((nome, argumentos))
+        return {"ok": True, "ra": "1"}
+
+    monkeypatch.setattr(
+        modulo_chat, "_criar_resposta_do_gemini", lambda *a, **k: respostas.pop(0)
+    )
+
+    texto, acoes = modulo_chat._enviar_com_ferramentas(
+        "cadastre a Ana", "modelo-x", "chave", executar=_executar
+    )
+
+    assert texto == "Cadastrei a Ana."
+    assert executadas == [("cadastrar_aluno", {"ra": "1"})]
+    assert acoes == [{"ferramenta": "cadastrar_aluno", "resultado": {"ok": True, "ra": "1"}}]
+
+
+def test_resposta_sem_ferramenta_nao_executa_nada(monkeypatch):
+    """Pergunta normal continua sendo uma unica ida ao modelo."""
+    from cupcam.ia import chat as modulo_chat
+
+    monkeypatch.setattr(
+        modulo_chat,
+        "_criar_resposta_do_gemini",
+        lambda *a, **k: _RespostaFalsa(texto="a fotossintese ocorre..."),
+    )
+
+    texto, acoes = modulo_chat._enviar_com_ferramentas(
+        "o que e fotossintese?", "modelo-x", "chave",
+        executar=lambda *a, **k: pytest.fail("nao devia executar ferramenta"),
+    )
+
+    assert texto == "a fotossintese ocorre..."
+    assert acoes == []
+
+
+def test_modelo_em_loop_de_ferramenta_para_no_teto(monkeypatch):
+    """Modelo que so' pede ferramenta e nunca conclui nao pode rodar pra sempre."""
+    from cupcam.ia import chat as modulo_chat
+
+    monkeypatch.setattr(
+        modulo_chat,
+        "_criar_resposta_do_gemini",
+        lambda *a, **k: _RespostaFalsa(chamadas=[_ChamadaFalsa("listar_turmas", {})]),
+    )
+
+    with pytest.raises(chat.ErroDeChat, match="não concluiu"):
+        modulo_chat._enviar_com_ferramentas(
+            "cadastre", "modelo-x", "chave", executar=lambda *a, **k: {"ok": True}
+        )
+
+
+def test_ferramenta_que_falha_continua_a_conversa(monkeypatch):
+    """ok=false volta pro modelo explicar ao professor, nao derruba o chat."""
+    from cupcam.ia import chat as modulo_chat
+
+    respostas = [
+        _RespostaFalsa(chamadas=[_ChamadaFalsa("cadastrar_aluno", {})]),
+        _RespostaFalsa(texto="Faltou o RA da aluna."),
+    ]
+    monkeypatch.setattr(
+        modulo_chat, "_criar_resposta_do_gemini", lambda *a, **k: respostas.pop(0)
+    )
+
+    texto, acoes = modulo_chat._enviar_com_ferramentas(
+        "cadastre a Ana", "modelo-x", "chave",
+        executar=lambda *a, **k: {"ok": False, "faltando": ["ra"]},
+    )
+
+    assert texto == "Faltou o RA da aluna."
+    assert acoes[0]["resultado"]["ok"] is False
+
+
+def test_responder_na_conversa_devolve_acoes(monkeypatch):
+    """A API precisa das acoes pra tela saber que o banco mudou."""
+    monkeypatch.setenv("GEMINI_API_KEY", "chave-de-teste")
+
+    resultado = chat.responder_na_conversa(
+        "cadastre a Ana",
+        enviar=lambda *a, **k: ("Cadastrei.", [{"ferramenta": "cadastrar_aluno"}]),
+    )
+
+    assert resultado["resposta"] == "Cadastrei."
+    assert resultado["acoes"] == [{"ferramenta": "cadastrar_aluno"}]
+
+
+def test_enviar_que_devolve_so_texto_continua_valendo(monkeypatch):
+    """Compatibilidade: duble antigo (so' texto) nao pode quebrar."""
+    monkeypatch.setenv("GEMINI_API_KEY", "chave-de-teste")
+
+    resultado = chat.responder_na_conversa("oi", enviar=lambda *a, **k: "resposta")
+
+    assert resultado["resposta"] == "resposta"
+    assert resultado["acoes"] == []
+
+
+def test_retorno_de_ferramenta_vai_com_role_aceito_pela_api(monkeypatch):
+    """A API do Gemini REJEITA role="tool" com 400 INVALID_ARGUMENT.
+
+    A doc do SDK mostra role="tool", mas a chamada real devolve "Role 'tool' is
+    not supported. Please use a valid role: SYSTEM, ..., MODEL, USER" — visto em
+    03/08/2026, so' na primeira chamada de verdade. Este teste existe porque o
+    duble nao valida papel: sem ele, o bug volta silencioso.
+    """
+    from cupcam.ia import chat as modulo_chat
+
+    conversas_enviadas = []
+    respostas = [
+        _RespostaFalsa(chamadas=[_ChamadaFalsa("listar_turmas", {})]),
+        _RespostaFalsa(texto="pronto"),
+    ]
+
+    def _espiar(cliente, modelo, conversa, configuracao):
+        # Copia rasa: o loop segue mutando a lista depois desta chamada.
+        conversas_enviadas.append(list(conversa))
+        return respostas.pop(0)
+
+    monkeypatch.setattr(modulo_chat, "_criar_resposta_do_gemini", _espiar)
+
+    modulo_chat._enviar_com_ferramentas(
+        "quais turmas existem?", "modelo-x", "chave", executar=lambda *a, **k: {"ok": True}
+    )
+
+    papeis = [conteudo.role for conteudo in conversas_enviadas[-1] if hasattr(conteudo, "role")]
+    assert "tool" not in papeis
+    assert papeis[-1] == "user"
+
+
+def test_anexos_da_mensagem_chegam_na_ferramenta(monkeypatch):
+    """A foto anexada no chat precisa alcancar a ferramenta de cadastro.
+
+    Sem esta costura a IA cita "ana.jpg", a ferramenta nao ve anexo nenhum e o
+    cadastro com foto nunca funciona — falha que os testes de ferramenta
+    isolados nao pegariam.
+    """
+    from cupcam.ia import chat as modulo_chat
+
+    recebidos = {}
+    respostas = [
+        _RespostaFalsa(chamadas=[_ChamadaFalsa("cadastrar_aluno", {"foto": "ana.jpg"})]),
+        _RespostaFalsa(texto="pronto"),
+    ]
+
+    def _executar(nome, argumentos, anexos=None, **kwargs):
+        recebidos["anexos"] = anexos
+        return {"ok": True}
+
+    monkeypatch.setattr(
+        modulo_chat, "_criar_resposta_do_gemini", lambda *a, **k: respostas.pop(0)
+    )
+
+    fotos = [{"nome": "ana.jpg", "tipo_mime": "image/jpeg", "dados": b"x"}]
+    modulo_chat._enviar_com_ferramentas(
+        "cadastre a Ana", "modelo-x", "chave", arquivos=fotos, executar=_executar
+    )
+
+    assert recebidos["anexos"] == fotos
