@@ -181,23 +181,33 @@ def buscar_sessao_aberta():
 def buscar_chamada_da_sessao(sessao_id):
     """Presenca por aluno numa sessao (unico ponto desta camada com RA).
 
-    Junta chamada + alunos pra trazer o nome junto do RA. Devolve lista de dicts
-    {ra, nome, presente, detectado_automaticamente, confirmado_professor},
-    ordenada por nome. presente/detectado_automaticamente/confirmado_professor sao
-    0/1 (o site interpreta: presente=1 veio da chamada automatica; confirmado=1 o
-    professor validou pelo site). Lista vazia se a sessao nao tem chamada.
+    Parte de `alunos` (quem esta na turma AGORA) e traz a presenca por LEFT
+    JOIN. A ordem importa e ja foi o contrario: partindo de `chamada`, aluno
+    cadastrado DEPOIS do inicio da aula sumia da tela — `iniciar_sessao` cria as
+    linhas uma vez so', no comeco, entao quem entra na turma no meio nunca ganha
+    linha naquela sessao. Foi o bug visto em 03/08/2026, com a coordenacao
+    cadastrando 3 alunos que nao apareciam na chamada da 12A.
+
+    Sem linha de chamada, presente/detectado/confirmado saem 0 — "ausente" e' o
+    default correto do projeto (faltar e' explicito, nao ausencia de registro).
+
+    Devolve lista de dicts {ra, nome, presente, detectado_automaticamente,
+    confirmado_professor}, ordenada por nome. Os tres sao 0/1 (o site interpreta:
+    presente=1 veio da chamada automatica; confirmado=1 o professor validou pelo
+    site). Lista vazia quando a turma nao tem aluno.
     """
     with get_connection() as conn:
         linhas = conn.execute(
             """
             SELECT a.ra AS ra,
                    a.nome AS nome,
-                   c.presente AS presente,
-                   c.detectado_automaticamente AS detectado_automaticamente,
-                   c.confirmado_professor AS confirmado_professor
-            FROM chamada c
-            JOIN alunos a ON a.ra = c.aluno_ra
-            WHERE c.sessao_id = ?
+                   COALESCE(c.presente, 0) AS presente,
+                   COALESCE(c.detectado_automaticamente, 0) AS detectado_automaticamente,
+                   COALESCE(c.confirmado_professor, 0) AS confirmado_professor
+            FROM sessoes s
+            JOIN alunos a ON a.turma_id = s.turma_id
+            LEFT JOIN chamada c ON c.aluno_ra = a.ra AND c.sessao_id = s.id
+            WHERE s.id = ?
             ORDER BY a.nome
             """,
             (sessao_id,),
