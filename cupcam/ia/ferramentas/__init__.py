@@ -30,7 +30,7 @@ Administracao corrige RA. Deletar por voz continua de fora — errar um delete
 apaga historico de presenca.
 """
 
-from cupcam.ia.ferramentas import aluno, consulta
+from cupcam.ia.ferramentas import aluno, consulta, turma
 
 # Nome da ferramenta -> funcao que a executa. E' a fonte da verdade: as
 # declaracoes mandadas ao modelo sao conferidas contra este dict no teste, pra
@@ -42,6 +42,7 @@ EXECUTORES = {
     "ver_grade": consulta._ver_grade,
     "cadastrar_alunos": aluno._cadastrar_alunos,
     "editar_aluno": aluno._editar_aluno,
+    "criar_turma": turma._criar_turma,
 }
 
 # Quem recebe os arquivos anexados a' mensagem. Fica explicito (e nao "toda
@@ -275,6 +276,66 @@ def declaracoes():
                     },
                 },
                 "required": ["ra"],
+            },
+        },
+        {
+            "name": "criar_turma",
+            "description": (
+                "Cria uma turma NOVA junto com a primeira aula da grade dela. "
+                "Todos os campos são obrigatórios: sem dia e horário a câmera "
+                "nunca detecta a turma automaticamente. Chame primeiro sem "
+                "confirmado, mostre o campo 'resumo' literalmente e só então "
+                "chame com confirmado=true. Não use para adicionar mais uma "
+                "aula a uma turma que já existe — isso é feito pela tela de "
+                "Administração."
+            ),
+            "parameters_json_schema": {
+                "type": "object",
+                "properties": {
+                    "nome": {
+                        "type": "string",
+                        "description": "Nome da turma, por exemplo '3A'.",
+                    },
+                    "sala": {
+                        "type": "string",
+                        "description": (
+                            "Identificador da sala onde a turma tem aula, como "
+                            "o professor informou. Nunca inventado."
+                        ),
+                    },
+                    "dia_semana": {
+                        "type": "string",
+                        "description": (
+                            "Dia da semana da aula, por extenso: domingo, "
+                            "segunda, terça, quarta, quinta, sexta ou sábado."
+                        ),
+                    },
+                    "hora_inicio": {
+                        "type": "string",
+                        "description": "Hora de início no formato HH:MM, por exemplo '07:30'.",
+                    },
+                    "hora_fim": {
+                        "type": "string",
+                        "description": "Hora de término no formato HH:MM, por exemplo '08:20'.",
+                    },
+                    "materia": {
+                        "type": "string",
+                        "description": (
+                            "Nome da matéria da aula. Se ela não estiver "
+                            "cadastrada, a aula é criada sem matéria e você "
+                            "avisa o professor — a ferramenta não cria "
+                            "matéria nova."
+                        ),
+                    },
+                    "confirmado": {
+                        "type": "boolean",
+                        "description": (
+                            "true apenas depois que o professor confirmou "
+                            "nesta conversa."
+                        ),
+                    },
+                },
+                "required": ["nome", "sala", "dia_semana", "hora_inicio", "hora_fim"],
             },
         },
     ]
