@@ -30,6 +30,7 @@ from cupcam.config import (
     LIMIAR_STATUS_AULA_MODERADO,
 )
 from cupcam import modos
+from cupcam.analytics import cruzamento
 from cupcam.gestao.turmas import DIAS_SEMANA
 from cupcam.persistencia.banco import (
     ESTADO_FALHOU,
@@ -921,6 +922,13 @@ def montar_transcricao_da_sessao(sessao_id):
         "estado": estado,
         "erro": erro,
         "trechos": transcricao["trechos"],
+        # Bloco pronto pro prompt ligando a fala do professor a' atencao da
+        # turma. Sempre presente: quando o cruzamento nao e' possivel, ele
+        # carrega a frase que diz isso — o modelo precisa saber que o dado nao
+        # existe, senao preenche a lacuna com suposicao.
+        "atencao_na_fala": cruzamento.formatar_para_prompt(
+            cruzamento.cruzar_fala_e_atencao(sessao_id)
+        ),
     }
 
 

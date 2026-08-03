@@ -221,7 +221,9 @@ def test_desatencao_media_alta_recomenda_variar_formato(banco_temporario):
     insights.gerar_insights_da_sessao(sessao_id)
     recomendacoes = _ler_insights(sessao_id)["recomendacao"]["recomendacoes"]
 
-    assert any("variar o formato" in r for r in recomendacoes)
+    # Checa a INTENCAO (o problema e' o formato da aula inteira, nao um momento),
+    # nao a redacao exata: o texto cita a evidencia e muda quando a pesquisa muda.
+    assert any("desatenção média" in r and "pausas curtas" in r for r in recomendacoes)
 
 
 # --- presenca_padrao ---------------------------------------------------------
