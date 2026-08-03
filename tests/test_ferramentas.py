@@ -39,7 +39,7 @@ def test_listar_turmas_devolve_nome_e_id(banco_temporario):
     resultado = ferramentas.executar("listar_turmas", {})
 
     assert resultado["ok"] is True
-    assert {"id": turma_id, "nome": "3A"} in resultado["turmas"]
+    assert {"id": turma_id, "nome": "3A", "sala": "sala_32A"} in resultado["turmas"]
 
 
 def test_listar_turmas_sem_turma_nenhuma_nao_quebra(banco_temporario):

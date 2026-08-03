@@ -35,6 +35,9 @@ from cupcam.ia.ferramentas import aluno, consulta
 # nao existir ferramenta declarada que nao roda (nem o contrario).
 EXECUTORES = {
     "listar_turmas": consulta._listar_turmas,
+    "listar_alunos": consulta._listar_alunos,
+    "buscar_aluno": consulta._buscar_aluno,
+    "ver_grade": consulta._ver_grade,
     "cadastrar_aluno": aluno._cadastrar_aluno,
 }
 
@@ -83,6 +86,67 @@ def declaracoes():
                 "citou existe."
             ),
             "parameters_json_schema": {"type": "object", "properties": {}},
+        },
+        {
+            "name": "listar_alunos",
+            "description": (
+                "Lista os alunos de uma turma, com RA e nome. Use quando o "
+                "professor perguntar quem está numa turma, ou antes de editar "
+                "um aluno, para achar o RA certo. Não use para procurar um "
+                "aluno específico pelo nome — para isso existe buscar_aluno."
+            ),
+            "parameters_json_schema": {
+                "type": "object",
+                "properties": {
+                    "turma": {
+                        "type": "string",
+                        "description": "Nome da turma, como aparece em listar_turmas.",
+                    },
+                },
+                "required": ["turma"],
+            },
+        },
+        {
+            "name": "buscar_aluno",
+            "description": (
+                "Encontra alunos por nome (parcial, sem precisar de acento) ou "
+                "por RA exato, e diz em que turma cada um está. Use SEMPRE "
+                "antes de cadastrar, para saber se o RA já existe — cadastrar "
+                "um RA existente sobrescreve o aluno anterior. Se voltar mais "
+                "de um aluno, PERGUNTE ao professor qual é, mostrando RA e "
+                "turma de cada um; nunca escolha sozinho."
+            ),
+            "parameters_json_schema": {
+                "type": "object",
+                "properties": {
+                    "termo": {
+                        "type": "string",
+                        "description": (
+                            "Nome (ou parte dele) ou o RA exato do aluno "
+                            "procurado."
+                        ),
+                    },
+                },
+                "required": ["termo"],
+            },
+        },
+        {
+            "name": "ver_grade",
+            "description": (
+                "Mostra as aulas já cadastradas de uma turma: dia, horário e "
+                "matéria. Use antes de criar uma turma na mesma sala, para "
+                "saber quais horários já estão ocupados."
+            ),
+            "parameters_json_schema": {
+                "type": "object",
+                "properties": {
+                    "turma": {
+                        "type": "string",
+                        "description": "Nome da turma, como aparece em listar_turmas.",
+                    },
+                },
+                "required": ["turma"],
+            },
         },
         {
             "name": "cadastrar_aluno",
