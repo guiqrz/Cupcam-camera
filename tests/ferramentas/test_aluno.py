@@ -119,15 +119,26 @@ def test_lote_vazio_recusa(banco):
 
 
 def test_turma_inexistente_recusa_antes_de_gravar(banco):
+    """Lista com um aluno valido e outro de turma inexistente: nenhum e' gravado.
+
+    Provar so' com um item nao bastaria — o teste de um so' item nao mostra
+    que a validacao roda pra lista INTEIRA antes de qualquer escrita. Com dois
+    alunos, o primeiro (valido) tambem precisa continuar de fora do banco: e'
+    a diferenca entre "recusou" e "recusou sem deixar meia lista gravada".
+    """
     turmas.cadastrar_turma("3A", "sala-01")
 
     resposta = aluno._cadastrar_alunos({
         "confirmado": True,
-        "alunos": [{"ra": "1", "nome": "Ana", "turma": "9Z"}],
+        "alunos": [
+            {"ra": "1", "nome": "Ana", "turma": "3A"},
+            {"ra": "2", "nome": "Bruno", "turma": "9Z"},
+        ],
     })
 
     assert resposta["ok"] is False
     assert "9Z" in resposta["erro"]
+    assert consulta._listar_alunos({"turma": "3A"})["alunos"] == []
 
 
 def test_foto_inexistente_recusa_sem_inventar_anexo(banco):
@@ -361,6 +372,8 @@ def test_foto_sem_rosto_recusa_e_nao_grava_o_aluno(banco):
 
     assert resposta["gravados"] == []
     assert resposta["falharam"][0]["ra"] == "2024001"
+    motivo = resposta["falharam"][0]["motivo"].lower()
+    assert "rosto" in motivo or "imagem" in motivo
     assert consulta._listar_alunos({"turma": "3A"})["alunos"] == []
 
 
