@@ -49,3 +49,44 @@ def _achar_anexo(nome_pedido, anexos):
         if _texto(anexo.get("nome")).lower() == alvo:
             return anexo
     return None
+
+
+def formatar_tabela(cabecalhos, linhas):
+    """Monta uma tabela de largura fixa pro professor conferir antes de gravar.
+
+    E' a ferramenta que redige, nao o modelo: numa lista de cinco alunos, deixar
+    o modelo escrever a tabela e' deixa-lo omitir uma linha ou trocar um digito
+    de RA sem que ninguem perceba. O texto daqui sai do MESMO dict que vai ser
+    gravado.
+    """
+    if not linhas:
+        return ""
+    colunas = list(zip(cabecalhos, *linhas))
+    larguras = [max(len(str(valor)) for valor in coluna) for coluna in colunas]
+    def _linha(valores):
+        partes = [
+            str(valor).ljust(largura) for valor, largura in zip(valores, larguras)
+        ]
+        return "  ".join(partes).rstrip()
+    return "\n".join([_linha(cabecalhos)] + [_linha(linha) for linha in linhas])
+
+
+def pedir_confirmacao(resumo, proposta):
+    """Primeira etapa de toda escrita: mostra o que sera' gravado e nao grava nada.
+
+    ok=False de proposito — no vocabulario destas ferramentas ok=True significa
+    "esta' no banco". Uma proposta que voltasse ok=True faria o modelo anunciar
+    um cadastro que nao aconteceu, que e' exatamente o bug que originou o
+    tool calling (02/08/2026).
+    """
+    return {
+        "ok": False,
+        "precisa_confirmacao": True,
+        "resumo": resumo,
+        "proposta": proposta,
+        "erro": (
+            "nada foi gravado ainda. Mostre o campo 'resumo' ao professor "
+            "literalmente, sem reescrever nem resumir, e chame de novo com "
+            "confirmado=true somente depois que ele confirmar."
+        ),
+    }
