@@ -40,6 +40,7 @@ from cupcam import modos
 from cupcam.audio.comando_audio import escrever_comando_audio, ler_comando_audio
 from cupcam.audio.gravacao import apagar_wavs_da_sessao, listar_wavs_da_sessao
 from cupcam.config import API_KEY, AUDIO_DIR, COMANDO_AUDIO_PATH
+from cupcam.ia import anexos_pendentes
 from cupcam.ia import chat as chat_ia
 from cupcam.ia import conversas as ia_conversas
 from cupcam.ia import lousa as lousa_ia
@@ -1165,17 +1166,33 @@ async def perguntar_ao_assistente(
 
     ia_conversas.adicionar_mensagem(conversa_id, "professor", pergunta, anexos=rotulos)
 
+    # Anexos sobrevivem ate' a confirmacao. O portao separa a acao em DUAS
+    # mensagens ("vou cadastrar..." / "ok"), e ate' 04/08/2026 a segunda chegava
+    # sem arquivo nenhum: o professor anexava a foto, confirmava, e a ferramenta
+    # recusava dizendo que os arquivos nao estavam anexados.
+    #
+    # Sempre em memoria, nunca em disco — ver cupcam/ia/anexos_pendentes.py.
+    if arquivos:
+        anexos_pendentes.guardar(conversa_id, arquivos)
+    arquivos_da_vez = arquivos or anexos_pendentes.recuperar(conversa_id)
+
     try:
         resultado = chat_ia.responder_na_conversa(
             pergunta=pergunta,
             historico=ia_conversas.historico_para_prompt(conversa_id),
             aulas=aulas,
-            arquivos=arquivos,
+            arquivos=arquivos_da_vez,
         )
     except chat_ia.ErroDeChat as erro:
         # A pergunta ja esta gravada de proposito: o professor nao perde o que
         # escreveu por causa de uma falha de rede.
         raise HTTPException(status_code=502, detail=str(erro)) from erro
+
+    # Gravou de verdade -> os pendentes cumpriram seu papel e saem da memoria.
+    # Manter a foto depois disso faria um "cadastre a Maria" seguinte
+    # reaproveitar a imagem do aluno anterior.
+    if any(acao.get("resultado", {}).get("ok") for acao in resultado.get("acoes", [])):
+        anexos_pendentes.limpar(conversa_id)
 
     ia_conversas.adicionar_mensagem(conversa_id, "assistente", resultado["resposta"])
     return resultado

@@ -2040,6 +2040,111 @@ def test_perguntar_em_conversa_inexistente_da_404(cliente, monkeypatch):
     assert resposta.status_code == 404
 
 
+# --- anexos que sobrevivem ate' a confirmacao --------------------------------
+
+
+def _preparar_chat(monkeypatch, recebidos, acoes=None):
+    """Duble que registra os arquivos que chegaram em cada chamada."""
+    from cupcam.ia import anexos_pendentes
+
+    anexos_pendentes.esquecer_tudo()
+    monkeypatch.setenv("GEMINI_API_KEY", "chave-de-teste")
+    monkeypatch.setattr(
+        "cupcam.web.api.chat_ia.responder_na_conversa",
+        lambda **kwargs: (
+            recebidos.append(kwargs.get("arquivos") or []),
+            {"resposta": "ok", "modelo": "m", "acoes": acoes or []},
+        )[1],
+    )
+
+
+def test_anexo_da_mensagem_anterior_chega_na_confirmacao(cliente, monkeypatch):
+    """O bug de 04/08/2026, de ponta a ponta.
+
+    O professor anexa a foto pedindo o cadastro, o assistente pede confirmacao,
+    ele responde "ok" SEM anexar de novo — e a ferramenta precisa continuar
+    enxergando a foto. Antes disso, ela recusava dizendo que os arquivos "nao
+    estao anexados nesta mensagem".
+    """
+    recebidos = []
+    _preparar_chat(monkeypatch, recebidos)
+    criada = cliente.post(
+        "/ia/conversas", json={"primeira_pergunta": "oi"}, headers=HEADERS
+    ).json()
+
+    cliente.post(
+        f"/ia/conversas/{criada['id']}/perguntar",
+        data={"pergunta": "cadastre a Maria"},
+        files=[("anexos", ("maria.jpg", b"bytes-da-foto", "image/jpeg"))],
+        headers=HEADERS,
+    )
+    cliente.post(
+        f"/ia/conversas/{criada['id']}/perguntar",
+        data={"pergunta": "ok"},
+        headers=HEADERS,
+    )
+
+    assert [a["nome"] for a in recebidos[0]] == ["maria.jpg"]
+    assert [a["nome"] for a in recebidos[1]] == ["maria.jpg"], (
+        "a foto anexada na proposta nao chegou na confirmacao"
+    )
+
+
+def test_anexo_sai_da_memoria_depois_de_gravar(cliente, monkeypatch):
+    """Depois que a ferramenta grava, a foto e' descartada.
+
+    Sem isso, um "cadastre o Joao" logo depois reaproveitaria a foto da Maria —
+    gravando a imagem de um aluno no cadastro de outro.
+    """
+    recebidos = []
+    _preparar_chat(
+        monkeypatch,
+        recebidos,
+        acoes=[{"ferramenta": "cadastrar_alunos", "resultado": {"ok": True}}],
+    )
+    criada = cliente.post(
+        "/ia/conversas", json={"primeira_pergunta": "oi"}, headers=HEADERS
+    ).json()
+
+    cliente.post(
+        f"/ia/conversas/{criada['id']}/perguntar",
+        data={"pergunta": "cadastre a Maria"},
+        files=[("anexos", ("maria.jpg", b"bytes", "image/jpeg"))],
+        headers=HEADERS,
+    )
+    cliente.post(
+        f"/ia/conversas/{criada['id']}/perguntar",
+        data={"pergunta": "agora cadastre o Joao"},
+        headers=HEADERS,
+    )
+
+    assert recebidos[1] == [], "a foto da Maria vazou para o cadastro seguinte"
+
+
+def test_anexo_novo_substitui_o_pendente(cliente, monkeypatch):
+    """Mandar outra foto troca a que estava guardada."""
+    recebidos = []
+    _preparar_chat(monkeypatch, recebidos)
+    criada = cliente.post(
+        "/ia/conversas", json={"primeira_pergunta": "oi"}, headers=HEADERS
+    ).json()
+
+    cliente.post(
+        f"/ia/conversas/{criada['id']}/perguntar",
+        data={"pergunta": "cadastre a Maria"},
+        files=[("anexos", ("maria.jpg", b"a", "image/jpeg"))],
+        headers=HEADERS,
+    )
+    cliente.post(
+        f"/ia/conversas/{criada['id']}/perguntar",
+        data={"pergunta": "na verdade cadastre o Joao"},
+        files=[("anexos", ("joao.jpg", b"b", "image/jpeg"))],
+        headers=HEADERS,
+    )
+
+    assert [a["nome"] for a in recebidos[1]] == ["joao.jpg"]
+
+
 def test_config_traz_modelo_ativo_e_lista(cliente):
     resposta = cliente.get("/ia/config", headers=HEADERS)
     assert resposta.status_code == 200

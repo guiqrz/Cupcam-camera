@@ -373,10 +373,14 @@ def _bloco_de_anexos(anexos):
     linhas = "\n".join(f"- {nome}" for nome in anexos)
     return (
         "\n<arquivos_anexados>\n"
-        "O professor anexou estes arquivos a esta mensagem. Use o nome "
-        "exatamente como está escrito aqui ao se referir a um deles numa "
-        "ferramenta — nunca invente outro nome:\n"
+        "Estes arquivos estão disponíveis AGORA e você pode usá-los nas "
+        "ferramentas. Use o nome exatamente como está escrito aqui ao se "
+        "referir a um deles — nunca invente outro nome:\n"
         f"{linhas}\n"
+        "Eles continuam valendo mesmo que tenham sido enviados numa mensagem "
+        "anterior desta conversa: quando você propõe uma ação e o professor "
+        "confirma na mensagem seguinte, os arquivos da proposta seguem "
+        "disponíveis. Nunca diga que um arquivo listado aqui não foi anexado.\n"
         "</arquivos_anexados>\n"
     )
 
