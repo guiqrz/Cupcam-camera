@@ -74,15 +74,29 @@ def ler_lousa(lousa_id):
 
 
 def ler_lousas_pendentes(sessao_id):
-    """Le todas as lousas da aula que ainda nao foram lidas. Devolve a lista.
+    """Le todas as lousas pendentes da aula. NAO devolve nada.
 
-    A lista NAO traz a imagem (listar_lousas_da_sessao ja' a omite): a tela
-    mostra o texto e busca cada JPEG pela rota propria.
+    Roda em SEGUNDO PLANO (BackgroundTasks da rota), e nao no meio da resposta.
+    Fazer isso dentro do GET foi um erro de desenho custoso, visto no uso real
+    em 04/08/2026: com quatro quadros pendentes, a requisicao segurava por
+    dezenas de segundos, o botao "Capturar" ficava preso em "Capturando…", as
+    fotos nao apareciam no painel, e o Cup AI ficava lento porque disputava as
+    mesmas threads da API.
 
-    Uma falha numa lousa nao impede as outras de serem lidas — cada uma guarda
-    seu proprio estado.
+    Cada lousa e' commitada assim que fica pronta, entao a tela vai mostrando
+    uma a uma conforme faz polling — em vez de tudo de uma vez no fim.
+
+    Uma falha numa lousa nao impede as outras: cada uma guarda seu proprio
+    estado.
     """
     for lousa in listar_lousas_da_sessao(sessao_id):
         if lousa["estado"] == ESTADO_LOUSA_LENDO:
-            ler_lousa(lousa["id"])
-    return listar_lousas_da_sessao(sessao_id)
+            try:
+                ler_lousa(lousa["id"])
+            except Exception as erro:
+                # Em segundo plano nao ha ninguem pra receber a excecao: sem
+                # este except, uma falha inesperada morreria no log do servidor
+                # e a lousa ficaria presa em 'lendo' pra sempre, com a tela
+                # fazendo polling eterno.
+                logger.warning(f"[lousa] erro inesperado na lousa {lousa['id']}: {erro!r}")
+                falhar_lousa(lousa["id"], "falha inesperada ao ler o quadro")

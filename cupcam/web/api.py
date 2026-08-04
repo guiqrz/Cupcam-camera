@@ -21,7 +21,16 @@ Rodar localmente:  py -m uvicorn cupcam.web.api:app --port 8000
 import secrets
 import sqlite3
 
-from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, UploadFile
+from fastapi import (
+    BackgroundTasks,
+    Depends,
+    FastAPI,
+    File,
+    Form,
+    Header,
+    HTTPException,
+    UploadFile,
+)
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, Response
 from pydantic import BaseModel, Field, field_validator
@@ -856,12 +865,17 @@ def capturar_lousa():
 
 
 @app.get("/sessoes/{sessao_id}/lousas")
-def lousas_da_sessao(sessao_id: int):
-    """Lousas da aula, com o texto lido do quadro.
+def lousas_da_sessao(sessao_id: int, tarefas: BackgroundTasks):
+    """Lousas da aula, com o texto ja lido de cada quadro.
 
-    Le pelo Gemini o que ainda esta pendente, aqui mesmo: a leitura roda no
-    processo da API, sob demanda, pra o professor ver o texto em segundos
-    durante a demonstracao (ver cupcam/ia/lousa.py).
+    Responde IMEDIATAMENTE com o estado atual e agenda a leitura do que estiver
+    pendente pra depois da resposta. A tela mostra 'lendo' e busca de novo em
+    alguns segundos.
+
+    A primeira versao lia dentro desta rota, e o uso real em 04/08/2026 mostrou
+    o custo: com quatro quadros pendentes a requisicao segurava por dezenas de
+    segundos, o botao ficava preso em "Capturando…", as fotos nao apareciam no
+    painel e o Cup AI ficava lento disputando as mesmas threads.
 
     Sem imagem no corpo — cada JPEG vem pela rota propria abaixo. Uma aula com
     varias capturas devolveria megabytes de base64 num JSON que a tela nem
@@ -870,7 +884,10 @@ def lousas_da_sessao(sessao_id: int):
     Nunca 404: aula sem lousa nenhuma devolve lista vazia, que e' a resposta
     correta pra "quais quadros foram guardados nesta aula?".
     """
-    return {"lousas": lousa_ia.ler_lousas_pendentes(sessao_id)}
+    lousas = banco.listar_lousas_da_sessao(sessao_id)
+    if any(l["estado"] == banco.ESTADO_LOUSA_LENDO for l in lousas):
+        tarefas.add_task(lousa_ia.ler_lousas_pendentes, sessao_id)
+    return {"lousas": lousas}
 
 
 @app.get("/sessoes/{sessao_id}/lousas/{lousa_id}/imagem")

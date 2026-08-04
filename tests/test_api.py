@@ -2200,6 +2200,80 @@ def test_capturar_lousa_com_camera_parada_da_409(cliente, monkeypatch):
     assert resposta.status_code == 409
 
 
+def test_lousas_da_sessao_responde_antes_de_o_gemini_terminar(cliente, monkeypatch):
+    """O corpo da resposta e' montado ANTES da leitura, nao depois dela.
+
+    Bug visto no uso real em 04/08/2026: a leitura rodava dentro do GET, e com
+    quatro quadros pendentes a requisicao segurava por dezenas de segundos — o
+    botao "Capturar" ficava preso, as fotos nao apareciam no painel, e o Cup AI
+    ficava lento disputando as mesmas threads da API.
+
+    A prova: a tarefa de fundo marca a lousa como pronta, e mesmo assim a
+    RESPOSTA diz 'lendo'. Se a leitura acontecesse dentro da rota, o corpo ja
+    teria vindo com o texto.
+
+    (O TestClient roda as background tasks antes de devolver o controle ao
+    teste, entao nao da' pra provar isso pela ordem de execucao — mas o
+    conteudo do corpo distingue os dois desenhos.)
+    """
+    from cupcam.persistencia import banco as banco_real
+
+    turma_id = _criar_turma()
+    sessao_id = _criar_sessao(turma_id)
+    lousa_id = banco_real.registrar_lousa(sessao_id, b"jpeg")
+    monkeypatch.setattr(
+        api.lousa_ia,
+        "ler_lousas_pendentes",
+        lambda sessao: banco_real.concluir_lousa(lousa_id, "texto lido", "modelo-x"),
+    )
+
+    resposta = cliente.get(f"/sessoes/{sessao_id}/lousas", headers=HEADERS)
+
+    assert resposta.status_code == 200
+    # O corpo foi montado antes da leitura: ainda diz "lendo", sem texto.
+    assert resposta.json()["lousas"][0]["estado"] == banco_real.ESTADO_LOUSA_LENDO
+    assert resposta.json()["lousas"][0]["texto"] is None
+    # E a leitura aconteceu de verdade, depois — o proximo GET traz o texto.
+    assert banco_real.buscar_lousa(lousa_id)["texto"] == "texto lido"
+
+
+def test_lousas_da_sessao_agenda_a_leitura_do_que_falta(cliente, monkeypatch):
+    """A leitura acontece, so' que depois da resposta."""
+    from cupcam.persistencia import banco as banco_real
+
+    turma_id = _criar_turma()
+    sessao_id = _criar_sessao(turma_id)
+    banco_real.registrar_lousa(sessao_id, b"jpeg")
+    agendadas = []
+    monkeypatch.setattr(
+        api.lousa_ia, "ler_lousas_pendentes", lambda sessao: agendadas.append(sessao)
+    )
+
+    cliente.get(f"/sessoes/{sessao_id}/lousas", headers=HEADERS)
+
+    assert agendadas == [sessao_id]
+
+
+def test_lousas_ja_lidas_nao_agendam_nada(cliente, monkeypatch):
+    """Sem pendencia nao ha por que acordar o Gemini: abrir o relatorio de uma
+    aula antiga nao pode custar chamada de modelo."""
+    from cupcam.persistencia import banco as banco_real
+
+    turma_id = _criar_turma()
+    sessao_id = _criar_sessao(turma_id)
+    lousa_id = banco_real.registrar_lousa(sessao_id, b"jpeg")
+    banco_real.concluir_lousa(lousa_id, "ja lida", "modelo-x")
+    monkeypatch.setattr(
+        api.lousa_ia,
+        "ler_lousas_pendentes",
+        lambda sessao: pytest.fail("agendou leitura sem lousa pendente"),
+    )
+
+    resposta = cliente.get(f"/sessoes/{sessao_id}/lousas", headers=HEADERS)
+
+    assert resposta.status_code == 200
+
+
 def test_lousas_da_sessao_sem_nenhuma_devolve_lista_vazia(cliente):
     """Nunca 404: "esta aula nao teve quadro guardado" e' uma resposta valida."""
     turma_id = _criar_turma()

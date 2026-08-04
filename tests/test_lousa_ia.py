@@ -121,10 +121,30 @@ def test_ler_pendentes_processa_so_o_que_falta(sessao, monkeypatch):
         lambda *a, **k: chamadas.append(1) or "texto novo",
     )
 
-    lousas = lousa_ia.ler_lousas_pendentes(sessao)
+    lousa_ia.ler_lousas_pendentes(sessao)
 
     assert len(chamadas) == 1
+    lousas = banco.listar_lousas_da_sessao(sessao)
     assert [linha["texto"] for linha in lousas] == ["ja lida", "texto novo"]
+
+
+def test_falha_inesperada_nao_deixa_a_lousa_presa_em_lendo(sessao, monkeypatch):
+    """Em segundo plano nao ha ninguem pra receber a excecao.
+
+    Sem o except, um erro fora do previsto (banco travado, bug nosso) morreria
+    no log e a lousa ficaria em 'lendo' pra sempre — com a tela fazendo polling
+    eterno por um texto que nunca chega.
+    """
+    lousa_id = banco.registrar_lousa(sessao, b"jpeg")
+
+    def explodir_feio(lousa_id):
+        raise RuntimeError("algo que ninguem previu")
+
+    monkeypatch.setattr(lousa_ia, "ler_lousa", explodir_feio)
+
+    lousa_ia.ler_lousas_pendentes(sessao)  # nao pode levantar
+
+    assert banco.buscar_lousa(lousa_id)["estado"] == banco.ESTADO_LOUSA_FALHOU
 
 
 def test_ler_pendentes_nao_devolve_as_imagens(sessao, monkeypatch):
@@ -133,7 +153,8 @@ def test_ler_pendentes_nao_devolve_as_imagens(sessao, monkeypatch):
     banco.registrar_lousa(sessao, b"jpeg")
     monkeypatch.setattr(chat_ia, "enviar_imagem", lambda *a, **k: "texto")
 
-    lousas = lousa_ia.ler_lousas_pendentes(sessao)
+    lousa_ia.ler_lousas_pendentes(sessao)
+    lousas = banco.listar_lousas_da_sessao(sessao)
 
     assert "imagem" not in lousas[0]
 
