@@ -1539,7 +1539,7 @@ def test_camera_ligar_com_turma_id_repassa_a_escolha(cliente, monkeypatch):
 # --- modos da camera ---------------------------------------------------------
 
 
-def test_camera_modos_lista_os_tres(cliente):
+def test_camera_modos_lista_todos_os_modos(cliente):
     """A tela monta os cartoes a partir daqui, pra texto e comportamento nao divergirem."""
     resposta = cliente.get("/camera/modos", headers=HEADERS)
 
@@ -1549,8 +1549,12 @@ def test_camera_modos_lista_os_tres(cliente):
     assert [m["id"] for m in corpo["modos"]] == list(modos.MODOS)
     for item in corpo["modos"]:
         assert item["rotulo"] and item["resumo"]
-    # So' Aula mede atencao — o app usa isso pra explicar o cartao.
-    assert [m["mede_atencao"] for m in corpo["modos"]] == [True, False, False]
+
+    # So' Aula mede atencao — o app usa isso pra explicar o cartao. Comparado
+    # contra modos.py em vez de uma lista literal de True/False: a lista fixa
+    # quebrava a cada modo novo sem que nada de errado tivesse acontecido, e
+    # dizia "sao tres" em vez de dizer a regra.
+    assert {m["id"] for m in corpo["modos"] if m["mede_atencao"]} == {modos.AULA}
 
 
 def test_camera_ligar_com_modo_repassa_a_escolha(cliente, monkeypatch):
