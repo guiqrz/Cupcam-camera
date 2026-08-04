@@ -39,6 +39,7 @@ docs/
 # cupcam/audio/, escondendo o codigo-fonte do repositorio.
 /audio/
 comando_audio.json
+comando_lousa.json
 
 # Chave da API do Gemini e outros segredos. NUNCA versionar — o .env.example
 # do lado mostra quais variaveis existem, sem valor nenhum.
