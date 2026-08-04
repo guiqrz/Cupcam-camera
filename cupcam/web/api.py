@@ -41,6 +41,7 @@ from cupcam.audio.comando_audio import escrever_comando_audio, ler_comando_audio
 from cupcam.audio.gravacao import apagar_wavs_da_sessao, listar_wavs_da_sessao
 from cupcam.config import API_KEY, AUDIO_DIR, COMANDO_AUDIO_PATH
 from cupcam.ia import anexos_pendentes
+from cupcam.ia import ferramentas as ferramentas_ia
 from cupcam.ia import chat as chat_ia
 from cupcam.ia import conversas as ia_conversas
 from cupcam.ia import lousa as lousa_ia
@@ -1191,7 +1192,17 @@ async def perguntar_ao_assistente(
     # Gravou de verdade -> os pendentes cumpriram seu papel e saem da memoria.
     # Manter a foto depois disso faria um "cadastre a Maria" seguinte
     # reaproveitar a imagem do aluno anterior.
-    if any(acao.get("resultado", {}).get("ok") for acao in resultado.get("acoes", [])):
+    #
+    # So' ESCRITA limpa, nunca leitura. A primeira versao limpava em qualquer
+    # acao com ok=true, e o proprio fluxo do cadastro a derrubava: antes de
+    # propor, o modelo chama buscar_aluno pra checar o RA duplicado, e aquele
+    # ok=true jogava a foto fora ANTES da confirmacao chegar. O sintoma era
+    # identico ao bug original — "nao ha nenhum anexo chamado X nesta mensagem".
+    if any(
+        acao.get("ferramenta") in ferramentas_ia.FERRAMENTAS_QUE_ESCREVEM
+        and acao.get("resultado", {}).get("ok")
+        for acao in resultado.get("acoes", [])
+    ):
         anexos_pendentes.limpar(conversa_id)
 
     ia_conversas.adicionar_mensagem(conversa_id, "assistente", resultado["resposta"])

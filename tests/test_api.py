@@ -2121,6 +2121,43 @@ def test_anexo_sai_da_memoria_depois_de_gravar(cliente, monkeypatch):
     assert recebidos[1] == [], "a foto da Maria vazou para o cadastro seguinte"
 
 
+def test_leitura_bem_sucedida_nao_descarta_o_anexo(cliente, monkeypatch):
+    """Consultar o banco no meio do caminho nao pode custar a foto.
+
+    Bug encontrado testando contra a API real em 04/08/2026, DEPOIS do primeiro
+    fix: antes de propor o cadastro, o modelo chama buscar_aluno pra checar RA
+    duplicado. Aquele ok=true disparava a limpeza dos pendentes, e a foto sumia
+    antes de o professor confirmar — com o sintoma identico ao bug original.
+
+    So' escrita descarta. Leitura, nunca.
+    """
+    recebidos = []
+    _preparar_chat(
+        monkeypatch,
+        recebidos,
+        acoes=[{"ferramenta": "buscar_aluno", "resultado": {"ok": True}}],
+    )
+    criada = cliente.post(
+        "/ia/conversas", json={"primeira_pergunta": "oi"}, headers=HEADERS
+    ).json()
+
+    cliente.post(
+        f"/ia/conversas/{criada['id']}/perguntar",
+        data={"pergunta": "cadastre a Maria"},
+        files=[("anexos", ("maria.jpg", b"bytes", "image/jpeg"))],
+        headers=HEADERS,
+    )
+    cliente.post(
+        f"/ia/conversas/{criada['id']}/perguntar",
+        data={"pergunta": "ok"},
+        headers=HEADERS,
+    )
+
+    assert [a["nome"] for a in recebidos[1]] == ["maria.jpg"], (
+        "uma leitura bem-sucedida descartou a foto antes da confirmacao"
+    )
+
+
 def test_anexo_novo_substitui_o_pendente(cliente, monkeypatch):
     """Mandar outra foto troca a que estava guardada."""
     recebidos = []

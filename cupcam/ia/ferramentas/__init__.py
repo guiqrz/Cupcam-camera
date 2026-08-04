@@ -51,6 +51,21 @@ EXECUTORES = {
 # foto do aluno sem que alguem tenha decidido isso.
 FERRAMENTAS_COM_ANEXO = {"cadastrar_alunos", "editar_aluno"}
 
+# Quem GRAVA no banco. Serve pra API saber quando descartar os anexos
+# pendentes: so' depois de uma escrita bem-sucedida.
+#
+# A distincao nao e' cosmetica. A primeira versao descartava em qualquer
+# ok=true, e o proprio fluxo do cadastro se sabotava: antes de propor, o modelo
+# chama buscar_aluno pra checar RA duplicado, e aquele ok=true jogava a foto
+# fora ANTES de o professor confirmar — reproduzindo exatamente o bug que os
+# pendentes existiam pra corrigir.
+FERRAMENTAS_QUE_ESCREVEM = {
+    "cadastrar_alunos",
+    "editar_aluno",
+    "criar_turma",
+    "adicionar_aulas",
+}
+
 
 def executar(nome, argumentos, anexos=None, **extras):
     """Roda uma ferramenta pedida pelo modelo. Nunca levanta excecao.
