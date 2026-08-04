@@ -43,6 +43,7 @@ EXECUTORES = {
     "cadastrar_alunos": aluno._cadastrar_alunos,
     "editar_aluno": aluno._editar_aluno,
     "criar_turma": turma._criar_turma,
+    "adicionar_aulas": turma._adicionar_aulas,
 }
 
 # Quem recebe os arquivos anexados a' mensagem. Fica explicito (e nao "toda
@@ -70,6 +71,63 @@ def executar(nome, argumentos, anexos=None, **extras):
 
 
 # --- Declaracoes pro modelo --------------------------------------------------
+
+# Uma aula da grade. Compartilhado por criar_turma e adicionar_aulas: sao a
+# mesma coisa (um horario na semana), e duas copias divergiriam na primeira
+# correcao feita so' de um lado.
+#
+# As proibicoes de inventar ficam em CADA campo, e nao so' na descricao da
+# ferramenta: em 04/08/2026 o modelo preencheu "terça 07:00-12:00 Biologia"
+# num pedido que so' trazia nome e sala, porque nada no campo dizia o
+# contrario. Numa grade lida de arquivo o risco e' maior ainda — uma linha
+# borrada vira horario plausivel.
+_SCHEMA_DAS_AULAS = {
+    "type": "array",
+    "description": (
+        "Aulas da grade semanal. Cada item é um horário fixo da semana. Só "
+        "inclua aulas que o professor informou (falando, ou num arquivo que "
+        "ele anexou). Se alguma linha do arquivo estiver ilegível ou "
+        "incompleta, pergunte a ele em vez de completar."
+    ),
+    "items": {
+        "type": "object",
+        "properties": {
+            "dia_semana": {
+                "type": "string",
+                "description": (
+                    "Dia da semana, por extenso: domingo, segunda, terça, "
+                    "quarta, quinta, sexta ou sábado. Nunca inventado."
+                ),
+            },
+            "hora_inicio": {
+                "type": "string",
+                "description": (
+                    "Hora de início no formato HH:MM, por exemplo '07:30'. "
+                    "Nunca inventada."
+                ),
+            },
+            "hora_fim": {
+                "type": "string",
+                "description": (
+                    "Hora de término no formato HH:MM, por exemplo '08:20'. "
+                    "Nunca inventada, e nunca deduzida a partir da hora de "
+                    "início."
+                ),
+            },
+            "materia": {
+                "type": "string",
+                "description": (
+                    "Nome da matéria da aula. Opcional. Nunca inventada: se "
+                    "não estiver dito, deixe em branco. Se a matéria não "
+                    "estiver cadastrada, a aula entra sem matéria e você avisa "
+                    "o professor — a ferramenta não cria matéria nova."
+                ),
+            },
+        },
+        "required": ["dia_semana", "hora_inicio", "hora_fim"],
+    },
+}
+
 
 def declaracoes():
     """Schema das ferramentas, no formato que o SDK do Gemini espera.
@@ -281,16 +339,16 @@ def declaracoes():
         {
             "name": "criar_turma",
             "description": (
-                "Cria uma turma NOVA junto com a primeira aula da grade dela. "
-                "Todos os campos são obrigatórios: sem dia e horário a câmera "
-                "nunca detecta a turma automaticamente. Se o professor não "
-                "informou algum deles, NÃO chame esta ferramenta: pergunte a "
-                "ele o que falta. Preencher um dia ou horário que ele não "
-                "disse cria uma grade errada, e turma com grade errada nunca é "
-                "detectada na aula. Chame primeiro sem confirmado, mostre o "
-                "campo 'resumo' literalmente e só então chame com "
-                "confirmado=true. Não use para adicionar mais uma aula a uma "
-                "turma que já existe — isso é feito pela tela de Administração."
+                "Cria uma turma NOVA. A grade de aulas é opcional aqui: se o "
+                "professor não informou os horários, crie a turma sem `aulas` "
+                "e PERGUNTE se ele quer montar a grade agora ou depois. "
+                "Avise que, enquanto não houver aula cadastrada, a câmera não "
+                "detecta a turma sozinha — ela descobre a turma cruzando sala "
+                "e horário. Nunca invente dia, horário ou matéria que ele não "
+                "disse: grade errada faz a câmera não detectar a turma na "
+                "aula. Chame primeiro sem confirmado, mostre o campo 'resumo' "
+                "literalmente e só então chame com confirmado=true. Para pôr "
+                "aulas numa turma que JÁ existe, use adicionar_aulas."
             ),
             "parameters_json_schema": {
                 "type": "object",
@@ -307,42 +365,7 @@ def declaracoes():
                             "disse a sala, pergunte ao professor."
                         ),
                     },
-                    "dia_semana": {
-                        "type": "string",
-                        "description": (
-                            "Dia da semana da aula, por extenso: domingo, "
-                            "segunda, terça, quarta, quinta, sexta ou sábado. "
-                            "Nunca inventado: se o professor não disse o dia, "
-                            "pergunte ao professor em vez de escolher um."
-                        ),
-                    },
-                    "hora_inicio": {
-                        "type": "string",
-                        "description": (
-                            "Hora de início no formato HH:MM, por exemplo "
-                            "'07:30'. Nunca inventada: se o professor não disse "
-                            "o horário, pergunte ao professor."
-                        ),
-                    },
-                    "hora_fim": {
-                        "type": "string",
-                        "description": (
-                            "Hora de término no formato HH:MM, por exemplo "
-                            "'08:20'. Nunca inventada: se o professor não disse "
-                            "até que horas vai a aula, pergunte ao professor — "
-                            "não deduza a partir da hora de início."
-                        ),
-                    },
-                    "materia": {
-                        "type": "string",
-                        "description": (
-                            "Nome da matéria da aula. Nunca inventada: se o "
-                            "professor não disse qual é, pergunte ao professor. "
-                            "Se ela não estiver cadastrada, a aula é criada sem "
-                            "matéria e você avisa o professor — a ferramenta "
-                            "não cria matéria nova."
-                        ),
-                    },
+                    "aulas": _SCHEMA_DAS_AULAS,
                     "confirmado": {
                         "type": "boolean",
                         "description": (
@@ -351,7 +374,44 @@ def declaracoes():
                         ),
                     },
                 },
-                "required": ["nome", "sala", "dia_semana", "hora_inicio", "hora_fim"],
+                "required": ["nome", "sala"],
+            },
+        },
+        {
+            "name": "adicionar_aulas",
+            "description": (
+                "Põe uma ou mais aulas na grade de uma turma que JÁ existe. "
+                "É por aqui que se cadastra a grade inteira da semana, numa "
+                "chamada só, inclusive quando o professor manda a grade num "
+                "arquivo ou tabela anexada. Cada aula é gravada "
+                "separadamente: se uma bater com o horário de outra turma na "
+                "mesma sala, só ela é recusada e as outras entram — diga ao "
+                "professor exatamente quais entraram e quais não. Chame "
+                "primeiro sem confirmado, mostre o campo 'resumo' "
+                "literalmente e só então chame com confirmado=true. Nunca "
+                "invente dia, horário ou matéria: se o arquivo estiver "
+                "ilegível ou faltar informação, pergunte ao professor."
+            ),
+            "parameters_json_schema": {
+                "type": "object",
+                "properties": {
+                    "turma": {
+                        "type": "string",
+                        "description": (
+                            "Nome da turma que vai receber as aulas, como está "
+                            "cadastrada. Use listar_turmas se não tiver certeza."
+                        ),
+                    },
+                    "aulas": _SCHEMA_DAS_AULAS,
+                    "confirmado": {
+                        "type": "boolean",
+                        "description": (
+                            "true apenas depois que o professor confirmou "
+                            "nesta conversa."
+                        ),
+                    },
+                },
+                "required": ["turma", "aulas"],
             },
         },
     ]

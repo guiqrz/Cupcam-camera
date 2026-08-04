@@ -25,12 +25,16 @@ def test_toda_declaracao_tem_executor_e_vice_versa():
     assert nomes_declarados == set(ferramentas.EXECUTORES)
 
 
-def test_sao_as_sete_ferramentas_do_escopo():
-    """Sete, nao oito: "checar se o RA existe" nao virou ferramenta propria —
-    buscar_aluno responde isso quando recebe o RA como termo."""
+def test_sao_as_oito_ferramentas_do_escopo():
+    """A lista fechada. "Checar se o RA existe" continua NAO sendo ferramenta
+    propria — buscar_aluno responde isso quando recebe o RA como termo.
+
+    adicionar_aulas entrou em 04/08/2026: o professor pediu pra cadastrar a
+    grade de uma turma ja criada e o assistente respondeu que nao era possivel.
+    """
     assert {d["name"] for d in ferramentas.declaracoes()} == {
         "listar_turmas", "listar_alunos", "buscar_aluno", "ver_grade",
-        "cadastrar_alunos", "editar_aluno", "criar_turma",
+        "cadastrar_alunos", "editar_aluno", "criar_turma", "adicionar_aulas",
     }
 
 
@@ -127,25 +131,34 @@ def test_campos_da_grade_proibem_o_modelo_de_inventar():
 
     A validacao de _criar_turma ja' recusa campo vazio; esta trava e' pro
     passo ANTERIOR, onde o modelo decide o que mandar.
-    """
-    declaracao = next(
-        d for d in ferramentas.declaracoes() if d["name"] == "criar_turma"
-    )
-    propriedades = declaracao["parameters_json_schema"]["properties"]
 
-    campos_da_grade = ("sala", "dia_semana", "hora_inicio", "hora_fim", "materia")
-    for campo in campos_da_grade:
-        descricao = propriedades[campo]["description"].lower()
-        assert "nunca invent" in descricao, (
-            f"Campo {campo!r} de criar_turma nao proibe o modelo de inventar. "
-            "Sem essa instrucao o modelo preenche o dado que faltou em vez de "
-            "perguntar ao professor."
-        )
-        assert "pergunte ao professor" in descricao, (
-            f"Campo {campo!r} de criar_turma nao diz ao modelo o que fazer "
-            "quando o dado falta. Proibir de inventar sem dar a saida deixa o "
-            "modelo escolher sozinho."
-        )
+    Vale pras DUAS ferramentas que gravam grade. Com a leitura de grade por
+    arquivo anexado, o risco cresceu: uma linha borrada da planilha vira
+    horario plausivel com a mesma facilidade com que um pedido incompleto
+    virava.
+    """
+    por_nome = {d["name"]: d for d in ferramentas.declaracoes()}
+
+    # A sala continua morando na propria criar_turma: e' identidade da turma,
+    # nao item de grade.
+    sala = por_nome["criar_turma"]["parameters_json_schema"]["properties"]["sala"]
+    assert "nunca invent" in sala["description"].lower()
+    assert "pergunte ao professor" in sala["description"].lower()
+
+    # Os campos da aula vivem no schema compartilhado, e as DUAS ferramentas
+    # que gravam grade precisam carregar a proibicao — uma delas sem a trava
+    # seria o caminho por onde o horario inventado voltaria.
+    for ferramenta in ("criar_turma", "adicionar_aulas"):
+        propriedades = por_nome[ferramenta]["parameters_json_schema"]["properties"]
+        campos = propriedades["aulas"]["items"]["properties"]
+        for campo in ("dia_semana", "hora_inicio", "hora_fim", "materia"):
+            descricao = campos[campo]["description"].lower()
+            assert "nunca invent" in descricao, (
+                f"Campo {campo!r} de {ferramenta} nao proibe o modelo de "
+                "inventar. Sem essa instrucao ele preenche o dado que faltou "
+                "em vez de perguntar ao professor — visto na API real em "
+                "04/08/2026."
+            )
 
 
 def test_o_cadastro_de_um_aluno_so_nao_existe_mais():
