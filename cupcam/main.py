@@ -23,6 +23,7 @@ from cupcam.capture.camera import Camera
 from cupcam.comunicacao.mqtt import CupcamMQTT
 from cupcam.gestao.entrada import processar_entrada
 from cupcam.persistencia.banco import (
+    apagar_lousas_expiradas,
     apagar_transcricoes_expiradas,
     buscar_aula_atual,
     buscar_turma_por_id,
@@ -432,6 +433,18 @@ def main():
                     logger.info(f"[audio] {orfaos} WAV(s) orfao(s) apagado(s)")
             except Exception as erro:
                 logger.warning(f"[audio] falha na varredura de WAVs orfaos: {erro!r}")
+
+            # Mesmo gancho, mesma regra dos 60 dias: a foto do quadro e' a
+            # unica imagem de frame que o projeto guarda, e o prazo e' o que
+            # garante que essa excecao de privacidade tem fim.
+            try:
+                lousas_apagadas = apagar_lousas_expiradas()
+                if lousas_apagadas:
+                    logger.info(
+                        f"[lousa] {lousas_apagadas} lousa(s) expirada(s) apagada(s)"
+                    )
+            except Exception as erro:
+                logger.warning(f"[lousa] falha na limpeza de lousas: {erro!r}")
 
             gravador_audio = _gravador_de_audio_seguro(sessao_id)
             logger.info(

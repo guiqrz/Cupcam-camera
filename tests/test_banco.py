@@ -750,3 +750,128 @@ def test_conversa_mensagens_nao_tem_coluna_de_aluno(banco_temporario):
     assert "aluno_ra" not in colunas
     assert "ra" not in colunas
     assert "nome" not in colunas
+
+
+# --- lousas (modo Lousa) -----------------------------------------------------
+
+
+def test_lousas_nao_tem_coluna_de_aluno(banco_temporario):
+    """Privacidade: a tabela que guarda a foto do quadro nao identifica ninguem.
+
+    Esta e' a unica tabela do projeto com frame de video (excecao consciente de
+    04/08/2026, ver CLAUDE.md). O que a mantem aceitavel e' o alvo ser
+    CONTEUDO do professor — juntar RA ou nome aqui transformaria a excecao em
+    outra coisa, que ninguem autorizou.
+    """
+    with banco.get_connection() as conn:
+        colunas = {
+            linha["name"] for linha in conn.execute("PRAGMA table_info(lousas)")
+        }
+
+    assert "aluno_ra" not in colunas
+    assert "ra" not in colunas
+    assert "nome" not in colunas
+
+
+def test_registrar_lousa_nasce_em_lendo(banco_temporario):
+    """A linha nasce com a imagem e sem texto: a tela precisa distinguir
+    "o Gemini ainda esta lendo" de "o quadro estava em branco"."""
+    turma_id = _criar_turma()
+    sessao_id = banco.iniciar_sessao(turma_id)
+
+    lousa_id = banco.registrar_lousa(sessao_id, b"\xff\xd8jpeg-falso")
+
+    assert lousa_id > 0
+    lousa = banco.buscar_lousa(lousa_id)
+    assert lousa["estado"] == banco.ESTADO_LOUSA_LENDO
+    assert lousa["texto"] is None
+    assert lousa["erro"] is None
+    assert lousa["imagem"] == b"\xff\xd8jpeg-falso"
+
+
+def test_registrar_lousa_marca_expiracao_60_dias(banco_temporario):
+    """Mesmo prazo e mesmo principio da transcricao: e' coluna, nao regra
+    escondida no codigo."""
+    turma_id = _criar_turma()
+    sessao_id = banco.iniciar_sessao(turma_id)
+
+    lousa_id = banco.registrar_lousa(sessao_id, b"jpeg")
+
+    lousa = banco.buscar_lousa(lousa_id)
+    capturada = datetime.datetime.strptime(lousa["capturada_em"], "%Y-%m-%d %H:%M:%S")
+    expira = datetime.datetime.strptime(lousa["expira_em"], "%Y-%m-%d %H:%M:%S")
+    assert (expira - capturada).days == 60
+
+
+def test_concluir_lousa_grava_o_texto_lido(banco_temporario):
+    turma_id = _criar_turma()
+    sessao_id = banco.iniciar_sessao(turma_id)
+    lousa_id = banco.registrar_lousa(sessao_id, b"jpeg")
+
+    banco.concluir_lousa(lousa_id, "Mitose: prófase, metáfase", "gemini-3.5-flash-lite")
+
+    lousa = banco.buscar_lousa(lousa_id)
+    assert lousa["estado"] == banco.ESTADO_LOUSA_PRONTA
+    assert lousa["texto"] == "Mitose: prófase, metáfase"
+    assert lousa["modelo"] == "gemini-3.5-flash-lite"
+    assert lousa["erro"] is None
+
+
+def test_falhar_lousa_guarda_o_motivo(banco_temporario):
+    """O professor le o motivo na tela, entao ele nao pode morrer no log."""
+    turma_id = _criar_turma()
+    sessao_id = banco.iniciar_sessao(turma_id)
+    lousa_id = banco.registrar_lousa(sessao_id, b"jpeg")
+
+    banco.falhar_lousa(lousa_id, "cota do modelo esgotada")
+
+    lousa = banco.buscar_lousa(lousa_id)
+    assert lousa["estado"] == banco.ESTADO_LOUSA_FALHOU
+    assert lousa["erro"] == "cota do modelo esgotada"
+
+
+def test_listar_lousas_da_sessao_vem_da_mais_antiga(banco_temporario):
+    """Ordem cronologica: as lousas contam a evolucao do quadro na aula, e ler
+    isso de tras pra frente inverteria a historia."""
+    turma_id = _criar_turma()
+    sessao_id = banco.iniciar_sessao(turma_id)
+    outra = banco.iniciar_sessao(turma_id)
+    primeira = banco.registrar_lousa(sessao_id, b"jpeg-1")
+    segunda = banco.registrar_lousa(sessao_id, b"jpeg-2")
+    banco.registrar_lousa(outra, b"jpeg-de-outra-aula")
+
+    lousas = banco.listar_lousas_da_sessao(sessao_id)
+
+    assert [linha["id"] for linha in lousas] == [primeira, segunda]
+
+
+def test_listar_lousas_nao_carrega_a_imagem(banco_temporario):
+    """A listagem alimenta a tela do relatorio, que mostra o texto e busca cada
+    imagem por uma rota propria. Trazer os JPEGs no JSON da lista inflaria a
+    resposta sem que a tela precisasse deles."""
+    turma_id = _criar_turma()
+    sessao_id = banco.iniciar_sessao(turma_id)
+    banco.registrar_lousa(sessao_id, b"jpeg-grande")
+
+    lousas = banco.listar_lousas_da_sessao(sessao_id)
+
+    assert "imagem" not in dict(lousas[0])
+
+
+def test_apagar_lousas_expiradas(banco_temporario):
+    """A imagem sai junto com a linha quando o prazo vence — e' o que garante
+    que a excecao de privacidade tem fim."""
+    turma_id = _criar_turma()
+    velha = banco.iniciar_sessao(turma_id)
+    nova = banco.iniciar_sessao(turma_id)
+    # Retencao negativa = expirou ontem. Evita esperar 60 dias no teste.
+    banco.registrar_lousa(velha, b"jpeg-antigo", dias_retencao=-1)
+    banco.registrar_lousa(nova, b"jpeg-recente")
+
+    assert banco.apagar_lousas_expiradas() == 1
+    assert banco.listar_lousas_da_sessao(velha) == []
+    assert len(banco.listar_lousas_da_sessao(nova)) == 1
+
+
+def test_buscar_lousa_inexistente_devolve_none(banco_temporario):
+    assert banco.buscar_lousa(9999) is None
