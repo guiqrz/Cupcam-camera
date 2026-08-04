@@ -111,6 +111,43 @@ def test_declaracoes_de_escrita_exigem_confirmado():
         )
 
 
+def test_campos_da_grade_proibem_o_modelo_de_inventar():
+    """Nenhum campo da grade pode ficar sem a proibicao explicita de inventar.
+
+    Visto na API real em 04/08/2026: pedindo "crie a turma X na sala Y" —
+    sem dizer dia nem horario — o modelo preencheu "terca 07:00-12:00
+    Biologia" sozinho. So' o campo 'sala' trazia "Nunca inventado" na
+    descricao; os da grade nao traziam, e sao obrigatorios, entao o modelo
+    completou em vez de perguntar.
+
+    O portao de confirmacao mostra a invencao antes de gravar, entao nada e'
+    gravado as escondidas. Mas grade errada e' cara de um jeito silencioso: a
+    camera descobre a turma cruzando SALA + HORARIO, entao um dia inventado
+    faz a turma nunca ser detectada — e o professor so' percebe na aula.
+
+    A validacao de _criar_turma ja' recusa campo vazio; esta trava e' pro
+    passo ANTERIOR, onde o modelo decide o que mandar.
+    """
+    declaracao = next(
+        d for d in ferramentas.declaracoes() if d["name"] == "criar_turma"
+    )
+    propriedades = declaracao["parameters_json_schema"]["properties"]
+
+    campos_da_grade = ("sala", "dia_semana", "hora_inicio", "hora_fim", "materia")
+    for campo in campos_da_grade:
+        descricao = propriedades[campo]["description"].lower()
+        assert "nunca invent" in descricao, (
+            f"Campo {campo!r} de criar_turma nao proibe o modelo de inventar. "
+            "Sem essa instrucao o modelo preenche o dado que faltou em vez de "
+            "perguntar ao professor."
+        )
+        assert "pergunte ao professor" in descricao, (
+            f"Campo {campo!r} de criar_turma nao diz ao modelo o que fazer "
+            "quando o dado falta. Proibir de inventar sem dar a saida deixa o "
+            "modelo escolher sozinho."
+        )
+
+
 def test_o_cadastro_de_um_aluno_so_nao_existe_mais():
     """Duas ferramentas quase iguais fariam o modelo escolher errado; a lista
     de um item da' a mesma tela do v1."""

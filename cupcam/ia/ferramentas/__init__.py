@@ -283,11 +283,14 @@ def declaracoes():
             "description": (
                 "Cria uma turma NOVA junto com a primeira aula da grade dela. "
                 "Todos os campos são obrigatórios: sem dia e horário a câmera "
-                "nunca detecta a turma automaticamente. Chame primeiro sem "
-                "confirmado, mostre o campo 'resumo' literalmente e só então "
-                "chame com confirmado=true. Não use para adicionar mais uma "
-                "aula a uma turma que já existe — isso é feito pela tela de "
-                "Administração."
+                "nunca detecta a turma automaticamente. Se o professor não "
+                "informou algum deles, NÃO chame esta ferramenta: pergunte a "
+                "ele o que falta. Preencher um dia ou horário que ele não "
+                "disse cria uma grade errada, e turma com grade errada nunca é "
+                "detectada na aula. Chame primeiro sem confirmado, mostre o "
+                "campo 'resumo' literalmente e só então chame com "
+                "confirmado=true. Não use para adicionar mais uma aula a uma "
+                "turma que já existe — isso é feito pela tela de Administração."
             ),
             "parameters_json_schema": {
                 "type": "object",
@@ -300,31 +303,44 @@ def declaracoes():
                         "type": "string",
                         "description": (
                             "Identificador da sala onde a turma tem aula, como "
-                            "o professor informou. Nunca inventado."
+                            "o professor informou. Nunca inventado: se ele não "
+                            "disse a sala, pergunte ao professor."
                         ),
                     },
                     "dia_semana": {
                         "type": "string",
                         "description": (
                             "Dia da semana da aula, por extenso: domingo, "
-                            "segunda, terça, quarta, quinta, sexta ou sábado."
+                            "segunda, terça, quarta, quinta, sexta ou sábado. "
+                            "Nunca inventado: se o professor não disse o dia, "
+                            "pergunte ao professor em vez de escolher um."
                         ),
                     },
                     "hora_inicio": {
                         "type": "string",
-                        "description": "Hora de início no formato HH:MM, por exemplo '07:30'.",
+                        "description": (
+                            "Hora de início no formato HH:MM, por exemplo "
+                            "'07:30'. Nunca inventada: se o professor não disse "
+                            "o horário, pergunte ao professor."
+                        ),
                     },
                     "hora_fim": {
                         "type": "string",
-                        "description": "Hora de término no formato HH:MM, por exemplo '08:20'.",
+                        "description": (
+                            "Hora de término no formato HH:MM, por exemplo "
+                            "'08:20'. Nunca inventada: se o professor não disse "
+                            "até que horas vai a aula, pergunte ao professor — "
+                            "não deduza a partir da hora de início."
+                        ),
                     },
                     "materia": {
                         "type": "string",
                         "description": (
-                            "Nome da matéria da aula. Se ela não estiver "
-                            "cadastrada, a aula é criada sem matéria e você "
-                            "avisa o professor — a ferramenta não cria "
-                            "matéria nova."
+                            "Nome da matéria da aula. Nunca inventada: se o "
+                            "professor não disse qual é, pergunte ao professor. "
+                            "Se ela não estiver cadastrada, a aula é criada sem "
+                            "matéria e você avisa o professor — a ferramenta "
+                            "não cria matéria nova."
                         ),
                     },
                     "confirmado": {
