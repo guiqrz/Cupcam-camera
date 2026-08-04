@@ -4,6 +4,7 @@ from cupcam.ia.prompt import (
     LIMITE_CARACTERES_CONTEXTO,
     montar_prompt_da_aula,
     montar_prompt_do_assistente,
+    montar_prompt_do_conteudo,
 )
 
 
@@ -427,3 +428,63 @@ def test_prompt_diz_que_nao_deleta():
     texto = montar_prompt_do_assistente("oi")
 
     assert "não deleta" in texto or "não apaga" in texto
+
+
+# --- prompt do conteudo da aula (feature C) ----------------------------------
+
+
+def test_prompt_do_conteudo_pede_json_com_os_tres_campos():
+    texto = montar_prompt_do_conteudo(transcricao="falei sobre mitose")
+
+    assert '"topicos"' in texto
+    assert '"resumo"' in texto
+    assert '"ate_onde"' in texto
+    assert "JSON" in texto
+
+
+def test_prompt_do_conteudo_proibe_inventar():
+    """As 4 regras anti-alucinacao precisam estar no texto enviado ao modelo.
+
+    Nao e' teste de redacao: cada regra existe por um erro que ja aconteceu
+    (02/08 o modelo afirmou ter cadastrado alunos sem cadastrar; 04/08 inventou
+    uma grade inteira). Um refactor que apague uma delas passa despercebido sem
+    este teste.
+    """
+    texto = montar_prompt_do_conteudo(transcricao="falei sobre mitose")
+
+    assert "não invente" in texto.lower()
+    # "vazi" casa com "vazia"/"vazio": o teste protege a REGRA (nao inventar um
+    # ponto de parada), nao a concordancia da frase que a enuncia.
+    assert "vazi" in texto.lower()           # regra do ate_onde desconhecido
+    assert "plano de ensino" in texto.lower()  # topicos sao os que apareceram
+    assert "não avalie" in texto.lower()     # nada de julgar a aula
+
+
+def test_prompt_do_conteudo_inclui_a_transcricao_e_o_quadro():
+    texto = montar_prompt_do_conteudo(
+        transcricao="hoje vamos ver mitose",
+        texto_da_lousa="MITOSE: prófase, metáfase",
+    )
+
+    assert "hoje vamos ver mitose" in texto
+    assert "MITOSE: prófase, metáfase" in texto
+
+
+def test_prompt_so_com_lousa_avisa_que_nao_ha_fala():
+    """Sem esse aviso o modelo preenche o vao da fala que nao existe."""
+    texto = montar_prompt_do_conteudo(texto_da_lousa="MITOSE: prófase")
+
+    assert "MITOSE: prófase" in texto
+    assert "não há" in texto.lower() or "não foi gravada" in texto.lower()
+
+
+def test_prompt_do_conteudo_identifica_a_aula():
+    texto = montar_prompt_do_conteudo(
+        transcricao="aula de hoje",
+        turma="32TB",
+        materia="Biologia",
+        data="2026-08-04 08:00:00",
+    )
+
+    assert "32TB" in texto
+    assert "Biologia" in texto

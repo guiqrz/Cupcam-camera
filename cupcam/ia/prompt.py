@@ -359,6 +359,88 @@ def montar_prompt_do_resumo(transcricao, turma=None, materia=None, data=None):
     )
 
 
+def montar_prompt_do_conteudo(
+    transcricao=None, texto_da_lousa=None, turma=None, materia=None, data=None
+):
+    """Prompt do REGISTRO do conteudo da aula (feature C).
+
+    Diferente de montar_prompt_do_resumo em duas coisas que importam:
+
+    1. Pede JSON com tres campos, nao texto corrido. O resumo e' lido por gente;
+       este registro e' lido por CODIGO — a feature D vai consultar `ate_onde`
+       como campo, e reinterpretar um paragrafo a cada consulta seria pagar o
+       modelo de novo pra extrair o que ja podia estar estruturado.
+
+    2. Aceita a lousa como fonte. Gravar audio e' desligado por padrao
+       (AUDIO_ATIVO = False), entao a maioria das aulas so' tem o quadro.
+
+    As proibicoes sao explicitas e cada uma tem historico: o modelo conhece o
+    assunto e completaria a aula com o que DEVERIA ter sido dado, e isso viraria
+    historico da turma que D e I leriam como verdade.
+    """
+    partes = [
+        "Você registra o conteúdo de aulas para o diário do professor.",
+        "",
+        "Devolva APENAS um objeto JSON, sem texto antes ou depois, sem cercas "
+        "de código, com exatamente estes três campos:",
+        "",
+        '  "topicos": lista de strings curtas com os assuntos que apareceram '
+        'na aula (ex.: ["mitose", "fases da divisão celular"]).',
+        '  "resumo": um parágrafo sobre o que foi trabalhado na aula.',
+        '  "ate_onde": onde a aula parou, para o professor saber por onde '
+        "retomar na próxima.",
+        "",
+        "Regras que você não pode quebrar:",
+        "",
+        "1. Registre apenas o que foi realmente dito na aula ou escrito no "
+        "quadro. NÃO invente conteúdo, exemplos ou explicações que não "
+        "aparecem no material abaixo, mesmo que você conheça o assunto e ache "
+        "que deveriam ter sido dados.",
+        "2. Se não der para saber onde a aula parou, deixe \"ate_onde\" como "
+        "string vazia. Um ponto de parada inventado faz o professor retomar do "
+        "lugar errado.",
+        "3. Os tópicos são os que apareceram nesta aula, não os que o plano de "
+        "ensino previa.",
+        "4. NÃO avalie a aula nem o professor. Nada de dizer se a explicação "
+        "foi clara, se faltou aprofundar ou se o ritmo foi bom. Você registra o "
+        "que aconteceu, não julga.",
+        "",
+    ]
+
+    identificacao = []
+    if turma:
+        identificacao.append(f"Turma: {turma}")
+    if materia:
+        identificacao.append(f"Matéria: {materia}")
+    if data:
+        identificacao.append(f"Data: {data}")
+    if identificacao:
+        partes.extend(identificacao)
+        partes.append("")
+
+    if transcricao:
+        partes.append("Transcrição da fala do professor:")
+        partes.append(transcricao)
+        partes.append("")
+
+    if texto_da_lousa:
+        partes.append("Texto lido do quadro:")
+        partes.append(texto_da_lousa)
+        partes.append("")
+
+    # Sem este aviso o modelo trata o silencio como lacuna a preencher e
+    # descreve uma aula falada que ninguem gravou.
+    if texto_da_lousa and not transcricao:
+        partes.append(
+            "A fala do professor não foi gravada nesta aula: não há "
+            "transcrição. Baseie-se apenas no que está escrito no quadro e não "
+            "suponha o que foi falado."
+        )
+        partes.append("")
+
+    return "\n".join(partes).strip()
+
+
 def _bloco_de_hoje(hoje=None):
     """Data de hoje, pro modelo entender 'a aula de ontem'.
 
