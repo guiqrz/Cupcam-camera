@@ -277,3 +277,34 @@ def resumir_aula(transcricao, turma=None, materia=None, data=None, enviar=None):
         raise ErroDeChat(f"falha ao gerar o resumo: {erro}") from erro
 
     return {"resumo": texto, "modelo": modelo}
+
+
+def enviar_imagem(prompt, imagem, tipo_mime, modelo=None, enviar=None):
+    """Manda UMA imagem com um prompt e devolve o texto da resposta.
+
+    Existe pro modo Lousa, que precisa de uma coisa que o resto do modulo nao
+    dava: uma pergunta sobre imagem, sem conversa, sem transcricao e sem
+    ferramentas. Reusa `_enviar_ao_gemini`, que ja sabe mandar bytes inline —
+    e' a mesma costura pela qual o cadastro por voz manda a foto do aluno.
+
+    `enviar` injetavel pelo mesmo motivo de resumir_aula: deixa o teste rodar
+    sem rede. Lembrando que duble NAO valida contrato de API — esta funcao
+    precisa ser exercitada contra o Gemini real antes de ser dada por pronta.
+    """
+    if not chave_configurada():
+        raise ErroDeChat(
+            "assistente não configurado: defina GEMINI_API_KEY no .env para ler o quadro"
+        )
+    if not imagem:
+        raise ErroDeChat("não há imagem para ler")
+
+    enviar = enviar or _enviar_ao_gemini
+    modelo = modelo or preferencias.ler_modelo()
+    arquivos = [{"dados": imagem, "tipo_mime": tipo_mime}]
+
+    try:
+        return enviar(
+            prompt, modelo, os.environ[_VARIAVEL_DA_CHAVE].strip(), arquivos
+        )
+    except Exception as erro:
+        raise ErroDeChat(f"falha ao ler a imagem: {erro}") from erro

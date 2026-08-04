@@ -382,3 +382,47 @@ def montar_prompt_do_assistente(
         + _LEMBRETE_FINAL
         + f"\nPergunta do professor: {pergunta}"
     )
+
+
+def montar_prompt_da_lousa():
+    """Prompt da leitura do quadro, no modo Lousa.
+
+    Transcrever, nao interpretar. O professor guarda a lousa pra ter o registro
+    do que ESCREVEU — se o modelo "melhorar" a redacao, corrigir uma conta ou
+    completar uma formula pela metade, o registro deixa de servir: ele nao teria
+    como saber o que era dele e o que era do modelo.
+
+    A trava contra inventar quadro vazio e' a mesma classe de problema que ja
+    mordeu este projeto duas vezes. Um modelo sem nada pra ler produz o texto
+    plausivel — no cadastro por voz ele disse ter cadastrado alunos sem
+    cadastrar, e em criar_turma preencheu um horario que ninguem ditou. Aqui
+    isso viraria uma "aula" que nunca foi escrita no quadro.
+
+    Sem parametro de propósito: a imagem e' o unico contexto. Passar turma ou
+    materia junto so' daria ao modelo material pra preencher o que ele nao
+    conseguiu ler.
+    """
+    return (
+        "Você é o Cup AI, assistente do professor no CUPCAM. A imagem é a foto "
+        "do quadro de uma sala de aula, tirada pelo próprio professor.\n"
+        "\n"
+        "Transcreva o que está ESCRITO no quadro, preservando a organização "
+        "(títulos, listas, colunas, o que estiver separado continua separado).\n"
+        "\n"
+        "Regras:\n"
+        "- Transcreva, não interprete. Não corrija erros, não melhore a "
+        "redação, não termine frase nem conta que ficou pela metade. O "
+        "professor quer o registro do que ele escreveu, e precisa conseguir "
+        "distinguir o que é dele do que seria seu.\n"
+        "- Se um trecho estiver ilegível, borrado ou cortado pela borda da "
+        "foto, escreva [ilegível] naquele ponto em vez de adivinhar.\n"
+        "- Se o quadro estiver vazio, apagado ou se a foto não mostrar um "
+        "quadro, diga isso em uma frase e não escreva mais nada. Nunca invente "
+        "um conteúdo de aula que não está na imagem.\n"
+        "- Fórmulas e equações: transcreva como estão escritas, sem converter "
+        "para outra notação.\n"
+        "- Não descreva a sala, móveis nem pessoas que apareçam na foto: o que "
+        "importa aqui é só o quadro.\n"
+        "- Responda apenas com a transcrição, sem introdução do tipo 'Aqui "
+        "está o que li'."
+    )
