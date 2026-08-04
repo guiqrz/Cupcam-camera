@@ -20,6 +20,7 @@ from cupcam.audio.comando_audio import (
 from cupcam.audio.gravacao import GravadorDeAudio
 from cupcam.audio.pos_sessao import apagar_wavs_orfaos
 from cupcam.capture.camera import Camera
+from cupcam.capture.quadro import codificar_jpeg
 from cupcam.comunicacao.mqtt import CupcamMQTT
 from cupcam.gestao.entrada import processar_entrada
 from cupcam.persistencia.banco import (
@@ -32,12 +33,14 @@ from cupcam.persistencia.banco import (
     iniciar_sessao,
     marcar_presenca,
     registrar_engajamento,
+    registrar_lousa,
     registrar_modo,
 )
 from cupcam.reconhecimento.reconhecedor import Reconhecedor
 from cupcam.vision.detector import Detector
 from cupcam.vision.landmarks import ExtractorLandmarks
 from cupcam.visualizacao.painel import Painel
+from cupcam.web.comando_lousa import ler_pedido as ler_pedido_de_lousa
 from cupcam.web.comando_modo import ler_modo, ler_modo_pedido
 from cupcam.web.estado_camera import escrever_estado, montar_estado
 from cupcam.config import (
@@ -240,6 +243,42 @@ def disparar_pos_sessao(sessao_id, caminho_wav):
     )
 
 
+def _capturar_lousa_seguro(frame, sessao_id):
+    """Guarda o frame como a lousa da aula. Devolve True se gravou.
+
+    Codifica em JPEG e grava o BLOB; a LEITURA pelo Gemini nao acontece aqui.
+    Chamada de rede na thread da captura seguraria o ciclo de frames por
+    segundos, derrubando o FPS e atrasando o reconhecimento facial — quem le e'
+    a API, depois, sob demanda (ver cupcam/ia/lousa.py).
+
+    Falha nunca derruba a captura, mesmo padrao de _registrar_modo_seguro: a
+    aula e a chamada valem mais que uma foto do quadro.
+
+    Sem sessao (sala sem turma no horario) nao ha aula onde guardar a lousa, e
+    gravar solto nao serviria pra nada — a imagem so' faz sentido presa a uma
+    aula, inclusive pra expirar junto com ela.
+    """
+    # getLogger em vez do `logger` do main(): aquele e' variavel local daquela
+    # funcao. Este e' o mesmo logger, ja configurado la' — mesmo padrao de
+    # _registrar_modo_seguro.
+    log = logging.getLogger("cupcam")
+
+    if sessao_id is None:
+        log.warning("[lousa] captura pedida sem sessao ativa — nada gravado")
+        return False
+
+    try:
+        imagem = codificar_jpeg(frame)
+        if imagem is None:
+            log.warning("[lousa] nao foi possivel codificar o frame em JPEG")
+            return False
+        registrar_lousa(sessao_id, imagem)
+        return True
+    except Exception as erro:
+        log.warning(f"[lousa] falha ao guardar o quadro: {erro!r}")
+        return False
+
+
 def _gravador_de_audio_seguro(sessao_id):
     """Comeca a gravar o audio da aula, se o professor tiver pedido.
 
@@ -398,6 +437,11 @@ def main():
         # o main le o pedido no ritmo do agregador, nunca por frame.
         modo_atual = _modo_inicial()
         ultima_leitura_modo = time.monotonic()
+        # Id do ultimo pedido de lousa ja atendido. E' o que distingue "o
+        # professor pediu de novo" de "o pedido de 3s atras continua em disco":
+        # sem isso a captura viraria um loop, uma foto por ciclo. Comeca None
+        # porque Ligar apaga qualquer pedido pendente da captura anterior.
+        ultima_lousa_atendida = None
 
         ultimo_resultado = None  # ultimo resultado do agregador (pro painel)
         ultimo_resultado_texto = "Turma: aguardando dados..."
@@ -623,6 +667,36 @@ def main():
                         # medidos no modo anterior nao podem entrar na primeira
                         # leitura do modo novo.
                         agregador.reiniciar()
+
+                    # Captura do quadro (modo Lousa). Comparar o id do pedido
+                    # com o ultimo atendido e' o que faz o "ler de novo"
+                    # funcionar sem virar captura em loop: o arquivo continua
+                    # em disco depois de atendido, e e' o id igual que o
+                    # silencia.
+                    #
+                    # A checagem do modo e' de seguranca, nao de conveniencia:
+                    # a rota so' aceita o pedido no modo Lousa, mas se um
+                    # arquivo antigo sobrevivesse a uma troca de modo, a camera
+                    # gravaria uma foto da sala durante uma aula comum — o
+                    # exato oposto do que a excecao de privacidade autoriza.
+                    pedido_de_lousa = ler_pedido_de_lousa()
+                    if (
+                        pedido_de_lousa is not None
+                        and pedido_de_lousa != ultima_lousa_atendida
+                    ):
+                        # Marca como atendido ANTES de decidir se captura. Um
+                        # pedido feito fora do modo Lousa e' descartado aqui e
+                        # nunca mais volta — se ficasse pendente, trocar pra
+                        # Lousa dez minutos depois dispararia uma foto que o
+                        # professor pediu noutro contexto e ja esqueceu.
+                        ultima_lousa_atendida = pedido_de_lousa
+                        if modo_atual != modos.LOUSA:
+                            logger.warning(
+                                f"[lousa] captura pedida no modo {modo_atual} — "
+                                "ignorada; o quadro so' e' guardado no modo Lousa"
+                            )
+                        elif _capturar_lousa_seguro(frame, sessao_id):
+                            logger.info("[lousa] quadro capturado")
 
                     # Microfone pode ser ligado/desligado com a aula rodando.
                     # Lido no mesmo ritmo do modo (nao por frame) pra nao fazer
