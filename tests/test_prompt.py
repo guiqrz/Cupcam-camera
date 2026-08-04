@@ -314,3 +314,38 @@ def test_prompt_manda_usar_o_nome_exato_do_arquivo():
     texto = montar_prompt_do_assistente("cadastre", anexos=["ana.jpg"])
 
     assert "exatamente" in texto.lower()
+
+
+# --- Ferramentas novas no bloco de acoes (Task 8) ----------------------------
+
+def test_prompt_nao_promete_cadastro_de_um_aluno_por_vez():
+    """A instrucao antiga mandava cadastrar um por vez; agora existe o lote."""
+    texto = montar_prompt_do_assistente("oi")
+
+    assert "cadastre um por vez" not in texto
+
+
+def test_prompt_manda_consultar_antes_de_cadastrar():
+    texto = montar_prompt_do_assistente("oi")
+
+    assert "buscar_aluno" in texto
+
+
+def test_prompt_proibe_reescrever_o_resumo():
+    texto = montar_prompt_do_assistente("oi")
+
+    assert "resumo" in texto
+    assert "literalmente" in texto.lower()
+
+
+def test_prompt_mantem_a_proibicao_de_inventar_ra():
+    """A trava que impede o pior erro deste modulo nao pode sumir na reescrita."""
+    texto = montar_prompt_do_assistente("oi")
+
+    assert "NUNCA invente RA" in texto
+
+
+def test_prompt_diz_que_nao_deleta():
+    texto = montar_prompt_do_assistente("oi")
+
+    assert "não deleta" in texto or "não apaga" in texto
