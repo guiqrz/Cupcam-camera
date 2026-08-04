@@ -875,3 +875,90 @@ def test_apagar_lousas_expiradas(banco_temporario):
 
 def test_buscar_lousa_inexistente_devolve_none(banco_temporario):
     assert banco.buscar_lousa(9999) is None
+
+
+# --- conteudos_aula (feature C) ----------------------------------------------
+
+
+def _criar_sessao_simples(turma_id):
+    """Sessao minima pros testes de conteudo. Nao usa iniciar_sessao pra nao
+    depender de alunos cadastrados."""
+    with banco.get_connection() as conn:
+        cursor = conn.execute(
+            "INSERT INTO sessoes (turma_id, iniciada_em) "
+            "VALUES (?, datetime('now', 'localtime'))",
+            (turma_id,),
+        )
+        return cursor.lastrowid
+
+
+def test_registrar_conteudo_grava_e_devolve_id(banco_temporario):
+    with banco.get_connection() as conn:
+        turma_id = conn.execute(
+            "INSERT INTO turmas (nome, sala_id) VALUES ('3A', 'sala_1')"
+        ).lastrowid
+    sessao_id = _criar_sessao_simples(turma_id)
+
+    conteudo_id = banco.registrar_conteudo(
+        sessao_id,
+        topicos=["mitose", "fases da divisao celular"],
+        resumo="Explicou as 4 fases da mitose.",
+        ate_onde="Parou na anafase.",
+        fonte="transcricao",
+        modelo="gemini-2.5-flash",
+    )
+
+    assert conteudo_id is not None
+    guardado = banco.buscar_conteudo_da_sessao(sessao_id)
+    assert guardado["topicos"] == ["mitose", "fases da divisao celular"]
+    assert guardado["resumo"] == "Explicou as 4 fases da mitose."
+    assert guardado["ate_onde"] == "Parou na anafase."
+    assert guardado["fonte"] == "transcricao"
+    assert guardado["modelo"] == "gemini-2.5-flash"
+    assert guardado["editado_em"] is None
+
+
+def test_buscar_conteudo_devolve_none_quando_nao_existe(banco_temporario):
+    assert banco.buscar_conteudo_da_sessao(9999) is None
+
+
+def test_registrar_conteudo_nao_duplica(banco_temporario):
+    """Segunda chamada pra mesma sessao devolve None e nao cria linha nova.
+
+    pos_sessao e main podem em tese disparar pra mesma sessao; a protecao mora
+    aqui, e nao na ordem em que eles chamam.
+    """
+    with banco.get_connection() as conn:
+        turma_id = conn.execute(
+            "INSERT INTO turmas (nome, sala_id) VALUES ('3A', 'sala_1')"
+        ).lastrowid
+    sessao_id = _criar_sessao_simples(turma_id)
+
+    primeiro = banco.registrar_conteudo(
+        sessao_id, ["mitose"], "resumo bom", "anafase", "transcricao"
+    )
+    segundo = banco.registrar_conteudo(
+        sessao_id, [], "", "", "nenhuma"
+    )
+
+    assert primeiro is not None
+    assert segundo is None
+    guardado = banco.buscar_conteudo_da_sessao(sessao_id)
+    assert guardado["resumo"] == "resumo bom"
+
+
+def test_conteudo_aceita_aula_sem_fonte(banco_temporario):
+    """Aula sem audio e sem lousa: a linha existe, vazia, com fonte 'nenhuma'."""
+    with banco.get_connection() as conn:
+        turma_id = conn.execute(
+            "INSERT INTO turmas (nome, sala_id) VALUES ('3A', 'sala_1')"
+        ).lastrowid
+    sessao_id = _criar_sessao_simples(turma_id)
+
+    banco.registrar_conteudo(sessao_id, [], "", "", "nenhuma")
+
+    guardado = banco.buscar_conteudo_da_sessao(sessao_id)
+    assert guardado["topicos"] == []
+    assert guardado["resumo"] == ""
+    assert guardado["fonte"] == "nenhuma"
+    assert guardado["modelo"] is None

@@ -205,6 +205,44 @@ CREATE TABLE IF NOT EXISTS lousas (
     capturada_em TEXT NOT NULL,
     expira_em    TEXT NOT NULL
 );
+
+-- Conteudo ensinado numa aula: o que foi dado, resumido, e ate onde a aula foi.
+-- E' a fundacao das features D ("onde parei nesta turma?"), I (diario de classe)
+-- e E (material pro aluno que faltou) — nenhuma delas tem de onde ler sem isto.
+--
+-- SEM `expira_em`, e e' a unica tabela derivada de audio assim. Deliberado: os
+-- 60 dias de `transcricoes` protegem a FALA CRUA do professor, que e' o dado
+-- que uma direcao usaria pra vigiar. Topicos e resumo do conteudo dado sao
+-- outra natureza — e' o que qualquer diario de classe registra, e escola guarda
+-- diario por anos. O CLAUDE.md ja preve a separacao: "passado o prazo fica so'
+-- o que o professor revisou (resumo, conteudo dado), nunca o texto cru".
+--
+-- Uma linha por sessao (garantido por registrar_conteudo, nao por constraint:
+-- um UNIQUE faria a segunda gravacao estourar IntegrityError no meio do
+-- pos-sessao, e o que queremos ali e' ignorar em silencio).
+--
+-- `topicos_json` e' JSON e nao tabela filha: lista curta, sempre lida junto com
+-- o resumo, nunca consultada isolada — mesmo criterio de insights.payload_json.
+--
+-- Defaults vazios em vez de NULL: aula sem fonte nasce com a linha existindo e
+-- os campos vazios, entao quem le nunca precisa distinguir NULL de "" — a
+-- coluna `fonte` ja carrega essa informacao.
+--
+-- Nenhuma coluna de aluno, pela mesma regra de transcricoes e lousas.
+CREATE TABLE IF NOT EXISTS conteudos_aula (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    sessao_id    INTEGER NOT NULL REFERENCES sessoes(id),
+    topicos_json TEXT NOT NULL DEFAULT '[]',
+    resumo       TEXT NOT NULL DEFAULT '',
+    ate_onde     TEXT NOT NULL DEFAULT '',
+    -- 'transcricao' | 'lousa' | 'transcricao+lousa' | 'nenhuma'
+    fonte        TEXT NOT NULL,
+    modelo       TEXT,
+    gerado_em    TEXT NOT NULL,
+    -- NULL = nunca editado, a geracao automatica pode substituir.
+    -- Preenchido = o professor corrigiu, e a IA nao toca mais.
+    editado_em   TEXT
+);
 """
 
 
@@ -1072,3 +1110,80 @@ def apagar_lousas_expiradas():
             "DELETE FROM lousas WHERE expira_em <= datetime('now', 'localtime')"
         )
         return cursor.rowcount
+
+
+# --- conteudos_aula (feature C) ----------------------------------------------
+#
+# O registro do que foi ensinado. Ver a nota no SCHEMA sobre por que esta tabela
+# nao expira enquanto a transcricao que a originou expira em 60 dias.
+
+# Fontes possiveis do registro. Constantes em vez de string solta pelo mesmo
+# motivo dos ESTADO_*: erro de digitacao vira AttributeError na hora, e nao uma
+# fonte que a tela nao sabe exibir.
+FONTE_TRANSCRICAO = "transcricao"
+FONTE_LOUSA = "lousa"
+FONTE_TRANSCRICAO_E_LOUSA = "transcricao+lousa"
+FONTE_NENHUMA = "nenhuma"
+
+
+def registrar_conteudo(sessao_id, topicos, resumo, ate_onde, fonte, modelo=None):
+    """Grava o conteudo da aula. Devolve o id, ou None se a sessao ja tem um.
+
+    Nao duplica e NAO levanta excecao quando ja existe: `pos_sessao` (aula com
+    audio) e `main` (aula sem audio) podem em tese disparar pra mesma sessao, e
+    a segunda chamada precisa ser inofensiva. Devolver None deixa quem chama
+    logar "ja havia registro" sem tratar erro.
+
+    `topicos` e' lista de strings; vai pro banco como JSON. ensure_ascii=False
+    mantem acento legivel, igual a registrar_insight.
+    """
+    with get_connection() as conn:
+        ja_existe = conn.execute(
+            "SELECT id FROM conteudos_aula WHERE sessao_id = ? LIMIT 1",
+            (sessao_id,),
+        ).fetchone()
+        if ja_existe is not None:
+            return None
+
+        cursor = conn.execute(
+            "INSERT INTO conteudos_aula "
+            "(sessao_id, topicos_json, resumo, ate_onde, fonte, modelo, gerado_em) "
+            "VALUES (?, ?, ?, ?, ?, ?, datetime('now', 'localtime'))",
+            (
+                sessao_id,
+                json.dumps(list(topicos or []), ensure_ascii=False),
+                resumo or "",
+                ate_onde or "",
+                fonte,
+                modelo,
+            ),
+        )
+        return cursor.lastrowid
+
+
+def buscar_conteudo_da_sessao(sessao_id):
+    """O conteudo registrado de uma aula, ou None se ainda nao ha nenhum.
+
+    `topicos` volta ja desserializado como lista — quem chama nunca precisa
+    saber que a coluna e' JSON. JSON invalido (linha editada na mao no banco)
+    vira lista vazia em vez de estourar: o resumo continua legivel, que e' o que
+    o professor foi ver.
+    """
+    with get_connection() as conn:
+        linha = conn.execute(
+            "SELECT id, sessao_id, topicos_json, resumo, ate_onde, fonte, "
+            "       modelo, gerado_em, editado_em "
+            "FROM conteudos_aula WHERE sessao_id = ? ORDER BY id DESC LIMIT 1",
+            (sessao_id,),
+        ).fetchone()
+    if linha is None:
+        return None
+
+    resultado = dict(linha)
+    bruto = resultado.pop("topicos_json")
+    try:
+        topicos = json.loads(bruto)
+    except (TypeError, ValueError):
+        topicos = []
+    resultado["topicos"] = topicos if isinstance(topicos, list) else []
+    return resultado
