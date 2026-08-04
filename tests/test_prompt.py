@@ -314,3 +314,116 @@ def test_prompt_manda_usar_o_nome_exato_do_arquivo():
     texto = montar_prompt_do_assistente("cadastre", anexos=["ana.jpg"])
 
     assert "exatamente" in texto.lower()
+
+
+# --- Ferramentas novas no bloco de acoes (Task 8) ----------------------------
+
+def _bloco_de_ferramentas(texto):
+    """Recorta so o bloco "ACOES QUE VOCE PODE EXECUTAR", ate o proximo
+    cabecalho em maiusculas do prompt.
+
+    As asserções sobre as regras de ferramenta devem morder ESTE recorte, e
+    nao o prompt inteiro: testar contra o texto inteiro deixa passar qualquer
+    substring que apareca por acaso em outra secao (privacidade, pedagogia
+    etc.), que nao tem nada a ver com a regra que o teste diz proteger.
+    """
+    inicio = texto.index("AÇÕES QUE VOCÊ PODE EXECUTAR")
+    fim = texto.index("QUANDO RECOMENDAR ALGO PEDAGÓGICO")
+    return texto[inicio:fim]
+
+
+def test_prompt_cita_as_sete_ferramentas_pelo_nome():
+    """Trava de regressao do achado do review: o bloco citava so 2 das 7.
+
+    Sem o nome literal de cada ferramenta aqui, o prompt fica acoplado as
+    declaracoes de tool calling da API pra explicar o que cada uma faz — se
+    alguem resumir essas declaracoes um dia, essa rede cai sem aviso.
+    """
+    bloco = _bloco_de_ferramentas(montar_prompt_do_assistente("oi"))
+
+    for nome in (
+        "listar_turmas",
+        "listar_alunos",
+        "buscar_aluno",
+        "ver_grade",
+        "cadastrar_alunos",
+        "editar_aluno",
+        "criar_turma",
+    ):
+        assert nome in bloco, f"ferramenta {nome} nao aparece pelo nome no bloco"
+
+
+def test_prompt_nao_promete_cadastro_de_um_aluno_por_vez():
+    """A instrucao antiga mandava cadastrar um por vez; agora existe o lote.
+
+    Trava a INSTRUCAO de lote (nao so a ausencia de uma frase exata): o
+    bloco precisa dizer que cadastrar_alunos recebe varios alunos numa unica
+    chamada, na mesma frase que fala de "varios alunos" — uma paraphrase do
+    texto antigo ("cadastre aluno por aluno") tem que continuar reprovando
+    este teste tanto quanto a frase literal reprovava.
+    """
+    bloco = _bloco_de_ferramentas(montar_prompt_do_assistente("oi"))
+
+    assert "cadastre um por vez" not in bloco
+    # a regra de lote precisa estar na mesma frase que menciona varios alunos
+    # E a ferramenta certa — nao basta os dois termos aparecerem em frases
+    # desconexas do bloco.
+    frases_de_lote = [
+        frase
+        for frase in bloco.split(".")
+        if "vári" in frase.lower() and "cadastrar_alunos" in frase
+    ]
+    assert frases_de_lote, "nao achei a frase que amarra 'varios alunos' a cadastrar_alunos"
+    assert any(
+        "única chamada" in frase or "unica chamada" in frase.lower()
+        for frase in frases_de_lote
+    ), "a frase de lote nao amarra 'varios alunos' a 'uma unica chamada'"
+
+
+def test_prompt_manda_consultar_antes_de_cadastrar():
+    """buscar_aluno tem que aparecer como um PASSO ANTES de cadastrar, nao
+    so como palavra solta em qualquer lugar do bloco — um texto dizendo "nao
+    use buscar_aluno" faria a versao fraca deste teste passar igual."""
+    bloco = _bloco_de_ferramentas(montar_prompt_do_assistente("oi"))
+
+    frases_de_consulta = [
+        frase for frase in bloco.split(".") if "buscar_aluno" in frase
+    ]
+    assert frases_de_consulta, "buscar_aluno nao aparece em nenhuma frase do bloco"
+    assert any(
+        "antes" in frase.lower() and "cadastr" in frase.lower()
+        for frase in frases_de_consulta
+    ), "nenhuma frase manda usar buscar_aluno ANTES de cadastrar"
+    # nao pode existir, ao mesmo tempo, uma frase que desaconselhe a
+    # ferramenta — o que bastaria pra passar na versao fraca do teste.
+    assert not any(
+        "não use buscar_aluno" in frase.lower() or "nao use buscar_aluno" in frase.lower()
+        for frase in frases_de_consulta
+    )
+
+
+def test_prompt_proibe_reescrever_o_resumo():
+    """'resumo' e 'literalmente' precisam estar na MESMA frase — duas
+    ocorrencias soltas em frases diferentes nao amarram a instrucao."""
+    bloco = _bloco_de_ferramentas(montar_prompt_do_assistente("oi"))
+
+    frases_do_resumo = [
+        frase for frase in bloco.split(".") if "resumo" in frase.lower()
+    ]
+    assert frases_do_resumo, "'resumo' nao aparece em nenhuma frase do bloco"
+    assert any(
+        "literalmente" in frase.lower() for frase in frases_do_resumo
+    ), "nenhuma frase que fala de 'resumo' manda mostra-lo literalmente"
+
+
+def test_prompt_mantem_a_proibicao_de_inventar_ra():
+    """A trava que impede o pior erro deste modulo nao pode sumir na reescrita."""
+    texto = montar_prompt_do_assistente("oi")
+
+    assert "NUNCA invente RA" in texto
+
+
+def test_prompt_diz_que_nao_deleta():
+    texto = montar_prompt_do_assistente("oi")
+
+    assert "não deleta" in texto or "não apaga" in texto
