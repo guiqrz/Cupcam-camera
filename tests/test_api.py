@@ -2138,3 +2138,148 @@ def test_resumo_sem_chave_da_503(cliente, monkeypatch):
     resposta = cliente.post(f"/sessoes/{sessao_id}/resumo", headers=HEADERS)
 
     assert resposta.status_code == 503
+
+
+# --- modo Lousa ---------------------------------------------------------------
+
+
+def _camera_no_modo(monkeypatch, modo, rodando=True):
+    """Simula o estado ao vivo da captura, que e' de onde a rota le o modo."""
+    estado = {"rodando": rodando}
+    if rodando:
+        estado["modo"] = modo
+    monkeypatch.setattr(api.camera_control, "ler_estado", lambda: estado)
+
+
+def test_capturar_lousa_no_modo_lousa_registra_o_pedido(cliente, monkeypatch):
+    """202 e nao 200: a foto ainda nao existe quando a rota responde."""
+    _camera_no_modo(monkeypatch, modos.LOUSA)
+    pedidos = []
+    monkeypatch.setattr(
+        api.comando_lousa, "pedir_captura", lambda: pedidos.append(1) or "pedido-1"
+    )
+
+    resposta = cliente.post("/camera/lousa/capturar", headers=HEADERS)
+
+    assert resposta.status_code == 202
+    assert resposta.json()["pedido"] == "pedido-1"
+    assert len(pedidos) == 1
+
+
+def test_capturar_lousa_fora_do_modo_da_409(cliente, monkeypatch):
+    """Guardar frame e' excecao autorizada SO' no modo Lousa (ver CLAUDE.md).
+
+    Recusa explicita em vez de aceitar em silencio: um pedido aceito que nunca
+    vira foto deixaria o professor esperando por uma imagem que nao vem.
+    """
+    _camera_no_modo(monkeypatch, modos.AULA)
+    monkeypatch.setattr(
+        api.comando_lousa,
+        "pedir_captura",
+        lambda: pytest.fail("nao podia ter pedido captura fora do modo Lousa"),
+    )
+
+    resposta = cliente.post("/camera/lousa/capturar", headers=HEADERS)
+
+    assert resposta.status_code == 409
+    assert "lousa" in resposta.json()["detail"].lower()
+
+
+def test_capturar_lousa_com_camera_parada_da_409(cliente, monkeypatch):
+    """Sem camera nao ha quem atenda: o pedido ficaria pendurado ate' o proximo
+    Ligar, e ai' viraria uma foto que ninguem esperava mais."""
+    _camera_no_modo(monkeypatch, modos.LOUSA, rodando=False)
+    monkeypatch.setattr(
+        api.comando_lousa,
+        "pedir_captura",
+        lambda: pytest.fail("nao podia ter pedido captura com a camera parada"),
+    )
+
+    resposta = cliente.post("/camera/lousa/capturar", headers=HEADERS)
+
+    assert resposta.status_code == 409
+
+
+def test_lousas_da_sessao_sem_nenhuma_devolve_lista_vazia(cliente):
+    """Nunca 404: "esta aula nao teve quadro guardado" e' uma resposta valida."""
+    turma_id = _criar_turma()
+    sessao_id = _criar_sessao(turma_id)
+
+    resposta = cliente.get(f"/sessoes/{sessao_id}/lousas", headers=HEADERS)
+
+    assert resposta.status_code == 200
+    assert resposta.json() == {"lousas": []}
+
+
+def test_lousas_da_sessao_nao_devolve_a_imagem(cliente, monkeypatch):
+    """Cada JPEG vem pela rota propria: uma aula com varias capturas devolveria
+    megabytes de base64 num JSON que a tela nem usaria assim."""
+    from cupcam.persistencia import banco as banco_real
+
+    turma_id = _criar_turma()
+    sessao_id = _criar_sessao(turma_id)
+    lousa_id = banco_real.registrar_lousa(sessao_id, b"jpeg")
+    banco_real.concluir_lousa(lousa_id, "texto do quadro", "modelo-x")
+
+    resposta = cliente.get(f"/sessoes/{sessao_id}/lousas", headers=HEADERS)
+
+    lousas = resposta.json()["lousas"]
+    assert len(lousas) == 1
+    assert "imagem" not in lousas[0]
+    assert lousas[0]["texto"] == "texto do quadro"
+
+
+def test_imagem_da_lousa_devolve_o_jpeg(cliente):
+    from cupcam.persistencia import banco as banco_real
+
+    turma_id = _criar_turma()
+    sessao_id = _criar_sessao(turma_id)
+    lousa_id = banco_real.registrar_lousa(sessao_id, b"\xff\xd8jpeg-do-quadro")
+
+    resposta = cliente.get(
+        f"/sessoes/{sessao_id}/lousas/{lousa_id}/imagem", headers=HEADERS
+    )
+
+    assert resposta.status_code == 200
+    assert resposta.headers["content-type"] == "image/jpeg"
+    assert resposta.content == b"\xff\xd8jpeg-do-quadro"
+
+
+def test_imagem_de_lousa_de_outra_sessao_da_404(cliente):
+    """A conferencia da sessao nao e' redundante: sem ela, a rota viraria um
+    jeito de varrer TODAS as imagens do banco por id sequencial, sem passar
+    pela aula."""
+    from cupcam.persistencia import banco as banco_real
+
+    turma_id = _criar_turma()
+    minha = _criar_sessao(turma_id)
+    outra = _criar_sessao(turma_id)
+    lousa_da_outra = banco_real.registrar_lousa(outra, b"jpeg")
+
+    resposta = cliente.get(
+        f"/sessoes/{minha}/lousas/{lousa_da_outra}/imagem", headers=HEADERS
+    )
+
+    assert resposta.status_code == 404
+
+
+def test_imagem_de_lousa_inexistente_da_404(cliente):
+    turma_id = _criar_turma()
+    sessao_id = _criar_sessao(turma_id)
+
+    resposta = cliente.get(
+        f"/sessoes/{sessao_id}/lousas/9999/imagem", headers=HEADERS
+    )
+
+    assert resposta.status_code == 404
+
+
+def test_rotas_da_lousa_exigem_a_chave(cliente):
+    """A imagem do quadro e' conteudo do professor: nao pode ficar aberta na
+    internet publica pelo tunel."""
+    turma_id = _criar_turma()
+    sessao_id = _criar_sessao(turma_id)
+
+    assert cliente.post("/camera/lousa/capturar").status_code == 401
+    assert cliente.get(f"/sessoes/{sessao_id}/lousas").status_code == 401
+    assert cliente.get(f"/sessoes/{sessao_id}/lousas/1/imagem").status_code == 401

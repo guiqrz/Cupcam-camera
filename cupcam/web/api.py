@@ -33,6 +33,7 @@ from cupcam.audio.gravacao import apagar_wavs_da_sessao, listar_wavs_da_sessao
 from cupcam.config import API_KEY, AUDIO_DIR, COMANDO_AUDIO_PATH
 from cupcam.ia import chat as chat_ia
 from cupcam.ia import conversas as ia_conversas
+from cupcam.ia import lousa as lousa_ia
 from cupcam.ia import modelos as ia_modelos
 from cupcam.ia import preferencias as ia_preferencias
 from cupcam.gestao import aulas as gestao_aulas
@@ -52,7 +53,7 @@ from cupcam.gestao.materias import MateriaEmUso
 from cupcam.gestao.turmas import TurmaComAlunos, TurmaComHistorico
 from cupcam.persistencia import banco, consultas
 from cupcam.persistencia.banco import ESTADO_TRANSCREVENDO
-from cupcam.web import camera_control, comando_modo
+from cupcam.web import camera_control, comando_lousa, comando_modo
 from cupcam.web.camera_control import CameraJaRodando
 
 # Limite de tamanho da foto enviada por upload — protege memoria/tempo de resposta
@@ -812,6 +813,84 @@ def trocar_audio(corpo: ComandoAudio):
     alguns segundos pra valer — o app confirma pelo GET.
     """
     return {"ativo": escrever_comando_audio(corpo.ativo, COMANDO_AUDIO_PATH)}
+
+
+@app.post("/camera/lousa/capturar", status_code=202)
+def capturar_lousa():
+    """Pede a captura do quadro. O botao "Capturar" e o "Ler de novo" batem aqui.
+
+    202 e nao 200: a foto ainda NAO existe quando esta rota responde. Quem
+    captura e' o processo da camera, que le o pedido no proximo ciclo (~1s) — a
+    tela busca a lousa nova pelo GET logo depois.
+
+    Recusa fora do modo Lousa (409) em vez de aceitar em silencio: guardar
+    frame de video e' excecao autorizada SO' nesse modo (ver CLAUDE.md,
+    Privacidade), e um pedido aceito que nunca vira foto deixaria o professor
+    esperando por uma imagem que nao vem.
+
+    Sem camera rodando nao ha quem atenda: 409 tambem, com o motivo, em vez de
+    escrever um pedido que ficaria pendurado ate' o proximo Ligar.
+    """
+    estado = camera_control.ler_estado()
+    if not estado.get("rodando"):
+        raise HTTPException(
+            status_code=409,
+            detail="a camera precisa estar ligada para capturar o quadro.",
+        )
+
+    # O modo vem do ESTADO que a captura escreve, nao do arquivo de comando: o
+    # comando e' o que foi pedido, e o estado e' o que esta valendo de verdade.
+    # Entre um e outro ha ate' um ciclo de diferenca, e e' justamente nessa
+    # janela que uma foto sairia num modo em que ela nao e' autorizada.
+    modo_em_vigor = estado.get("modo", modos.PADRAO)
+    if modo_em_vigor != modos.LOUSA:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                "o quadro so' e' guardado no modo Lousa; a camera esta em "
+                f"'{modo_em_vigor}'."
+            ),
+        )
+
+    return {"pedido": comando_lousa.pedir_captura(), "capturando": True}
+
+
+@app.get("/sessoes/{sessao_id}/lousas")
+def lousas_da_sessao(sessao_id: int):
+    """Lousas da aula, com o texto lido do quadro.
+
+    Le pelo Gemini o que ainda esta pendente, aqui mesmo: a leitura roda no
+    processo da API, sob demanda, pra o professor ver o texto em segundos
+    durante a demonstracao (ver cupcam/ia/lousa.py).
+
+    Sem imagem no corpo — cada JPEG vem pela rota propria abaixo. Uma aula com
+    varias capturas devolveria megabytes de base64 num JSON que a tela nem
+    usaria assim.
+
+    Nunca 404: aula sem lousa nenhuma devolve lista vazia, que e' a resposta
+    correta pra "quais quadros foram guardados nesta aula?".
+    """
+    return {"lousas": lousa_ia.ler_lousas_pendentes(sessao_id)}
+
+
+@app.get("/sessoes/{sessao_id}/lousas/{lousa_id}/imagem")
+def imagem_da_lousa(sessao_id: int, lousa_id: int):
+    """Devolve o JPEG do quadro. 404 se a lousa nao existe ou nao e' dessa aula.
+
+    A conferencia de `sessao_id` nao e' redundante: sem ela, a rota viraria um
+    jeito de varrer TODAS as imagens do banco por id sequencial, sem passar
+    pela aula. Com a checagem, so' quem sabe a aula chega na imagem dela.
+    """
+    lousa = banco.buscar_lousa(lousa_id)
+    if lousa is None or lousa["sessao_id"] != sessao_id:
+        raise HTTPException(
+            status_code=404, detail=f"lousa {lousa_id} nao existe nesta sessao."
+        )
+    return Response(
+        content=lousa["imagem"],
+        media_type="image/jpeg",
+        headers={"Cache-Control": "private, max-age=30"},
+    )
 
 
 @app.get("/sessoes/{sessao_id}/transcricao")
