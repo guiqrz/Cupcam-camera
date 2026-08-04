@@ -217,9 +217,8 @@ CREATE TABLE IF NOT EXISTS lousas (
 -- diario por anos. O CLAUDE.md ja preve a separacao: "passado o prazo fica so'
 -- o que o professor revisou (resumo, conteudo dado), nunca o texto cru".
 --
--- Uma linha por sessao (garantido por registrar_conteudo, nao por constraint:
--- um UNIQUE faria a segunda gravacao estourar IntegrityError no meio do
--- pos-sessao, e o que queremos ali e' ignorar em silencio).
+-- Uma linha por sessao, garantida pelo indice unico criado logo apos esta
+-- tabela (ver a nota la' pro porque de nao bastar a checagem em Python).
 --
 -- `topicos_json` e' JSON e nao tabela filha: lista curta, sempre lida junto com
 -- o resumo, nunca consultada isolada — mesmo criterio de insights.payload_json.
@@ -243,6 +242,18 @@ CREATE TABLE IF NOT EXISTS conteudos_aula (
     -- Preenchido = o professor corrigiu, e a IA nao toca mais.
     editado_em   TEXT
 );
+
+-- Uma linha por sessao, garantido pelo BANCO e nao so' pela checagem em
+-- Python: `pos_sessao` roda em processo SEPARADO (subprocess.Popen em
+-- main.py) e pode chamar registrar_conteudo no mesmo instante que o
+-- `finally` do main. Dois processos passariam pelo SELECT antes de qualquer
+-- INSERT commitar, e gravariam duas linhas pra mesma aula.
+--
+-- Indice unico em vez de UNIQUE na coluna: o CREATE TABLE ja rodou nas
+-- maquinas que atualizaram, e o SQLite nao adiciona constraint depois. O
+-- indice e' criado do mesmo jeito nas duas situacoes.
+CREATE UNIQUE INDEX IF NOT EXISTS idx_conteudos_aula_sessao
+    ON conteudos_aula (sessao_id);
 """
 
 
@@ -1127,28 +1138,73 @@ FONTE_NENHUMA = "nenhuma"
 
 
 def registrar_conteudo(sessao_id, topicos, resumo, ate_onde, fonte, modelo=None):
-    """Grava o conteudo da aula. Devolve o id, ou None se a sessao ja tem um.
+    """Grava o conteudo da aula. Devolve o id, ou None se nao gravou.
 
-    Nao duplica e NAO levanta excecao quando ja existe: `pos_sessao` (aula com
-    audio) e `main` (aula sem audio) podem em tese disparar pra mesma sessao, e
-    a segunda chamada precisa ser inofensiva. Devolver None deixa quem chama
-    logar "ja havia registro" sem tratar erro.
+    Quatro caminhos, e nenhum levanta excecao -- `pos_sessao` (aula com audio)
+    e `main` (aula sem audio) podem disparar pra mesma sessao, e a segunda
+    chamada precisa ser inofensiva:
+
+    - nao ha registro                         -> cria e devolve o id novo
+    - ha registro EDITADO                     -> nao toca em nada, devolve None
+    - ha registro nao editado, fonte 'nenhuma' -> nao toca em nada, devolve None
+    - ha registro nao editado, fonte real      -> atualiza, devolve o id existente
+
+    O segundo caminho e' a garantia de que a correcao manual do professor
+    sobrevive a um reprocessamento da transcricao.
+
+    O terceiro caminho existe por um cenario concreto (Task 7): o `finally` do
+    `main.py` grava um registro VAZIO (fonte 'nenhuma') no encerramento da
+    aula sem audio, e o `pos_sessao` pode ter registrado a aula com a
+    transcricao real instantes antes. Sem esta guarda, o vazio venceria e
+    apagaria o conteudo bom -- um registro sem fonte e' sempre mais pobre que
+    um que tem conteudo, entao ele nunca substitui um registro existente.
 
     `topicos` e' lista de strings; vai pro banco como JSON. ensure_ascii=False
     mantem acento legivel, igual a registrar_insight.
     """
     with get_connection() as conn:
+        # SELECT previo: caminho normal, e o que distingue "existe e foi
+        # editado" (segundo caminho) de "existe e pode ser atualizado"
+        # (quarto caminho). O ON CONFLICT abaixo e' so' a rede de seguranca
+        # pra quando dois PROCESSOS passam por este SELECT ao mesmo tempo --
+        # ver a nota do indice unico no SCHEMA.
         ja_existe = conn.execute(
-            "SELECT id FROM conteudos_aula WHERE sessao_id = ? LIMIT 1",
+            "SELECT id, editado_em FROM conteudos_aula WHERE sessao_id = ? LIMIT 1",
             (sessao_id,),
         ).fetchone()
         if ja_existe is not None:
-            return None
+            if ja_existe["editado_em"] is not None:
+                return None
+            if fonte == FONTE_NENHUMA:
+                return None
+            conn.execute(
+                "UPDATE conteudos_aula SET topicos_json = ?, resumo = ?, "
+                "       ate_onde = ?, fonte = ?, modelo = ?, "
+                "       gerado_em = datetime('now', 'localtime') "
+                "WHERE id = ?",
+                (
+                    json.dumps(list(topicos or []), ensure_ascii=False),
+                    resumo or "",
+                    ate_onde or "",
+                    fonte,
+                    modelo,
+                    ja_existe["id"],
+                ),
+            )
+            return ja_existe["id"]
 
+        # ON CONFLICT DO NOTHING: se outro processo inseriu a linha entre o
+        # SELECT acima e este INSERT, o indice unico rejeita silenciosamente
+        # em vez de estourar IntegrityError. `cursor.lastrowid` NAO e'
+        # confiavel aqui -- em conflito ele mantem o valor da ultima insercao
+        # bem-sucedida da conexao, nao zero nem None. `cursor.rowcount` e' o
+        # jeito correto de saber se a linha foi mesmo inserida (1) ou
+        # ignorada por conflito (0).
         cursor = conn.execute(
             "INSERT INTO conteudos_aula "
             "(sessao_id, topicos_json, resumo, ate_onde, fonte, modelo, gerado_em) "
-            "VALUES (?, ?, ?, ?, ?, ?, datetime('now', 'localtime'))",
+            "VALUES (?, ?, ?, ?, ?, ?, datetime('now', 'localtime')) "
+            "ON CONFLICT(sessao_id) DO NOTHING",
             (
                 sessao_id,
                 json.dumps(list(topicos or []), ensure_ascii=False),
@@ -1158,6 +1214,10 @@ def registrar_conteudo(sessao_id, topicos, resumo, ate_onde, fonte, modelo=None)
                 modelo,
             ),
         )
+        if cursor.rowcount == 0:
+            # Perdeu a corrida: outro processo ja gravou. Mesmo contrato do
+            # primeiro caminho tomado por este processo -- "ja existia".
+            return None
         return cursor.lastrowid
 
 
@@ -1186,4 +1246,65 @@ def buscar_conteudo_da_sessao(sessao_id):
     except (TypeError, ValueError):
         topicos = []
     resultado["topicos"] = topicos if isinstance(topicos, list) else []
+    return resultado
+
+
+def editar_conteudo(sessao_id, topicos, resumo, ate_onde):
+    """Grava a correcao do professor. Devolve True, ou False se nao ha registro.
+
+    Carimbar `editado_em` e' o que protege esta versao de ser sobrescrita por
+    uma geracao automatica posterior (ver registrar_conteudo).
+
+    `fonte` e `modelo` NAO sao tocados de proposito: eles contam de onde o texto
+    original veio, e essa historia continua valendo depois da edicao.
+    """
+    with get_connection() as conn:
+        cursor = conn.execute(
+            "UPDATE conteudos_aula SET topicos_json = ?, resumo = ?, "
+            "       ate_onde = ?, editado_em = datetime('now', 'localtime') "
+            "WHERE sessao_id = ?",
+            (
+                json.dumps(list(topicos or []), ensure_ascii=False),
+                resumo or "",
+                ate_onde or "",
+                sessao_id,
+            ),
+        )
+        return cursor.rowcount > 0
+
+
+def listar_conteudos_da_turma(turma_id, limite=20):
+    """Conteudos registrados de uma turma, do mais recente pro mais antigo.
+
+    E' a consulta que as features D ("onde parei nesta turma?") e I (diario de
+    classe) vao consumir. Entra agora, mesmo sem consumidor imediato, pelo mesmo
+    motivo de transcricao_trechos: e' trivial de escrever junto das outras e
+    evita reabrir este modulo depois.
+
+    Traz `sessao_iniciada_em` no join porque "quando foi essa aula" e' a
+    primeira coisa que quem le precisa saber, e vem da sessao, nao do registro.
+    """
+    with get_connection() as conn:
+        linhas = conn.execute(
+            "SELECT c.id, c.sessao_id, c.topicos_json, c.resumo, c.ate_onde, "
+            "       c.fonte, c.modelo, c.gerado_em, c.editado_em, "
+            "       s.iniciada_em AS sessao_iniciada_em "
+            "FROM conteudos_aula c "
+            "JOIN sessoes s ON s.id = c.sessao_id "
+            "WHERE s.turma_id = ? "
+            "ORDER BY s.iniciada_em DESC, c.id DESC "
+            "LIMIT ?",
+            (turma_id, limite),
+        ).fetchall()
+
+    resultado = []
+    for linha in linhas:
+        item = dict(linha)
+        bruto = item.pop("topicos_json")
+        try:
+            topicos = json.loads(bruto)
+        except (TypeError, ValueError):
+            topicos = []
+        item["topicos"] = topicos if isinstance(topicos, list) else []
+        resultado.append(item)
     return resultado
