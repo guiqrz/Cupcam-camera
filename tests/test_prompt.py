@@ -168,41 +168,6 @@ def test_aspas_no_nome_da_turma_nao_quebram_a_tag():
     assert 'turma="Turma &quot;A&quot;"' in texto
 
 
-def test_prompt_do_resumo_pede_as_tres_partes():
-    """A estrutura fixa e' o ponto: 'resuma' solto devolvia desde um paragrafo
-    ate' duas paginas."""
-    from cupcam.ia.prompt import montar_prompt_do_resumo
-
-    texto = montar_prompt_do_resumo("aula sobre mitose", turma="3A", materia="Bio")
-
-    assert "Conteúdo dado" in texto
-    assert "Combinados" in texto
-    assert "Pontos em aberto" in texto
-    assert "aula sobre mitose" in texto
-    assert "3A" in texto
-
-
-def test_prompt_do_resumo_proibe_completar_o_que_nao_foi_dito():
-    """Resumo com aula que nao aconteceu e' pior que resumo nenhum: o professor
-    le isso como registro do que ele deu."""
-    from cupcam.ia.prompt import montar_prompt_do_resumo
-
-    texto = montar_prompt_do_resumo("aula curta")
-
-    assert "SOMENTE" in texto
-    assert "<politica_de_conteudo_nao_confiavel>" in texto
-
-
-def test_resumo_de_aula_gigante_fica_com_o_fim():
-    """Mesma regra dos outros prompts: o fim da aula importa mais."""
-    from cupcam.ia.prompt import montar_prompt_do_resumo
-
-    texto = montar_prompt_do_resumo("COMECO" + ("x" * 200000) + "FINAL")
-
-    assert "FINAL" in texto
-    assert "COMECO" not in texto
-
-
 # --- Engajamento no prompt (Etapa 2) -----------------------------------------
 
 def test_atencao_da_aula_entra_dentro_da_tag_da_aula():

@@ -94,7 +94,7 @@ def gerar_conteudo(
     historico, so' sem conteudo.
 
     `enviar` e' injetavel pro teste rodar sem rede, mesmo padrao de
-    chat.resumir_aula e chat.enviar_imagem.
+    chat.responder_na_conversa e chat.enviar_imagem.
     """
     # Sem fonte nao chamamos o modelo. Pedir o registro de uma aula sem material
     # nenhum e' o cenario que produz alucinacao pura: ele descreveria uma aula
