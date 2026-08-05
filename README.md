@@ -634,6 +634,24 @@ Isso é **prazo**, não guarda pra sempre — diferente de `CUPCAM_MANTER_AUDIO=
 
 Quando o recurso sair, a regra permanente do projeto volta a valer sem exceção: o áudio é apagado assim que a transcrição sai, mesmo princípio da foto original do aluno.
 
+### 📝 O conteúdo da aula (o que foi ensinado)
+
+Toda aula que termina ganha um **registro do que foi dado** — três coisas, geradas pela IA e gravadas no banco:
+
+| Campo | O que é |
+|---|---|
+| **Tópicos** | Os assuntos que apareceram (`mitose`, `fases da divisão celular`) |
+| **Resumo** | Um parágrafo sobre o que foi trabalhado |
+| **Parou em** | Onde a aula parou, pra você saber por onde retomar |
+
+De onde ele sai, em ordem de preferência: a **transcrição** da sua fala, o **texto lido do quadro** no modo Lousa, ou as duas juntas. Aula que não teve nem áudio nem quadro capturado ainda ganha a linha no histórico — só vazia, e a tela avisa isso em vez de fingir que a aula não existiu.
+
+**Você pode corrigir tudo à mão.** No relatório da aula tem o botão **Editar** (ou **Escrever conteúdo**, quando não houve fonte nenhuma). O que você salvar fica marcado como *editado por você*, e a partir daí **a IA nunca mais sobrescreve** — nem se a transcrição for reprocessada depois.
+
+**Este registro não expira**, e é a única coisa derivada de áudio assim. Os 60 dias da transcrição existem pra proteger a **sua fala crua**; tópicos e resumo do conteúdo dado são outra natureza — é o que qualquer diário de classe registra, e escola guarda diário por anos. Sem isso, "onde parei nesta turma?" ficaria cega dois meses depois de cada aula.
+
+> Substituiu o antigo botão "Resumir aula", que gerava na hora e jogava fora — cada abertura da tela custava uma chamada ao modelo pelo mesmo texto.
+
 ### Onde ver a transcrição
 
 No relatório da aula (`/relatorios/sessao/{id}`), seção "Transcrição da aula".
@@ -683,6 +701,8 @@ Modelo usado: **`gemini-3.5-flash-lite`** (free tier, 1M tokens de contexto). ID
 | `GET /camera/audio` | Se o microfone está ligado (alimenta o aviso "gravando" na tela) |
 | `POST /camera/audio` | Liga/desliga a gravação, com a câmera rodando |
 | `GET /sessoes/{id}/transcricao` | Transcrição da aula + turma/matéria/data + trechos com tempo. 404 se a aula não teve áudio |
+| `GET /sessoes/{id}/conteudo` | O que foi ensinado: tópicos, resumo e até onde a aula foi. 404 se o registro ainda não existe |
+| `PUT /sessoes/{id}/conteudo` | Grava sua correção do registro. 404 sem registro, 422 se algum campo passar do limite |
 | `POST /sessoes/{id}/chat` | Pergunta sobre aquela aula. 404 sem transcrição, 503 sem chave, 502 se a API do Gemini falhar |
 
 O chat é sobre **uma aula**, não sobre o histórico: uma aula cabe inteira no prompt (~9 mil tokens), enquanto "com base nas últimas 3 aulas" exigiria busca semântica e seria impossível de testar antes de haver histórico gravado.
