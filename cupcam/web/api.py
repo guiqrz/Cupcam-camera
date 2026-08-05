@@ -21,7 +21,16 @@ Rodar localmente:  py -m uvicorn cupcam.web.api:app --port 8000
 import secrets
 import sqlite3
 
-from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, UploadFile
+from fastapi import (
+    BackgroundTasks,
+    Depends,
+    FastAPI,
+    File,
+    Form,
+    Header,
+    HTTPException,
+    UploadFile,
+)
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, Response
 from pydantic import BaseModel, Field, field_validator
@@ -31,8 +40,11 @@ from cupcam import modos
 from cupcam.audio.comando_audio import escrever_comando_audio, ler_comando_audio
 from cupcam.audio.gravacao import apagar_wavs_da_sessao, listar_wavs_da_sessao
 from cupcam.config import API_KEY, AUDIO_DIR, COMANDO_AUDIO_PATH
+from cupcam.ia import anexos_pendentes
+from cupcam.ia import ferramentas as ferramentas_ia
 from cupcam.ia import chat as chat_ia
 from cupcam.ia import conversas as ia_conversas
+from cupcam.ia import lousa as lousa_ia
 from cupcam.ia import modelos as ia_modelos
 from cupcam.ia import preferencias as ia_preferencias
 from cupcam.gestao import aulas as gestao_aulas
@@ -52,7 +64,7 @@ from cupcam.gestao.materias import MateriaEmUso
 from cupcam.gestao.turmas import TurmaComAlunos, TurmaComHistorico
 from cupcam.persistencia import banco, consultas
 from cupcam.persistencia.banco import ESTADO_TRANSCREVENDO
-from cupcam.web import camera_control, comando_modo
+from cupcam.web import camera_control, comando_lousa, comando_modo
 from cupcam.web.camera_control import CameraJaRodando
 
 # Limite de tamanho da foto enviada por upload — protege memoria/tempo de resposta
@@ -814,6 +826,92 @@ def trocar_audio(corpo: ComandoAudio):
     return {"ativo": escrever_comando_audio(corpo.ativo, COMANDO_AUDIO_PATH)}
 
 
+@app.post("/camera/lousa/capturar", status_code=202)
+def capturar_lousa():
+    """Pede a captura do quadro. O botao "Capturar" e o "Ler de novo" batem aqui.
+
+    202 e nao 200: a foto ainda NAO existe quando esta rota responde. Quem
+    captura e' o processo da camera, que le o pedido no proximo ciclo (~1s) — a
+    tela busca a lousa nova pelo GET logo depois.
+
+    Recusa fora do modo Lousa (409) em vez de aceitar em silencio: guardar
+    frame de video e' excecao autorizada SO' nesse modo (ver CLAUDE.md,
+    Privacidade), e um pedido aceito que nunca vira foto deixaria o professor
+    esperando por uma imagem que nao vem.
+
+    Sem camera rodando nao ha quem atenda: 409 tambem, com o motivo, em vez de
+    escrever um pedido que ficaria pendurado ate' o proximo Ligar.
+    """
+    estado = camera_control.ler_estado()
+    if not estado.get("rodando"):
+        raise HTTPException(
+            status_code=409,
+            detail="a camera precisa estar ligada para capturar o quadro.",
+        )
+
+    # O modo vem do ESTADO que a captura escreve, nao do arquivo de comando: o
+    # comando e' o que foi pedido, e o estado e' o que esta valendo de verdade.
+    # Entre um e outro ha ate' um ciclo de diferenca, e e' justamente nessa
+    # janela que uma foto sairia num modo em que ela nao e' autorizada.
+    modo_em_vigor = estado.get("modo", modos.PADRAO)
+    if modo_em_vigor != modos.LOUSA:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                "o quadro so' e' guardado no modo Lousa; a camera esta em "
+                f"'{modo_em_vigor}'."
+            ),
+        )
+
+    return {"pedido": comando_lousa.pedir_captura(), "capturando": True}
+
+
+@app.get("/sessoes/{sessao_id}/lousas")
+def lousas_da_sessao(sessao_id: int, tarefas: BackgroundTasks):
+    """Lousas da aula, com o texto ja lido de cada quadro.
+
+    Responde IMEDIATAMENTE com o estado atual e agenda a leitura do que estiver
+    pendente pra depois da resposta. A tela mostra 'lendo' e busca de novo em
+    alguns segundos.
+
+    A primeira versao lia dentro desta rota, e o uso real em 04/08/2026 mostrou
+    o custo: com quatro quadros pendentes a requisicao segurava por dezenas de
+    segundos, o botao ficava preso em "Capturando…", as fotos nao apareciam no
+    painel e o Cup AI ficava lento disputando as mesmas threads.
+
+    Sem imagem no corpo — cada JPEG vem pela rota propria abaixo. Uma aula com
+    varias capturas devolveria megabytes de base64 num JSON que a tela nem
+    usaria assim.
+
+    Nunca 404: aula sem lousa nenhuma devolve lista vazia, que e' a resposta
+    correta pra "quais quadros foram guardados nesta aula?".
+    """
+    lousas = banco.listar_lousas_da_sessao(sessao_id)
+    if any(l["estado"] == banco.ESTADO_LOUSA_LENDO for l in lousas):
+        tarefas.add_task(lousa_ia.ler_lousas_pendentes, sessao_id)
+    return {"lousas": lousas}
+
+
+@app.get("/sessoes/{sessao_id}/lousas/{lousa_id}/imagem")
+def imagem_da_lousa(sessao_id: int, lousa_id: int):
+    """Devolve o JPEG do quadro. 404 se a lousa nao existe ou nao e' dessa aula.
+
+    A conferencia de `sessao_id` nao e' redundante: sem ela, a rota viraria um
+    jeito de varrer TODAS as imagens do banco por id sequencial, sem passar
+    pela aula. Com a checagem, so' quem sabe a aula chega na imagem dela.
+    """
+    lousa = banco.buscar_lousa(lousa_id)
+    if lousa is None or lousa["sessao_id"] != sessao_id:
+        raise HTTPException(
+            status_code=404, detail=f"lousa {lousa_id} nao existe nesta sessao."
+        )
+    return Response(
+        content=lousa["imagem"],
+        media_type="image/jpeg",
+        headers={"Cache-Control": "private, max-age=30"},
+    )
+
+
 @app.get("/sessoes/{sessao_id}/transcricao")
 def transcricao_da_sessao(sessao_id: int):
     """Transcricao da aula. 404 quando a aula nao teve audio gravado.
@@ -1069,17 +1167,43 @@ async def perguntar_ao_assistente(
 
     ia_conversas.adicionar_mensagem(conversa_id, "professor", pergunta, anexos=rotulos)
 
+    # Anexos sobrevivem ate' a confirmacao. O portao separa a acao em DUAS
+    # mensagens ("vou cadastrar..." / "ok"), e ate' 04/08/2026 a segunda chegava
+    # sem arquivo nenhum: o professor anexava a foto, confirmava, e a ferramenta
+    # recusava dizendo que os arquivos nao estavam anexados.
+    #
+    # Sempre em memoria, nunca em disco — ver cupcam/ia/anexos_pendentes.py.
+    if arquivos:
+        anexos_pendentes.guardar(conversa_id, arquivos)
+    arquivos_da_vez = arquivos or anexos_pendentes.recuperar(conversa_id)
+
     try:
         resultado = chat_ia.responder_na_conversa(
             pergunta=pergunta,
             historico=ia_conversas.historico_para_prompt(conversa_id),
             aulas=aulas,
-            arquivos=arquivos,
+            arquivos=arquivos_da_vez,
         )
     except chat_ia.ErroDeChat as erro:
         # A pergunta ja esta gravada de proposito: o professor nao perde o que
         # escreveu por causa de uma falha de rede.
         raise HTTPException(status_code=502, detail=str(erro)) from erro
+
+    # Gravou de verdade -> os pendentes cumpriram seu papel e saem da memoria.
+    # Manter a foto depois disso faria um "cadastre a Maria" seguinte
+    # reaproveitar a imagem do aluno anterior.
+    #
+    # So' ESCRITA limpa, nunca leitura. A primeira versao limpava em qualquer
+    # acao com ok=true, e o proprio fluxo do cadastro a derrubava: antes de
+    # propor, o modelo chama buscar_aluno pra checar o RA duplicado, e aquele
+    # ok=true jogava a foto fora ANTES da confirmacao chegar. O sintoma era
+    # identico ao bug original — "nao ha nenhum anexo chamado X nesta mensagem".
+    if any(
+        acao.get("ferramenta") in ferramentas_ia.FERRAMENTAS_QUE_ESCREVEM
+        and acao.get("resultado", {}).get("ok")
+        for acao in resultado.get("acoes", [])
+    ):
+        anexos_pendentes.limpar(conversa_id)
 
     ia_conversas.adicionar_mensagem(conversa_id, "assistente", resultado["resposta"])
     return resultado

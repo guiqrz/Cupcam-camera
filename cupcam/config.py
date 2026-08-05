@@ -49,6 +49,11 @@ IA_CONFIG_PATH = str(RAIZ_PROJETO / "ia_config.json")
 # Canal API -> main pra ligar/desligar o microfone com a camera rodando, mesmo
 # mecanismo de MODO_CAMERA_PATH.
 COMANDO_AUDIO_PATH = str(RAIZ_PROJETO / "comando_audio.json")
+# Pedido de capturar o quadro no modo Lousa, escrito pela API quando o
+# professor aperta o botao — mesmo mecanismo dos dois acima. Carrega um id
+# unico em vez de so' um booleano: e' isso que deixa o "ler de novo" pedir uma
+# captura nova sem o main confundir com o pedido que ele ja atendeu.
+COMANDO_LOUSA_PATH = str(RAIZ_PROJETO / "comando_lousa.json")
 # 16 kHz mono: o que Parakeet e Whisper esperam. Gravar diferente obrigaria a
 # reamostrar antes de transcrever, sem ganho de qualidade pra fala.
 AUDIO_TAXA_AMOSTRAGEM = 16000

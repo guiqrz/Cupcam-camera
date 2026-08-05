@@ -24,10 +24,14 @@ def test_todo_modo_tem_rotulo_e_resumo():
 
 
 def test_so_o_modo_aula_grava_engajamento():
-    """Descanso e Prova nao medem atencao: 'desatento' nao significaria nada ali."""
+    """Descanso e Prova nao medem atencao: 'desatento' nao significaria nada ali.
+
+    Lousa tambem nao: ali a camera esta olhando pro quadro, nao pra turma.
+    """
     assert modos.grava_engajamento(modos.AULA) is True
     assert modos.grava_engajamento(modos.DESCANSO) is False
     assert modos.grava_engajamento(modos.PROVA) is False
+    assert modos.grava_engajamento(modos.LOUSA) is False
 
 
 def test_celular_e_detectado_em_aula_e_prova():
@@ -35,6 +39,43 @@ def test_celular_e_detectado_em_aula_e_prova():
     assert modos.detecta_celular(modos.AULA) is True
     assert modos.detecta_celular(modos.PROVA) is True
     assert modos.detecta_celular(modos.DESCANSO) is False
+    assert modos.detecta_celular(modos.LOUSA) is False
+
+
+def test_lousa_desliga_as_medicoes_de_comportamento():
+    """O modo Lousa e' o unico cujo alvo nao e' a turma, e' o quadro.
+
+    Requisito do usuario: "desliga as outras medicoes e so' le a lousa". Este
+    teste trava as duas metades disso num lugar so', pra a intencao nao se
+    perder entre os dois testes acima se um deles for editado.
+
+    O que ele NAO afirma: que a presenca para. Nenhum modo desliga deteccao de
+    pessoas, reconhecimento facial ou chamada (ver a docstring de modos.py), e
+    o engajamento ja gravado da aula continua no banco — o modo muda o que se
+    grava DAQUI pra frente, nunca apaga o que passou.
+    """
+    assert modos.grava_engajamento(modos.LOUSA) is False
+    assert modos.detecta_celular(modos.LOUSA) is False
+
+
+def test_todo_modo_tem_cor_da_paleta():
+    """Cor e' id de paleta, nunca valor CSS: o site resolve o tom em cada tema.
+
+    Os ids sao os mesmos de CORES_MATERIA pra o projeto ter um vocabulario de
+    cor so' — uma cor inventada aqui nao teria tom definido no frontend e o
+    cartao ativo ficaria sem destaque.
+    """
+    from cupcam.gestao.materias import CORES_MATERIA
+
+    for modo in modos.MODOS:
+        assert modos.CORES[modo] in CORES_MATERIA
+
+
+def test_cada_modo_tem_uma_cor_propria():
+    """Duas cores iguais tirariam do cartao ativo a funcao de dizer o que vale."""
+    cores = [modos.CORES[modo] for modo in modos.MODOS]
+
+    assert len(set(cores)) == len(cores)
 
 
 @pytest.mark.parametrize("lixo", ["", "AULA", "ferias", None, 7])

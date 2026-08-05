@@ -171,6 +171,40 @@ CREATE TABLE IF NOT EXISTS conversa_mensagens (
     criada_em   TEXT NOT NULL,
     anexos      TEXT
 );
+
+-- Quadro capturado no modo Lousa: a foto do que o professor escreveu, e o
+-- texto que o Gemini leu dela.
+--
+-- Esta e' a UNICA tabela do projeto que guarda frame de video, e existe por
+-- decisao explicita do usuario em 04/08/2026 (ver a secao Privacidade do
+-- CLAUDE.md). O que a torna aceitavel: o alvo e' CONTEUDO que o professor
+-- escreveu, nao pessoa — mesma natureza da transcricao da fala dele. So' grava
+-- por acao explicita dele, nunca automaticamente, e nao guarda RA nem nome de
+-- aluno.
+--
+-- `expira_em` e' coluna e nao regra escondida no codigo, pelo mesmo motivo de
+-- transcricoes: "por que esta imagem ainda existe?" se responde com um SELECT.
+-- Prazo de 60 dias, o mesmo da transcricao.
+--
+-- `imagem` e' BLOB (JPEG) e nao caminho de arquivo: um WAV orfao so' ocupa
+-- disco, mas um JPEG de sala de aula largado na pasta e' justamente o que a
+-- regra de privacidade nao quer. No banco, ele sai junto com a linha quando o
+-- prazo vence.
+CREATE TABLE IF NOT EXISTS lousas (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    sessao_id    INTEGER NOT NULL REFERENCES sessoes(id),
+    imagem       BLOB NOT NULL,
+    -- NULL enquanto o Gemini nao leu. A tela distingue "lendo" de "quadro em
+    -- branco" pelo `estado`, nunca pela ausencia de texto.
+    texto        TEXT,
+    modelo       TEXT,
+    -- 'lendo' | 'pronta' | 'falhou', mesmo vocabulario de transcricoes.
+    estado       TEXT NOT NULL DEFAULT 'lendo',
+    -- Motivo da falha, lido pelo professor na tela. NULL quando nao houve.
+    erro         TEXT,
+    capturada_em TEXT NOT NULL,
+    expira_em    TEXT NOT NULL
+);
 """
 
 
@@ -839,6 +873,12 @@ ESTADO_TRANSCREVENDO = "transcrevendo"
 ESTADO_PRONTA = "pronta"
 ESTADO_FALHOU = "falhou"
 
+# Estados de uma lousa. Mesmo vocabulario da transcricao pela mesma razao: a
+# tela precisa distinguir "ainda processando" de "processou e deu nisso".
+ESTADO_LOUSA_LENDO = "lendo"
+ESTADO_LOUSA_PRONTA = "pronta"
+ESTADO_LOUSA_FALHOU = "falhou"
+
 
 def iniciar_transcricao(
     sessao_id, duracao_seg=None, dias_retencao=60, gravacao_iniciada_em=None
@@ -922,3 +962,113 @@ def falhar_transcricao(transcricao_id, erro):
             "UPDATE transcricoes SET estado = ?, erro = ? WHERE id = ?",
             (ESTADO_FALHOU, str(erro), transcricao_id),
         )
+
+
+# --- lousas (modo Lousa) -----------------------------------------------------
+#
+# A tabela `lousas` guarda a foto do quadro e o texto lido dela. Ver a nota no
+# SCHEMA sobre por que esta e' a unica tabela do projeto com frame de video.
+
+
+def registrar_lousa(sessao_id, imagem, dias_retencao=60):
+    """Grava o quadro capturado e devolve o id. O texto vem depois.
+
+    Nasce em 'lendo' e sem texto pelo mesmo motivo de iniciar_transcricao: a
+    linha precisa EXISTIR antes de haver resposta do modelo, pra tela poder
+    dizer "lendo o quadro" em vez de deixar o professor achando que a captura
+    se perdeu.
+
+    A separacao tambem e' de arquitetura: quem captura e' o processo da camera,
+    que nao pode fazer chamada de rede no ciclo de frames; quem le e' a API,
+    depois. Ver cupcam/ia/lousa.py.
+
+    `expira_em` conta do momento da CAPTURA, nao de quando o modelo respondeu —
+    o prazo e' sobre a imagem existir, e ela existe desde agora.
+    """
+    with get_connection() as conn:
+        cursor = conn.execute(
+            "INSERT INTO lousas "
+            "(sessao_id, imagem, estado, capturada_em, expira_em) "
+            "VALUES (?, ?, ?, datetime('now', 'localtime'), "
+            "        datetime('now', 'localtime', ?))",
+            (sessao_id, imagem, ESTADO_LOUSA_LENDO, f"{dias_retencao} days"),
+        )
+        return cursor.lastrowid
+
+
+def buscar_lousa(lousa_id):
+    """A lousa completa, COM a imagem. None se nao existir.
+
+    Usada por quem precisa dos bytes: a rota da imagem e a leitura pelo Gemini.
+    Pra montar a tela do relatorio use listar_lousas_da_sessao, que nao carrega
+    os JPEGs.
+    """
+    with get_connection() as conn:
+        linha = conn.execute(
+            "SELECT id, sessao_id, imagem, texto, modelo, estado, erro, "
+            "       capturada_em, expira_em "
+            "FROM lousas WHERE id = ?",
+            (lousa_id,),
+        ).fetchone()
+    return dict(linha) if linha is not None else None
+
+
+def listar_lousas_da_sessao(sessao_id):
+    """Lousas da aula, da mais antiga pra mais nova, SEM a imagem.
+
+    Sem a imagem de proposito: a tela mostra o texto e busca cada JPEG por uma
+    rota propria, entao trazer os bytes aqui inflaria a resposta com dado que
+    ninguem ia usar naquele momento.
+
+    Ordem cronologica porque as lousas contam a evolucao do quadro ao longo da
+    aula — a segunda captura continua a primeira.
+    """
+    with get_connection() as conn:
+        linhas = conn.execute(
+            "SELECT id, sessao_id, texto, modelo, estado, erro, "
+            "       capturada_em, expira_em "
+            "FROM lousas WHERE sessao_id = ? ORDER BY capturada_em, id",
+            (sessao_id,),
+        ).fetchall()
+    return [dict(linha) for linha in linhas]
+
+
+def concluir_lousa(lousa_id, texto, modelo):
+    """Guarda o texto lido do quadro e marca como pronta."""
+    with get_connection() as conn:
+        conn.execute(
+            "UPDATE lousas SET texto = ?, modelo = ?, estado = ?, erro = NULL "
+            "WHERE id = ?",
+            (texto, modelo, ESTADO_LOUSA_PRONTA, lousa_id),
+        )
+
+
+def falhar_lousa(lousa_id, erro):
+    """Marca a leitura como falha, guardando o motivo pro professor ler na tela.
+
+    A imagem CONTINUA guardada: o quadro foi capturado de verdade, e o que
+    falhou foi so' a leitura. Apagar a foto aqui faria o professor perder o
+    registro por causa de uma cota estourada.
+    """
+    with get_connection() as conn:
+        conn.execute(
+            "UPDATE lousas SET estado = ?, erro = ? WHERE id = ?",
+            (ESTADO_LOUSA_FALHOU, str(erro), lousa_id),
+        )
+
+
+def apagar_lousas_expiradas():
+    """Apaga lousas que passaram do prazo. Devolve quantas.
+
+    Chamada no inicio da sessao seguinte, no mesmo gancho de
+    apagar_transcricoes_expiradas: sem cron, sem processo extra.
+
+    E' o que garante que a excecao de privacidade tem FIM — a imagem sai junto
+    com a linha, porque o JPEG mora no proprio banco (coluna BLOB) e nao num
+    arquivo que poderia sobreviver a ela.
+    """
+    with get_connection() as conn:
+        cursor = conn.execute(
+            "DELETE FROM lousas WHERE expira_em <= datetime('now', 'localtime')"
+        )
+        return cursor.rowcount

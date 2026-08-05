@@ -1539,7 +1539,7 @@ def test_camera_ligar_com_turma_id_repassa_a_escolha(cliente, monkeypatch):
 # --- modos da camera ---------------------------------------------------------
 
 
-def test_camera_modos_lista_os_tres(cliente):
+def test_camera_modos_lista_todos_os_modos(cliente):
     """A tela monta os cartoes a partir daqui, pra texto e comportamento nao divergirem."""
     resposta = cliente.get("/camera/modos", headers=HEADERS)
 
@@ -1549,8 +1549,12 @@ def test_camera_modos_lista_os_tres(cliente):
     assert [m["id"] for m in corpo["modos"]] == list(modos.MODOS)
     for item in corpo["modos"]:
         assert item["rotulo"] and item["resumo"]
-    # So' Aula mede atencao — o app usa isso pra explicar o cartao.
-    assert [m["mede_atencao"] for m in corpo["modos"]] == [True, False, False]
+
+    # So' Aula mede atencao — o app usa isso pra explicar o cartao. Comparado
+    # contra modos.py em vez de uma lista literal de True/False: a lista fixa
+    # quebrava a cada modo novo sem que nada de errado tivesse acontecido, e
+    # dizia "sao tres" em vez de dizer a regra.
+    assert {m["id"] for m in corpo["modos"] if m["mede_atencao"]} == {modos.AULA}
 
 
 def test_camera_ligar_com_modo_repassa_a_escolha(cliente, monkeypatch):
@@ -2036,6 +2040,148 @@ def test_perguntar_em_conversa_inexistente_da_404(cliente, monkeypatch):
     assert resposta.status_code == 404
 
 
+# --- anexos que sobrevivem ate' a confirmacao --------------------------------
+
+
+def _preparar_chat(monkeypatch, recebidos, acoes=None):
+    """Duble que registra os arquivos que chegaram em cada chamada."""
+    from cupcam.ia import anexos_pendentes
+
+    anexos_pendentes.esquecer_tudo()
+    monkeypatch.setenv("GEMINI_API_KEY", "chave-de-teste")
+    monkeypatch.setattr(
+        "cupcam.web.api.chat_ia.responder_na_conversa",
+        lambda **kwargs: (
+            recebidos.append(kwargs.get("arquivos") or []),
+            {"resposta": "ok", "modelo": "m", "acoes": acoes or []},
+        )[1],
+    )
+
+
+def test_anexo_da_mensagem_anterior_chega_na_confirmacao(cliente, monkeypatch):
+    """O bug de 04/08/2026, de ponta a ponta.
+
+    O professor anexa a foto pedindo o cadastro, o assistente pede confirmacao,
+    ele responde "ok" SEM anexar de novo — e a ferramenta precisa continuar
+    enxergando a foto. Antes disso, ela recusava dizendo que os arquivos "nao
+    estao anexados nesta mensagem".
+    """
+    recebidos = []
+    _preparar_chat(monkeypatch, recebidos)
+    criada = cliente.post(
+        "/ia/conversas", json={"primeira_pergunta": "oi"}, headers=HEADERS
+    ).json()
+
+    cliente.post(
+        f"/ia/conversas/{criada['id']}/perguntar",
+        data={"pergunta": "cadastre a Maria"},
+        files=[("anexos", ("maria.jpg", b"bytes-da-foto", "image/jpeg"))],
+        headers=HEADERS,
+    )
+    cliente.post(
+        f"/ia/conversas/{criada['id']}/perguntar",
+        data={"pergunta": "ok"},
+        headers=HEADERS,
+    )
+
+    assert [a["nome"] for a in recebidos[0]] == ["maria.jpg"]
+    assert [a["nome"] for a in recebidos[1]] == ["maria.jpg"], (
+        "a foto anexada na proposta nao chegou na confirmacao"
+    )
+
+
+def test_anexo_sai_da_memoria_depois_de_gravar(cliente, monkeypatch):
+    """Depois que a ferramenta grava, a foto e' descartada.
+
+    Sem isso, um "cadastre o Joao" logo depois reaproveitaria a foto da Maria —
+    gravando a imagem de um aluno no cadastro de outro.
+    """
+    recebidos = []
+    _preparar_chat(
+        monkeypatch,
+        recebidos,
+        acoes=[{"ferramenta": "cadastrar_alunos", "resultado": {"ok": True}}],
+    )
+    criada = cliente.post(
+        "/ia/conversas", json={"primeira_pergunta": "oi"}, headers=HEADERS
+    ).json()
+
+    cliente.post(
+        f"/ia/conversas/{criada['id']}/perguntar",
+        data={"pergunta": "cadastre a Maria"},
+        files=[("anexos", ("maria.jpg", b"bytes", "image/jpeg"))],
+        headers=HEADERS,
+    )
+    cliente.post(
+        f"/ia/conversas/{criada['id']}/perguntar",
+        data={"pergunta": "agora cadastre o Joao"},
+        headers=HEADERS,
+    )
+
+    assert recebidos[1] == [], "a foto da Maria vazou para o cadastro seguinte"
+
+
+def test_leitura_bem_sucedida_nao_descarta_o_anexo(cliente, monkeypatch):
+    """Consultar o banco no meio do caminho nao pode custar a foto.
+
+    Bug encontrado testando contra a API real em 04/08/2026, DEPOIS do primeiro
+    fix: antes de propor o cadastro, o modelo chama buscar_aluno pra checar RA
+    duplicado. Aquele ok=true disparava a limpeza dos pendentes, e a foto sumia
+    antes de o professor confirmar — com o sintoma identico ao bug original.
+
+    So' escrita descarta. Leitura, nunca.
+    """
+    recebidos = []
+    _preparar_chat(
+        monkeypatch,
+        recebidos,
+        acoes=[{"ferramenta": "buscar_aluno", "resultado": {"ok": True}}],
+    )
+    criada = cliente.post(
+        "/ia/conversas", json={"primeira_pergunta": "oi"}, headers=HEADERS
+    ).json()
+
+    cliente.post(
+        f"/ia/conversas/{criada['id']}/perguntar",
+        data={"pergunta": "cadastre a Maria"},
+        files=[("anexos", ("maria.jpg", b"bytes", "image/jpeg"))],
+        headers=HEADERS,
+    )
+    cliente.post(
+        f"/ia/conversas/{criada['id']}/perguntar",
+        data={"pergunta": "ok"},
+        headers=HEADERS,
+    )
+
+    assert [a["nome"] for a in recebidos[1]] == ["maria.jpg"], (
+        "uma leitura bem-sucedida descartou a foto antes da confirmacao"
+    )
+
+
+def test_anexo_novo_substitui_o_pendente(cliente, monkeypatch):
+    """Mandar outra foto troca a que estava guardada."""
+    recebidos = []
+    _preparar_chat(monkeypatch, recebidos)
+    criada = cliente.post(
+        "/ia/conversas", json={"primeira_pergunta": "oi"}, headers=HEADERS
+    ).json()
+
+    cliente.post(
+        f"/ia/conversas/{criada['id']}/perguntar",
+        data={"pergunta": "cadastre a Maria"},
+        files=[("anexos", ("maria.jpg", b"a", "image/jpeg"))],
+        headers=HEADERS,
+    )
+    cliente.post(
+        f"/ia/conversas/{criada['id']}/perguntar",
+        data={"pergunta": "na verdade cadastre o Joao"},
+        files=[("anexos", ("joao.jpg", b"b", "image/jpeg"))],
+        headers=HEADERS,
+    )
+
+    assert [a["nome"] for a in recebidos[1]] == ["joao.jpg"]
+
+
 def test_config_traz_modelo_ativo_e_lista(cliente):
     resposta = cliente.get("/ia/config", headers=HEADERS)
     assert resposta.status_code == 200
@@ -2134,3 +2280,222 @@ def test_resumo_sem_chave_da_503(cliente, monkeypatch):
     resposta = cliente.post(f"/sessoes/{sessao_id}/resumo", headers=HEADERS)
 
     assert resposta.status_code == 503
+
+
+# --- modo Lousa ---------------------------------------------------------------
+
+
+def _camera_no_modo(monkeypatch, modo, rodando=True):
+    """Simula o estado ao vivo da captura, que e' de onde a rota le o modo."""
+    estado = {"rodando": rodando}
+    if rodando:
+        estado["modo"] = modo
+    monkeypatch.setattr(api.camera_control, "ler_estado", lambda: estado)
+
+
+def test_capturar_lousa_no_modo_lousa_registra_o_pedido(cliente, monkeypatch):
+    """202 e nao 200: a foto ainda nao existe quando a rota responde."""
+    _camera_no_modo(monkeypatch, modos.LOUSA)
+    pedidos = []
+    monkeypatch.setattr(
+        api.comando_lousa, "pedir_captura", lambda: pedidos.append(1) or "pedido-1"
+    )
+
+    resposta = cliente.post("/camera/lousa/capturar", headers=HEADERS)
+
+    assert resposta.status_code == 202
+    assert resposta.json()["pedido"] == "pedido-1"
+    assert len(pedidos) == 1
+
+
+def test_capturar_lousa_fora_do_modo_da_409(cliente, monkeypatch):
+    """Guardar frame e' excecao autorizada SO' no modo Lousa (ver CLAUDE.md).
+
+    Recusa explicita em vez de aceitar em silencio: um pedido aceito que nunca
+    vira foto deixaria o professor esperando por uma imagem que nao vem.
+    """
+    _camera_no_modo(monkeypatch, modos.AULA)
+    monkeypatch.setattr(
+        api.comando_lousa,
+        "pedir_captura",
+        lambda: pytest.fail("nao podia ter pedido captura fora do modo Lousa"),
+    )
+
+    resposta = cliente.post("/camera/lousa/capturar", headers=HEADERS)
+
+    assert resposta.status_code == 409
+    assert "lousa" in resposta.json()["detail"].lower()
+
+
+def test_capturar_lousa_com_camera_parada_da_409(cliente, monkeypatch):
+    """Sem camera nao ha quem atenda: o pedido ficaria pendurado ate' o proximo
+    Ligar, e ai' viraria uma foto que ninguem esperava mais."""
+    _camera_no_modo(monkeypatch, modos.LOUSA, rodando=False)
+    monkeypatch.setattr(
+        api.comando_lousa,
+        "pedir_captura",
+        lambda: pytest.fail("nao podia ter pedido captura com a camera parada"),
+    )
+
+    resposta = cliente.post("/camera/lousa/capturar", headers=HEADERS)
+
+    assert resposta.status_code == 409
+
+
+def test_lousas_da_sessao_responde_antes_de_o_gemini_terminar(cliente, monkeypatch):
+    """O corpo da resposta e' montado ANTES da leitura, nao depois dela.
+
+    Bug visto no uso real em 04/08/2026: a leitura rodava dentro do GET, e com
+    quatro quadros pendentes a requisicao segurava por dezenas de segundos — o
+    botao "Capturar" ficava preso, as fotos nao apareciam no painel, e o Cup AI
+    ficava lento disputando as mesmas threads da API.
+
+    A prova: a tarefa de fundo marca a lousa como pronta, e mesmo assim a
+    RESPOSTA diz 'lendo'. Se a leitura acontecesse dentro da rota, o corpo ja
+    teria vindo com o texto.
+
+    (O TestClient roda as background tasks antes de devolver o controle ao
+    teste, entao nao da' pra provar isso pela ordem de execucao — mas o
+    conteudo do corpo distingue os dois desenhos.)
+    """
+    from cupcam.persistencia import banco as banco_real
+
+    turma_id = _criar_turma()
+    sessao_id = _criar_sessao(turma_id)
+    lousa_id = banco_real.registrar_lousa(sessao_id, b"jpeg")
+    monkeypatch.setattr(
+        api.lousa_ia,
+        "ler_lousas_pendentes",
+        lambda sessao: banco_real.concluir_lousa(lousa_id, "texto lido", "modelo-x"),
+    )
+
+    resposta = cliente.get(f"/sessoes/{sessao_id}/lousas", headers=HEADERS)
+
+    assert resposta.status_code == 200
+    # O corpo foi montado antes da leitura: ainda diz "lendo", sem texto.
+    assert resposta.json()["lousas"][0]["estado"] == banco_real.ESTADO_LOUSA_LENDO
+    assert resposta.json()["lousas"][0]["texto"] is None
+    # E a leitura aconteceu de verdade, depois — o proximo GET traz o texto.
+    assert banco_real.buscar_lousa(lousa_id)["texto"] == "texto lido"
+
+
+def test_lousas_da_sessao_agenda_a_leitura_do_que_falta(cliente, monkeypatch):
+    """A leitura acontece, so' que depois da resposta."""
+    from cupcam.persistencia import banco as banco_real
+
+    turma_id = _criar_turma()
+    sessao_id = _criar_sessao(turma_id)
+    banco_real.registrar_lousa(sessao_id, b"jpeg")
+    agendadas = []
+    monkeypatch.setattr(
+        api.lousa_ia, "ler_lousas_pendentes", lambda sessao: agendadas.append(sessao)
+    )
+
+    cliente.get(f"/sessoes/{sessao_id}/lousas", headers=HEADERS)
+
+    assert agendadas == [sessao_id]
+
+
+def test_lousas_ja_lidas_nao_agendam_nada(cliente, monkeypatch):
+    """Sem pendencia nao ha por que acordar o Gemini: abrir o relatorio de uma
+    aula antiga nao pode custar chamada de modelo."""
+    from cupcam.persistencia import banco as banco_real
+
+    turma_id = _criar_turma()
+    sessao_id = _criar_sessao(turma_id)
+    lousa_id = banco_real.registrar_lousa(sessao_id, b"jpeg")
+    banco_real.concluir_lousa(lousa_id, "ja lida", "modelo-x")
+    monkeypatch.setattr(
+        api.lousa_ia,
+        "ler_lousas_pendentes",
+        lambda sessao: pytest.fail("agendou leitura sem lousa pendente"),
+    )
+
+    resposta = cliente.get(f"/sessoes/{sessao_id}/lousas", headers=HEADERS)
+
+    assert resposta.status_code == 200
+
+
+def test_lousas_da_sessao_sem_nenhuma_devolve_lista_vazia(cliente):
+    """Nunca 404: "esta aula nao teve quadro guardado" e' uma resposta valida."""
+    turma_id = _criar_turma()
+    sessao_id = _criar_sessao(turma_id)
+
+    resposta = cliente.get(f"/sessoes/{sessao_id}/lousas", headers=HEADERS)
+
+    assert resposta.status_code == 200
+    assert resposta.json() == {"lousas": []}
+
+
+def test_lousas_da_sessao_nao_devolve_a_imagem(cliente, monkeypatch):
+    """Cada JPEG vem pela rota propria: uma aula com varias capturas devolveria
+    megabytes de base64 num JSON que a tela nem usaria assim."""
+    from cupcam.persistencia import banco as banco_real
+
+    turma_id = _criar_turma()
+    sessao_id = _criar_sessao(turma_id)
+    lousa_id = banco_real.registrar_lousa(sessao_id, b"jpeg")
+    banco_real.concluir_lousa(lousa_id, "texto do quadro", "modelo-x")
+
+    resposta = cliente.get(f"/sessoes/{sessao_id}/lousas", headers=HEADERS)
+
+    lousas = resposta.json()["lousas"]
+    assert len(lousas) == 1
+    assert "imagem" not in lousas[0]
+    assert lousas[0]["texto"] == "texto do quadro"
+
+
+def test_imagem_da_lousa_devolve_o_jpeg(cliente):
+    from cupcam.persistencia import banco as banco_real
+
+    turma_id = _criar_turma()
+    sessao_id = _criar_sessao(turma_id)
+    lousa_id = banco_real.registrar_lousa(sessao_id, b"\xff\xd8jpeg-do-quadro")
+
+    resposta = cliente.get(
+        f"/sessoes/{sessao_id}/lousas/{lousa_id}/imagem", headers=HEADERS
+    )
+
+    assert resposta.status_code == 200
+    assert resposta.headers["content-type"] == "image/jpeg"
+    assert resposta.content == b"\xff\xd8jpeg-do-quadro"
+
+
+def test_imagem_de_lousa_de_outra_sessao_da_404(cliente):
+    """A conferencia da sessao nao e' redundante: sem ela, a rota viraria um
+    jeito de varrer TODAS as imagens do banco por id sequencial, sem passar
+    pela aula."""
+    from cupcam.persistencia import banco as banco_real
+
+    turma_id = _criar_turma()
+    minha = _criar_sessao(turma_id)
+    outra = _criar_sessao(turma_id)
+    lousa_da_outra = banco_real.registrar_lousa(outra, b"jpeg")
+
+    resposta = cliente.get(
+        f"/sessoes/{minha}/lousas/{lousa_da_outra}/imagem", headers=HEADERS
+    )
+
+    assert resposta.status_code == 404
+
+
+def test_imagem_de_lousa_inexistente_da_404(cliente):
+    turma_id = _criar_turma()
+    sessao_id = _criar_sessao(turma_id)
+
+    resposta = cliente.get(
+        f"/sessoes/{sessao_id}/lousas/9999/imagem", headers=HEADERS
+    )
+
+    assert resposta.status_code == 404
+
+
+def test_rotas_da_lousa_exigem_a_chave(cliente):
+    """A imagem do quadro e' conteudo do professor: nao pode ficar aberta na
+    internet publica pelo tunel."""
+    turma_id = _criar_turma()
+    sessao_id = _criar_sessao(turma_id)
+
+    assert cliente.post("/camera/lousa/capturar").status_code == 401
+    assert cliente.get(f"/sessoes/{sessao_id}/lousas").status_code == 401
+    assert cliente.get(f"/sessoes/{sessao_id}/lousas/1/imagem").status_code == 401

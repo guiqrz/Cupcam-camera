@@ -39,6 +39,7 @@ import time
 from cupcam.config import CAMERA_PID_PATH, ESTADO_CAMERA_PATH
 from cupcam.persistencia.banco import reconciliar_sessoes_abertas
 from cupcam.audio.comando_audio import limpar_comando_audio
+from cupcam.web.comando_lousa import limpar_pedido as limpar_pedido_de_lousa
 from cupcam.web.comando_modo import limpar_modo
 
 if sys.platform == "win32":
@@ -170,6 +171,9 @@ def ligar(turma_id=None, modo=None, audio=None):
     # ontem faria a aula de hoje gravar audio sem ninguem ter pedido. Toda
     # captura comeca com o microfone DESLIGADO.
     limpar_comando_audio()
+    # E o mesmo pra lousa, pelo motivo mais forte dos tres: um clique esquecido
+    # de ontem viraria uma FOTO da sala de hoje, tirada sem ninguem pedir.
+    limpar_pedido_de_lousa()
 
     # Daqui pra baixo nao ha camera em execucao, entao NENHUMA sessao aberta no
     # banco pode estar legitimamente em andamento: o que sobrou e' orfao de um
@@ -214,6 +218,7 @@ def desligar():
         _limpar_pid()
         limpar_modo()
         limpar_comando_audio()
+        limpar_pedido_de_lousa()
         return {"parado": False}
     os.kill(pid, signal.CTRL_BREAK_EVENT)
     if not _esperar_morte(pid, _TIMEOUT_PARADA_SEGUNDOS):
@@ -240,6 +245,7 @@ def desligar():
     # criaria um arquivo enganoso ate' o proximo Ligar.
     limpar_modo()
     limpar_comando_audio()
+    limpar_pedido_de_lousa()
     return {"parado": True}
 
 

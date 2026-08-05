@@ -11,6 +11,16 @@ esta passando conteudo, e numa prova o aluno olha pra baixo porque esta
 escrevendo — nos dois casos "desatento" mediria a coisa errada, e gravar esse
 numero sujaria a media historica da turma com um periodo que nao era aula.
 
+O modo LOUSA (04/08/2026) e' de outra natureza: os outros tres decidem o que
+medir NA TURMA, e ele vira a atencao do sistema pro QUADRO. Enquanto esta
+ativo, a camera e' um instrumento de captura do que o professor escreveu — por
+isso as medicoes de comportamento ficam desligadas, como no Descanso.
+
+Trocar de modo muda o que se grava DAQUI PRA FRENTE e nunca apaga o que
+passou: o engajamento ja registrado da aula continua no banco quando o
+professor entra na Lousa e volta. Isso e' requisito explicito do usuario, nao
+detalhe de implementacao.
+
 Ganho de desempenho e' consequencia, nao objetivo: pose (MediaPipe + o
 classificador do .pkl) e' a etapa mais cara do ciclo depois do YOLO, entao
 desliga-la sobra CPU pro reconhecimento facial no hardware limitado do projeto
@@ -24,11 +34,14 @@ o reconhecimento depende das caixas de pessoa que o YOLO produz.
 AULA = "aula"
 DESCANSO = "descanso"
 PROVA = "prova"
+LOUSA = "lousa"
 
 PADRAO = AULA
 
-# Ordem de exibicao no site. Aula primeiro por ser o padrao.
-MODOS = (AULA, DESCANSO, PROVA)
+# Ordem de exibicao no site. Aula primeiro por ser o padrao; Lousa por ultimo
+# por ser o unico que nao mede a turma — e' uma ferramenta de captura do quadro,
+# nao um jeito de acompanhar a aula.
+MODOS = (AULA, DESCANSO, PROVA, LOUSA)
 
 # Textos na lingua do professor — o site consome isto na tela de Camera em vez
 # de repetir os textos no frontend, pra descricao e comportamento nunca
@@ -75,6 +88,18 @@ DESCRICOES = {
             "como distração."
         ),
     },
+    LOUSA: {
+        "rotulo": "Lousa",
+        "resumo": "Guarda o quadro.",
+        "detalhe": (
+            "Para registrar o que você escreveu no quadro. Ao apertar "
+            "\"Capturar quadro\", a câmera guarda uma foto do quadro na aula e "
+            "lê o que está escrito nela. A presença continua sendo marcada, "
+            "mas a atenção não é medida enquanto este modo está ativo — a "
+            "câmera está olhando para o quadro, não para a turma. O "
+            "engajamento já registrado da aula não é apagado."
+        ),
+    },
 }
 
 # Cor de cada modo, como ID de paleta — nunca valor CSS. O site resolve o tom
@@ -88,6 +113,7 @@ CORES = {
     AULA: "roxo",
     DESCANSO: "ambar",
     PROVA: "azul",
+    LOUSA: "verde",
 }
 
 # Modos que rodam a classificacao de pose e gravam engajamento. Fora deles a
@@ -95,7 +121,9 @@ CORES = {
 _MODOS_COM_ENGAJAMENTO = frozenset({AULA})
 
 # Modos que detectam celular. Na prova isso e' justamente o que importa
-# vigiar; no descanso nao ha o que fiscalizar, e o professor nao pediu.
+# vigiar; no descanso nao ha o que fiscalizar, e o professor nao pediu. Na
+# lousa o alvo e' o quadro: apontar celular ali seria vigilancia sem proposito
+# pedagogico, que este projeto nao faz.
 _MODOS_COM_CELULAR = frozenset({AULA, PROVA})
 
 

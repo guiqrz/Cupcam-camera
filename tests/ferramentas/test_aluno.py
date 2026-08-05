@@ -142,7 +142,14 @@ def test_turma_inexistente_recusa_antes_de_gravar(banco):
     assert consulta._listar_alunos({"turma": "3A"})["alunos"] == []
 
 
-def test_foto_inexistente_recusa_sem_inventar_anexo(banco):
+def test_foto_inexistente_recusa_quando_ha_MAIS_DE_UMA_anexada(banco):
+    """Com duas fotos, o nome errado recusa: adivinhar gravaria a imagem de um
+    aluno no cadastro de outro.
+
+    Mudou em 04/08/2026: com UMA foto so' o nome deixou de ser exigido (ver
+    test_foto_unica_com_nome_errado_ainda_cadastra). O modelo erra esse rotulo
+    com frequencia, e ali nao ha ambiguidade a proteger.
+    """
     turmas.cadastrar_turma("3A", "sala-01")
 
     resposta = aluno._cadastrar_alunos(
@@ -150,11 +157,37 @@ def test_foto_inexistente_recusa_sem_inventar_anexo(banco):
             "confirmado": True,
             "alunos": [{"ra": "1", "nome": "Ana", "turma": "3A", "foto": "fantasma.jpg"}],
         },
-        anexos=[{"nome": "ana.jpg", "dados": b"boa"}],
+        anexos=[{"nome": "ana.jpg", "dados": b"boa"}, {"nome": "bruno.jpg", "dados": b"boa"}],
     )
 
     assert resposta["ok"] is False
     assert "fantasma.jpg" in resposta["erro"]
+
+
+def test_foto_unica_com_nome_errado_ainda_cadastra(banco):
+    """O modelo erra o nome do arquivo, e a foto certa e' a unica que existe.
+
+    Visto na API real duas vezes: "file_0.png" em 03/08/2026 e
+    "input_file_0.png" em 04/08/2026, este ja com o nome verdadeiro escrito no
+    prompt. Nos dois casos o professor anexou UMA foto, era a certa, e o
+    cadastro falhava por causa do rotulo.
+    """
+    turmas.cadastrar_turma("3A", "sala-01")
+
+    resposta = aluno._cadastrar_alunos(
+        {
+            "confirmado": True,
+            "alunos": [
+                {"ra": "1", "nome": "Ana", "turma": "3A", "foto": "input_file_0.png"}
+            ],
+        },
+        anexos=[{"nome": "ana.jpg", "dados": b"boa"}],
+        gerar_embedding=lambda dados: b"embedding",
+        gerar_thumb=lambda dados: b"thumb",
+    )
+
+    assert resposta["ok"] is True
+    assert resposta["gravados"][0]["ra"] == "1"
 
 
 # --- Casos migrados de tests/test_ferramentas.py (cadastro singular) ----------
@@ -329,7 +362,11 @@ def test_sem_foto_continua_funcionando(banco):
 
 
 def test_foto_citada_que_nao_foi_anexada_recusa(banco):
-    """Antigo: test_foto_citada_que_nao_foi_anexada_recusa."""
+    """Antigo: test_foto_citada_que_nao_foi_anexada_recusa.
+
+    Com DUAS fotos anexadas o nome volta a ser obrigatorio — ver
+    test_foto_inexistente_recusa_quando_ha_MAIS_DE_UMA_anexada.
+    """
     turmas.cadastrar_turma("3A", "sala-01")
 
     resposta = aluno._cadastrar_alunos(
@@ -340,7 +377,7 @@ def test_foto_citada_que_nao_foi_anexada_recusa(banco):
                 "foto": "inexistente.jpg",
             }],
         },
-        anexos=[_foto_falsa("ana.jpg")],
+        anexos=[_foto_falsa("ana.jpg"), _foto_falsa("bruno.jpg")],
     )
 
     assert resposta["ok"] is False

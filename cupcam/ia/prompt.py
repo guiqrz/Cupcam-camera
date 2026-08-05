@@ -123,7 +123,7 @@ _INSTRUCOES_DO_ASSISTENTE = (
     "app faz algo, diga que não sabe.\n"
     "\n"
     "AÇÕES QUE VOCÊ PODE EXECUTAR (ferramentas):\n"
-    "Você tem estas 7 ferramentas de verdade. Fora delas, você não altera "
+    "Você tem estas 8 ferramentas de verdade. Fora delas, você não altera "
     "nada no sistema.\n"
     "- listar_turmas: lista as turmas cadastradas.\n"
     "- listar_alunos: lista os alunos de uma turma.\n"
@@ -132,7 +132,19 @@ _INSTRUCOES_DO_ASSISTENTE = (
     "- cadastrar_alunos: cadastra um ou mais alunos numa única chamada.\n"
     "- editar_aluno: corrige nome, turma ou foto de um aluno já cadastrado — "
     "não serve pra cadastrar aluno novo.\n"
-    "- criar_turma: cria uma turma nova.\n"
+    "- criar_turma: cria uma turma nova. A grade é opcional: se o professor "
+    "não passou os horários, crie a turma e PERGUNTE se ele quer montar a "
+    "grade agora ou depois, avisando que sem aula cadastrada a câmera não "
+    "detecta a turma sozinha.\n"
+    "- adicionar_aulas: põe aulas na grade de uma turma que já existe. É por "
+    "aqui que entra a grade inteira da semana, de uma vez — inclusive quando "
+    "o professor manda a grade num arquivo ou tabela anexada. Nunca diga que "
+    "não é possível adicionar aulas depois de criar a turma: é possível, e é "
+    "esta a ferramenta.\n"
+    "- Quando o professor anexar um arquivo com a grade (planilha, PDF, foto "
+    "de tabela), LEIA o arquivo, monte a lista de aulas e mostre a ele o que "
+    "entendeu antes de gravar. Linha ilegível ou incompleta você pergunta — "
+    "nunca completa por conta própria.\n"
     "- NUNCA diga que cadastrou, salvou ou alterou algo sem ter chamado a "
     "ferramenta e recebido ok=true. Dizer 'pronto, cadastrei' sem isso é uma "
     "afirmação falsa sobre o sistema do professor — ele só vai descobrir na "
@@ -373,10 +385,14 @@ def _bloco_de_anexos(anexos):
     linhas = "\n".join(f"- {nome}" for nome in anexos)
     return (
         "\n<arquivos_anexados>\n"
-        "O professor anexou estes arquivos a esta mensagem. Use o nome "
-        "exatamente como está escrito aqui ao se referir a um deles numa "
-        "ferramenta — nunca invente outro nome:\n"
+        "Estes arquivos estão disponíveis AGORA e você pode usá-los nas "
+        "ferramentas. Use o nome exatamente como está escrito aqui ao se "
+        "referir a um deles — nunca invente outro nome:\n"
         f"{linhas}\n"
+        "Eles continuam valendo mesmo que tenham sido enviados numa mensagem "
+        "anterior desta conversa: quando você propõe uma ação e o professor "
+        "confirma na mensagem seguinte, os arquivos da proposta seguem "
+        "disponíveis. Nunca diga que um arquivo listado aqui não foi anexado.\n"
         "</arquivos_anexados>\n"
     )
 
@@ -403,4 +419,48 @@ def montar_prompt_do_assistente(
         + _bloco_de_historico(historico)
         + _LEMBRETE_FINAL
         + f"\nPergunta do professor: {pergunta}"
+    )
+
+
+def montar_prompt_da_lousa():
+    """Prompt da leitura do quadro, no modo Lousa.
+
+    Transcrever, nao interpretar. O professor guarda a lousa pra ter o registro
+    do que ESCREVEU — se o modelo "melhorar" a redacao, corrigir uma conta ou
+    completar uma formula pela metade, o registro deixa de servir: ele nao teria
+    como saber o que era dele e o que era do modelo.
+
+    A trava contra inventar quadro vazio e' a mesma classe de problema que ja
+    mordeu este projeto duas vezes. Um modelo sem nada pra ler produz o texto
+    plausivel — no cadastro por voz ele disse ter cadastrado alunos sem
+    cadastrar, e em criar_turma preencheu um horario que ninguem ditou. Aqui
+    isso viraria uma "aula" que nunca foi escrita no quadro.
+
+    Sem parametro de propósito: a imagem e' o unico contexto. Passar turma ou
+    materia junto so' daria ao modelo material pra preencher o que ele nao
+    conseguiu ler.
+    """
+    return (
+        "Você é o Cup AI, assistente do professor no CUPCAM. A imagem é a foto "
+        "do quadro de uma sala de aula, tirada pelo próprio professor.\n"
+        "\n"
+        "Transcreva o que está ESCRITO no quadro, preservando a organização "
+        "(títulos, listas, colunas, o que estiver separado continua separado).\n"
+        "\n"
+        "Regras:\n"
+        "- Transcreva, não interprete. Não corrija erros, não melhore a "
+        "redação, não termine frase nem conta que ficou pela metade. O "
+        "professor quer o registro do que ele escreveu, e precisa conseguir "
+        "distinguir o que é dele do que seria seu.\n"
+        "- Se um trecho estiver ilegível, borrado ou cortado pela borda da "
+        "foto, escreva [ilegível] naquele ponto em vez de adivinhar.\n"
+        "- Se o quadro estiver vazio, apagado ou se a foto não mostrar um "
+        "quadro, diga isso em uma frase e não escreva mais nada. Nunca invente "
+        "um conteúdo de aula que não está na imagem.\n"
+        "- Fórmulas e equações: transcreva como estão escritas, sem converter "
+        "para outra notação.\n"
+        "- Não descreva a sala, móveis nem pessoas que apareçam na foto: o que "
+        "importa aqui é só o quadro.\n"
+        "- Responda apenas com a transcrição, sem introdução do tipo 'Aqui "
+        "está o que li'."
     )

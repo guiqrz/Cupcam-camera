@@ -43,11 +43,27 @@ def _achar_anexo(nome_pedido, anexos):
     A IA copia o nome do jeito que leu ("ANA.JPG" vs "ana.jpg"), e reprovar por
     causa disso seria pedantismo. None quando nao existe — e' o caso de a IA ter
     inventado um anexo que o professor nao mandou.
+
+    ## O caso de UM anexo so'
+
+    Quando ha exatamente uma foto na mensagem, ela e' devolvida mesmo que o
+    nome nao bata. O modelo erra esse nome com frequencia: em 03/08/2026 ele
+    mandava "file_0.png", e em 04/08/2026, ja com o nome real no prompt,
+    mandou "input_file_0.png". Nos dois casos a foto certa estava ali, era a
+    unica, e o cadastro falhava por causa do rotulo.
+
+    Nao ha ambiguidade a resolver com uma foto so': "a foto" e' aquela. Com
+    duas ou mais, o nome volta a ser exigido — ali um palpite gravaria a
+    imagem de um aluno no cadastro de outro, que e' exatamente o dano que esta
+    funcao existe pra impedir.
     """
     alvo = nome_pedido.lower()
     for anexo in anexos or []:
         if _texto(anexo.get("nome")).lower() == alvo:
             return anexo
+
+    if len(anexos or []) == 1:
+        return anexos[0]
     return None
 
 

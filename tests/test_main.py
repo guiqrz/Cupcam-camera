@@ -202,6 +202,11 @@ def _mockar_banco(monkeypatch, turma=None, sessao_id=1, aula_id=99):
     # verdade num banco inexistente ao encerrar a sessao. Por padrao devolve
     # uma lista de tipos vazia — quem quiser inspecionar a chamada troca depois.
     monkeypatch.setattr(m, "gerar_insights_da_sessao", lambda sessao_id: [])
+    # Modo Lousa: a limpeza dos 60 dias roda no inicio de toda sessao, e
+    # registrar_lousa e' o que grava a foto do quadro. Nenhum dos dois pode
+    # tocar banco de verdade num teste que so' queria simular a captura.
+    monkeypatch.setattr(m, "apagar_lousas_expiradas", lambda: 0)
+    monkeypatch.setattr(m, "registrar_lousa", lambda sessao_id, imagem: 1)
 
 
 def _mockar_mqtt(monkeypatch, conectado=True):
@@ -1047,13 +1052,17 @@ class _ExtratorContado:
         self.liberado = True
 
 
-def _preparar_ciclo_com_modo(monkeypatch, relogio, modo_inicial=None):
-    """Monta um main() de 2 frames com turma ativa, devolvendo o que foi gravado.
+def _preparar_ciclo_com_modo(monkeypatch, relogio, modo_inicial=None, frames=2):
+    """Monta um main() de N frames com turma ativa, devolvendo o que foi gravado.
 
     Isola tudo que toca banco/rede: aqui interessa so' o que o MODO liga e
     desliga dentro do ciclo.
+
+    `frames` existe pros testes do modo Lousa: cada frame vira um ciclo de
+    polling, e provar que um pedido repetido NAO captura de novo exige mais de
+    dois deles.
     """
-    camera = CameraFalsa(["frame", "frame"])
+    camera = CameraFalsa(["frame"] * frames)
     extrator = _ExtratorContado()
     engajamentos = []
     modos_registrados = []
@@ -1122,6 +1131,18 @@ def _preparar_ciclo_com_modo(monkeypatch, relogio, modo_inicial=None):
     monkeypatch.setattr(
         m, "registrar_modo", lambda sessao_id, modo: modos_registrados.append(modo)
     )
+    # Modo Lousa: `lousas` guarda cada (sessao_id, imagem) gravada, pros testes
+    # de captura conferirem o que foi parar no banco sem tocar em banco real.
+    # Por padrao nao ha pedido nenhum — captura e' sempre acao explicita.
+    lousas = []
+    monkeypatch.setattr(m, "apagar_lousas_expiradas", lambda: 0)
+    monkeypatch.setattr(
+        m,
+        "registrar_lousa",
+        lambda sessao_id, imagem: lousas.append((sessao_id, imagem)) or len(lousas),
+    )
+    monkeypatch.setattr(m, "ler_pedido_de_lousa", lambda: None)
+    monkeypatch.setattr(m, "codificar_jpeg", lambda frame: b"jpeg-de-teste")
     if modo_inicial is not None:
         monkeypatch.setenv("CUPCAM_MODO_INICIAL", modo_inicial)
     mqtt_falso = _mockar_mqtt(monkeypatch)
@@ -1130,6 +1151,7 @@ def _preparar_ciclo_com_modo(monkeypatch, relogio, modo_inicial=None):
         "extrator": extrator,
         "engajamentos": engajamentos,
         "modos_registrados": modos_registrados,
+        "lousas": lousas,
         "mqtt": mqtt_falso,
     }
 
@@ -1611,3 +1633,143 @@ def test_microfone_marcado_na_tela_continua_gravando_nos_ciclos_seguintes(
     assert all(audio_por_ciclo), (
         f"o microfone marcado na tela morreu durante a captura: {audio_por_ciclo}"
     )
+
+
+# --- modo Lousa: captura do quadro -------------------------------------------
+
+
+def test_sem_pedido_nenhum_quadro_e_guardado(monkeypatch, relogio):
+    """Captura e' sempre acao explicita do professor.
+
+    Estar no modo Lousa nao basta: sem o clique, nenhuma imagem entra no banco.
+    E' a diferenca entre uma ferramenta que o professor aciona e uma camera que
+    fotografa a sala sozinha.
+    """
+    ctx = _preparar_ciclo_com_modo(
+        monkeypatch, relogio, frames=3, modo_inicial=modos.LOUSA
+    )
+    monkeypatch.setattr(m, "ler_modo_pedido", lambda: modos.LOUSA)
+
+    m.main()
+
+    assert ctx["lousas"] == []
+
+
+def test_pedido_no_modo_lousa_guarda_o_quadro_uma_vez(monkeypatch, relogio):
+    """Um clique = uma foto, mesmo o pedido continuando em disco.
+
+    O arquivo de comando NAO e' apagado depois de atendido: o main compara o id
+    com o ultimo que atendeu. Sem essa comparacao, cada ciclo de ~1s veria o
+    mesmo arquivo e gravaria outra foto — uma aula de 50 minutos viraria
+    milhares de imagens da sala.
+    """
+    ctx = _preparar_ciclo_com_modo(
+        monkeypatch, relogio, frames=4, modo_inicial=modos.LOUSA
+    )
+    monkeypatch.setattr(m, "ler_modo_pedido", lambda: modos.LOUSA)
+    monkeypatch.setattr(m, "ler_pedido_de_lousa", lambda: "pedido-1")
+
+    m.main()
+
+    assert ctx["lousas"] == [(7, b"jpeg-de-teste")]
+
+
+def test_pedido_novo_guarda_outro_quadro(monkeypatch, relogio):
+    """O "ler de novo": id diferente e' pedido diferente, e vale outra foto."""
+    ctx = _preparar_ciclo_com_modo(
+        monkeypatch, relogio, frames=4, modo_inicial=modos.LOUSA
+    )
+    monkeypatch.setattr(m, "ler_modo_pedido", lambda: modos.LOUSA)
+    pedidos = iter(["pedido-1", "pedido-1", "pedido-2", "pedido-2"])
+    monkeypatch.setattr(m, "ler_pedido_de_lousa", lambda: next(pedidos, "pedido-2"))
+
+    m.main()
+
+    assert ctx["lousas"] == [(7, b"jpeg-de-teste"), (7, b"jpeg-de-teste")]
+
+
+def test_pedido_fora_do_modo_lousa_nao_guarda_nada(monkeypatch, relogio):
+    """Guardar frame e' excecao autorizada SO' no modo Lousa.
+
+    A rota ja recusa o pedido fora dele, mas esta e' a trava de verdade: se um
+    arquivo de comando sobrevivesse a uma troca de modo, a camera gravaria uma
+    foto da sala durante uma aula comum — exatamente o que a regra de
+    privacidade nao autoriza.
+    """
+    ctx = _preparar_ciclo_com_modo(
+        monkeypatch, relogio, frames=3, modo_inicial=modos.AULA
+    )
+    monkeypatch.setattr(m, "ler_modo_pedido", lambda: modos.AULA)
+    monkeypatch.setattr(m, "ler_pedido_de_lousa", lambda: "pedido-1")
+
+    m.main()
+
+    assert ctx["lousas"] == []
+
+
+def test_pedido_ignorado_fora_do_modo_nao_dispara_ao_entrar_na_lousa(
+    monkeypatch, relogio
+):
+    """Pedido feito no modo errado morre ali — nao fica pendurado esperando.
+
+    Sem isso, o professor pediria captura sem querer durante a aula, trocaria
+    pra Lousa dez minutos depois e receberia uma foto que ele ja tinha
+    esquecido de ter pedido.
+    """
+    ctx = _preparar_ciclo_com_modo(
+        monkeypatch, relogio, frames=4, modo_inicial=modos.AULA
+    )
+    # Comeca em Aula e passa pra Lousa, com o MESMO pedido em disco o tempo todo.
+    leituras = iter([modos.AULA, modos.LOUSA])
+    monkeypatch.setattr(m, "ler_modo_pedido", lambda: next(leituras, modos.LOUSA))
+    monkeypatch.setattr(m, "ler_pedido_de_lousa", lambda: "pedido-1")
+
+    m.main()
+
+    assert ctx["lousas"] == []
+
+
+def test_falha_ao_guardar_o_quadro_nao_derruba_a_aula(monkeypatch, relogio):
+    """A aula e a chamada valem mais que uma foto do quadro.
+
+    Disco cheio ou banco travado ao gravar a imagem nao pode interromper a
+    captura: o professor perderia a chamada da aula inteira por causa de uma
+    foto que nao coube.
+    """
+    ctx = _preparar_ciclo_com_modo(
+        monkeypatch, relogio, frames=3, modo_inicial=modos.LOUSA
+    )
+    monkeypatch.setattr(m, "ler_modo_pedido", lambda: modos.LOUSA)
+    monkeypatch.setattr(m, "ler_pedido_de_lousa", lambda: "pedido-1")
+    # A sessao so' e' encerrada no finally do main; se a excecao escapasse,
+    # este registro nao aconteceria.
+    sessoes_encerradas = []
+    monkeypatch.setattr(
+        m, "encerrar_sessao", lambda sessao_id: sessoes_encerradas.append(sessao_id)
+    )
+
+    def explodir(sessao_id, imagem):
+        raise RuntimeError("disco cheio")
+
+    monkeypatch.setattr(m, "registrar_lousa", explodir)
+
+    m.main()  # nao pode levantar
+
+    # A captura rodou ate' o fim e fechou a sessao limpo, apesar da falha.
+    assert sessoes_encerradas == [7]
+    assert ctx["lousas"] == []
+
+
+def test_quadro_ilegivel_nao_grava_linha_no_banco(monkeypatch, relogio):
+    """Codificacao que falha nao pode virar uma lousa sem imagem: a tela
+    mostraria um registro vazio que o professor nao consegue interpretar."""
+    ctx = _preparar_ciclo_com_modo(
+        monkeypatch, relogio, frames=3, modo_inicial=modos.LOUSA
+    )
+    monkeypatch.setattr(m, "ler_modo_pedido", lambda: modos.LOUSA)
+    monkeypatch.setattr(m, "ler_pedido_de_lousa", lambda: "pedido-1")
+    monkeypatch.setattr(m, "codificar_jpeg", lambda frame: None)
+
+    m.main()
+
+    assert ctx["lousas"] == []
