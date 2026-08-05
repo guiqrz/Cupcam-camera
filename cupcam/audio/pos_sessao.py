@@ -79,7 +79,13 @@ def _inicio_da_gravacao(caminho, duracao_seg):
 
 
 def processar_audio_da_sessao(
-    sessao_id, caminho_wav, transcrever=None, iniciar=None, concluir=None, falhar=None
+    sessao_id,
+    caminho_wav,
+    transcrever=None,
+    iniciar=None,
+    concluir=None,
+    falhar=None,
+    registrar=None,
 ):
     """Transcreve o audio da sessao. Devolve o id da transcricao, ou None.
 
@@ -89,8 +95,11 @@ def processar_audio_da_sessao(
     nao teve audio".
 
     Os callbacks sao injetaveis pro teste rodar sem modelo de centenas de MB e
-    sem banco. Em producao ficam None e o modulo usa os de verdade.
+    sem banco. Em producao ficam None e o modulo usa os de verdade. `registrar`
+    e' o registro de conteudo da feature C — roda depois de a transcricao ficar
+    pronta, porque e' dela que ele se alimenta.
     """
+    from cupcam.ia.registro_aula import registrar_conteudo_da_sessao
     from cupcam.persistencia.banco import (
         concluir_transcricao,
         falhar_transcricao,
@@ -101,6 +110,7 @@ def processar_audio_da_sessao(
     iniciar = iniciar or iniciar_transcricao
     concluir = concluir or concluir_transcricao
     falhar = falhar or falhar_transcricao
+    registrar = registrar or registrar_conteudo_da_sessao
 
     if not os.path.exists(caminho_wav):
         # Sem audio nao ha o que rastrear: criar a linha faria a tela dizer
@@ -152,6 +162,18 @@ def processar_audio_da_sessao(
         return None
 
     _apagar(caminho_wav)
+
+    # Registro do conteudo (feature C): a transcricao esta pronta e o texto ja
+    # esta no banco, entao esta e' a hora. Try/except proprio pelo mesmo motivo
+    # dos insights no main: o registro e' acessorio, e uma falha aqui nao pode
+    # fazer a transcricao que acabou de dar certo parecer perdida.
+    try:
+        registrar(sessao_id)
+    except Exception as erro:
+        logger.warning(
+            f"[conteudo] falha ao registrar o conteudo da sessao {sessao_id}: {erro!r}"
+        )
+
     logger.info(f"[audio] sessao {sessao_id} transcrita (transcricao {transcricao_id})")
     return transcricao_id
 

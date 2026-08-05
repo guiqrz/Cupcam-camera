@@ -553,3 +553,68 @@ def test_ancora_chega_no_banco_pelo_caminho_de_producao(tmp_path, monkeypatch):
     assert espia.gravacao_iniciada_em == "2026-08-02 09:15:10", (
         "o inicio da gravacao tem que chegar em iniciar_transcricao"
     )
+
+
+# --- registro de conteudo (feature C) ----------------------------------------
+
+
+def test_registra_o_conteudo_depois_de_concluir(tmp_path):
+    caminho = str(_wav(tmp_path, "sessao-7-1.wav"))
+    chamadas = []
+
+    pos_sessao.processar_audio_da_sessao(
+        7,
+        caminho,
+        transcrever=lambda _: {
+            "texto": "falei sobre mitose", "modelo": "parakeet", "trechos": []
+        },
+        iniciar=lambda *a, **k: 1,
+        concluir=lambda **k: None,
+        falhar=lambda *a: None,
+        registrar=lambda sessao_id: chamadas.append(sessao_id),
+    )
+
+    assert chamadas == [7]
+
+
+def test_falha_no_registro_nao_perde_a_transcricao(tmp_path):
+    """O registro e' acessorio: uma cota estourada no Gemini nao pode fazer a
+    transcricao que acabou de dar certo ser dada como falha."""
+    caminho = str(_wav(tmp_path, "sessao-7-1.wav"))
+    concluidas = []
+
+    def registrar_que_explode(sessao_id):
+        raise RuntimeError("429 quota exceeded")
+
+    resultado = pos_sessao.processar_audio_da_sessao(
+        7,
+        caminho,
+        transcrever=lambda _: {
+            "texto": "falei sobre mitose", "modelo": "parakeet", "trechos": []
+        },
+        iniciar=lambda *a, **k: 1,
+        concluir=lambda **k: concluidas.append(k),
+        falhar=lambda *a: None,
+        registrar=registrar_que_explode,
+    )
+
+    assert resultado == 1
+    assert len(concluidas) == 1
+
+
+def test_nao_registra_quando_a_transcricao_falhou(tmp_path):
+    """Sem transcricao concluida, quem registra e' o main (pela lousa)."""
+    caminho = str(_wav(tmp_path, "sessao-7-1.wav"))
+    chamadas = []
+
+    pos_sessao.processar_audio_da_sessao(
+        7,
+        caminho,
+        transcrever=lambda _: (_ for _ in ()).throw(RuntimeError("modelo quebrou")),
+        iniciar=lambda *a, **k: 1,
+        concluir=lambda **k: None,
+        falhar=lambda *a: None,
+        registrar=lambda sessao_id: chamadas.append(sessao_id),
+    )
+
+    assert chamadas == []
