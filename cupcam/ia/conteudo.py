@@ -62,14 +62,20 @@ def _topicos_validos(valor):
     Tipo errado NAO vira excecao: uma string onde devia ter lista faria o resto
     do registro (que pode estar perfeito) ser jogado fora. Melhor topicos vazios
     e resumo bom do que nada.
+
+    Filtra ANTES de cortar em LIMITE_DE_TOPICOS: o limite vale para os topicos
+    VALIDOS, que e' o que ele pretende limitar. Cortar antes de filtrar faria
+    uma lista com muitos itens invalidos seguidos de um topico bom devolver
+    lista vazia, descartando o bom junto com o lixo.
     """
     if not isinstance(valor, list):
         return []
-    limpos = []
-    for item in valor[:LIMITE_DE_TOPICOS]:
-        if isinstance(item, str) and item.strip():
-            limpos.append(item.strip()[:LIMITE_DE_TEXTO])
-    return limpos
+    limpos = [
+        item.strip()[:LIMITE_DE_TEXTO]
+        for item in valor
+        if isinstance(item, str) and item.strip()
+    ]
+    return limpos[:LIMITE_DE_TOPICOS]
 
 
 def gerar_conteudo(

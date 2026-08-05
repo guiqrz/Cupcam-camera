@@ -132,6 +132,23 @@ def test_gerar_conteudo_propaga_falha_da_rede_como_erro_de_conteudo():
     assert "429" in str(excecao.value)
 
 
+def test_gerar_conteudo_preserva_topico_valido_apos_muitos_invalidos():
+    """O limite de topicos conta os validos, nao os descartados.
+
+    Se o filtro cortasse a lista em LIMITE_DE_TOPICOS antes de descartar os
+    itens invalidos, 30 itens invalidos seguidos de um topico bom devolveria
+    lista vazia — o bom seria jogado fora junto com o lixo.
+    """
+    topicos_brutos = [None] * modulo_conteudo.LIMITE_DE_TOPICOS + ["mitose"]
+    enviar = _enviar_devolvendo(
+        json.dumps({"topicos": topicos_brutos, "resumo": "ok", "ate_onde": ""})
+    )
+
+    resultado = modulo_conteudo.gerar_conteudo(transcricao="x", enviar=enviar)
+
+    assert resultado["topicos"] == ["mitose"]
+
+
 def test_gerar_conteudo_corta_campo_absurdamente_longo():
     enviar = _enviar_devolvendo(
         json.dumps({"topicos": [], "resumo": "a" * 50_000, "ate_onde": ""})
