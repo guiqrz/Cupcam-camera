@@ -1,12 +1,23 @@
 import os
 from pathlib import Path
 
+from dotenv import load_dotenv
+
 # Raiz do projeto = pasta que contem o pacote cupcam/. Este arquivo esta em
 # cupcam/config.py, entao .parent.parent sobe de cupcam/ pra raiz. Ancorar os
 # caminhos aqui faz o sistema funcionar rodado de QUALQUER diretorio de trabalho
 # (cwd): antes, DB_PATH/LOG_PATH etc. eram relativos e o SQLite abria um cupcam.db
 # vazio quando o processo rodava de outra pasta — os dados pareciam "sumir".
 RAIZ_PROJETO = Path(__file__).resolve().parent.parent
+
+# Carrega o .env da raiz ANTES de qualquer os.environ.get() abaixo. Este modulo e'
+# importado por todos os pontos de entrada (cupcam.main e cupcam.web.api), entao e'
+# o unico lugar que precisa fazer isso. Sem ele, GEMINI_API_KEY ficava no arquivo
+# mas invisivel pro processo do uvicorn, e a IA respondia "chave nao configurada"
+# com a chave certa em disco (diagnosticado em 02/08/2026).
+# override=False: variavel ja definida no ambiente real (producao, CI) vence o
+# arquivo — o .env e' conveniencia de desenvolvimento, nao fonte da verdade.
+load_dotenv(RAIZ_PROJETO / ".env", override=False)
 
 SALA_ID = "sala_32A"
 CAMERA_INDEX = 0
