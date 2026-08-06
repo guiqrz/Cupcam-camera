@@ -2555,3 +2555,144 @@ def test_conteudo_exige_chave_de_api(cliente):
     sessao_id = _sessao_com_conteudo()
 
     assert cliente.get(f"/sessoes/{sessao_id}/conteudo").status_code == 401
+
+
+# --- GET /turmas/{id}/continuidade (feature D) -------------------------------
+#
+# A garantia que estes testes protegem: FALHA DE IA NUNCA VIRA ERRO DA ROTA. Os
+# registros crus sao o dado real da tela; o paragrafo e' conveniencia. Se o
+# Gemini cair, o professor ainda ve onde parou.
+
+def _conteudo_da_sessao(sessao_id, ate_onde="Parou na anáfase.", fonte="transcricao"):
+    return banco.registrar_conteudo(
+        sessao_id,
+        topicos=["mitose"],
+        resumo="Explicou as fases.",
+        ate_onde=ate_onde,
+        fonte=fonte,
+        modelo="gemini-teste",
+    )
+
+
+@pytest.fixture
+def ia_falsa(monkeypatch):
+    """Substitui a costura da IA por um duble controlavel."""
+    def instalar(paragrafo=None, erro=None):
+        def gerar(conteudos, turma=None, materia=None, enviar=None):
+            if erro is not None:
+                raise api.ia_continuidade.ErroDeContinuidade(erro)
+            return {"paragrafo": paragrafo, "modelo": "gemini-teste",
+                    "aulas_consideradas": len(conteudos)}
+        monkeypatch.setattr(api.ia_continuidade, "gerar_continuidade", gerar)
+    return instalar
+
+
+def test_continuidade_de_turma_inexistente_da_404(cliente):
+    resposta = cliente.get("/turmas/9999/continuidade", headers=HEADERS)
+
+    assert resposta.status_code == 404
+
+
+def test_continuidade_junta_o_paragrafo_da_ia(cliente, ia_falsa):
+    ia_falsa(paragrafo="Você parou na anáfase.")
+    turma_id = _criar_turma()
+    sessao_id = _criar_sessao(turma_id)
+    _conteudo_da_sessao(sessao_id)
+
+    resposta = cliente.get(f"/turmas/{turma_id}/continuidade", headers=HEADERS)
+
+    assert resposta.status_code == 200
+    corpo = resposta.json()
+    assert corpo["paragrafo"] == "Você parou na anáfase."
+    assert corpo["modelo"] == "gemini-teste"
+    assert corpo["erro_ia"] is None
+    assert corpo["ultima_aula"]["ate_onde"] == "Parou na anáfase."
+
+
+def test_continuidade_com_ia_falhando_ainda_devolve_200_e_os_dados(cliente, ia_falsa):
+    """O caso que importa: Gemini fora do ar nao pode esconder o historico."""
+    ia_falsa(erro="falha ao resumir onde a turma parou: sem rede")
+    turma_id = _criar_turma()
+    sessao_id = _criar_sessao(turma_id)
+    _conteudo_da_sessao(sessao_id, ate_onde="ponto real gravado no banco")
+
+    resposta = cliente.get(f"/turmas/{turma_id}/continuidade", headers=HEADERS)
+
+    assert resposta.status_code == 200
+    corpo = resposta.json()
+    assert corpo["paragrafo"] is None
+    assert "sem rede" in corpo["erro_ia"]
+    assert corpo["ultima_aula"]["ate_onde"] == "ponto real gravado no banco"
+    assert corpo["total"] == 1
+
+
+def test_continuidade_de_turma_sem_historico_devolve_200_com_erro_ia(cliente, ia_falsa):
+    """Turma nova e' caso ESPERADO, nao erro: a trava da IA dispara e a tela
+    mostra "nenhuma aula registrada"."""
+    ia_falsa(erro="esta turma ainda não tem aula com conteúdo registrado")
+    turma_id = _criar_turma()
+
+    resposta = cliente.get(f"/turmas/{turma_id}/continuidade", headers=HEADERS)
+
+    assert resposta.status_code == 200
+    corpo = resposta.json()
+    assert corpo["aulas"] == []
+    assert corpo["ultima_aula"] is None
+    assert corpo["paragrafo"] is None
+    assert corpo["erro_ia"]
+
+
+def test_continuidade_exige_chave_de_api(cliente):
+    turma_id = _criar_turma()
+
+    resposta = cliente.get(f"/turmas/{turma_id}/continuidade")
+
+    assert resposta.status_code == 401
+
+
+# --- GET /sessoes/{id}/diario (feature I) ------------------------------------
+
+def test_diario_de_sessao_inexistente_da_404(cliente):
+    resposta = cliente.get("/sessoes/9999/diario", headers=HEADERS)
+
+    assert resposta.status_code == 404
+
+
+def test_diario_traz_texto_pronto_e_dados(cliente):
+    turma_id = _criar_turma()
+    _criar_aluno("202601", "Ana", turma_id)
+    _criar_aluno("202602", "Bruno", turma_id)
+    sessao_id = _criar_sessao(turma_id)
+    _marcar_chamada(sessao_id, "202601", presente=1)
+    _marcar_chamada(sessao_id, "202602", presente=0)
+    _conteudo_da_sessao(sessao_id)
+
+    resposta = cliente.get(f"/sessoes/{sessao_id}/diario", headers=HEADERS)
+
+    assert resposta.status_code == 200
+    corpo = resposta.json()
+    assert corpo["chamada"]["presentes"] == 1
+    assert [a["nome"] for a in corpo["chamada"]["nomes_ausentes"]] == ["Bruno"]
+    assert "Ausentes: Bruno." in corpo["texto"]
+
+
+def test_diario_de_aula_sem_conteudo_da_200(cliente):
+    """Aula sem registro NAO e' 404: a presenca sozinha ja vale o diario."""
+    turma_id = _criar_turma()
+    _criar_aluno("202601", "Ana", turma_id)
+    sessao_id = _criar_sessao(turma_id)
+    _marcar_chamada(sessao_id, "202601", presente=1)
+
+    resposta = cliente.get(f"/sessoes/{sessao_id}/diario", headers=HEADERS)
+
+    assert resposta.status_code == 200
+    assert resposta.json()["conteudo"] is None
+
+
+def test_diario_exige_chave_de_api(cliente):
+    turma_id = _criar_turma()
+    sessao_id = _criar_sessao(turma_id)
+
+    resposta = cliente.get(f"/sessoes/{sessao_id}/diario")
+
+    assert resposta.status_code == 401

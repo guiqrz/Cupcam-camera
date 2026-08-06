@@ -43,6 +43,7 @@ from cupcam.config import API_KEY, AUDIO_DIR, COMANDO_AUDIO_PATH
 from cupcam.ia import anexos_pendentes
 from cupcam.ia import ferramentas as ferramentas_ia
 from cupcam.ia import chat as chat_ia
+from cupcam.ia import continuidade as ia_continuidade
 from cupcam.ia import conversas as ia_conversas
 from cupcam.ia import lousa as lousa_ia
 from cupcam.ia import modelos as ia_modelos
@@ -361,6 +362,40 @@ def estatisticas_da_turma(turma_id: int):
     resultado = consultas.montar_estatisticas_da_turma(turma_id)
     if resultado is None:
         raise HTTPException(status_code=404, detail=f"turma {turma_id} nao encontrada")
+    return resultado
+
+
+@app.get("/turmas/{turma_id}/continuidade")
+def continuidade_da_turma(turma_id: int):
+    """Tela "Onde parei nesta turma?" (feature D): historico + paragrafo da IA.
+
+    A costura acontece AQUI, e nao no montador, porque consultas.py e'
+    persistencia pura — importar cupcam.ia de la' inverteria a dependencia entre
+    as camadas.
+
+    FALHA DE IA NUNCA VIRA ERRO DA ROTA. Devolve 200 com `paragrafo: null` e
+    `erro_ia` preenchido: os registros crus sao o dado real da tela, e o
+    paragrafo e' conveniencia. Derrubar a resposta inteira porque o Gemini caiu
+    (ou porque a turma nao tem historico suficiente, que e' caso ESPERADO)
+    esconderia do professor exatamente o que ele foi ver.
+    """
+    resultado = consultas.montar_continuidade_da_turma(turma_id)
+    if resultado is None:
+        raise HTTPException(status_code=404, detail=f"turma {turma_id} nao encontrada")
+
+    resultado["paragrafo"] = None
+    resultado["modelo"] = None
+    resultado["erro_ia"] = None
+
+    try:
+        costurado = ia_continuidade.gerar_continuidade(
+            resultado["aulas"], turma=resultado["turma"]["nome"]
+        )
+        resultado["paragrafo"] = costurado["paragrafo"]
+        resultado["modelo"] = costurado["modelo"]
+    except ia_continuidade.ErroDeContinuidade as erro:
+        resultado["erro_ia"] = str(erro)
+
     return resultado
 
 
@@ -1258,6 +1293,23 @@ def conteudo_da_aula(sessao_id: int):
             status_code=404, detail=f"sessao {sessao_id} ainda nao tem conteudo registrado"
         )
     return registro
+
+
+@app.get("/sessoes/{sessao_id}/diario")
+def diario_da_aula(sessao_id: int):
+    """Diario de classe da aula: conteudo + presenca, pronto pra copiar.
+
+    404 so' quando a sessao nao existe. Aula SEM conteudo registrado devolve 200
+    com o diario montado assim mesmo — a presenca sozinha ja e' o que a escola
+    cobra todo dia, e um diario sem conteudo e' melhor que nenhum.
+
+    Nao chama a IA: o conteudo ja foi gerado no encerramento da aula, e este
+    texto e' formatacao pura do que esta no banco.
+    """
+    resultado = consultas.montar_diario_da_sessao(sessao_id)
+    if resultado is None:
+        raise HTTPException(status_code=404, detail=f"sessao {sessao_id} nao encontrada")
+    return resultado
 
 
 @app.put("/sessoes/{sessao_id}/conteudo")

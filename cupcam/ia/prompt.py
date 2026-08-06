@@ -7,7 +7,7 @@ Uma aula de 50 min tem ~9 mil tokens de texto, o que cabe folgado no contexto �
 por isso o v1 manda a transcricao inteira em vez de fazer busca semantica.
 """
 
-from datetime import date
+from datetime import date, datetime
 
 # ~120 mil caracteres deixa margem larga pro limite de contexto do modelo, mesmo
 # contando a pergunta e as instrucoes. Aula normal nao chega perto.
@@ -380,6 +380,126 @@ def montar_prompt_do_conteudo(
             "transcrição. Baseie-se apenas no que está escrito no quadro e não "
             "suponha o que foi falado."
         )
+        partes.append("")
+
+    return "\n".join(partes).strip()
+
+
+def _data_legivel(timestamp):
+    """"2026-08-05 17:11:44" vira "05/08/2026". String vazia se nao der pra ler.
+
+    Cortar a hora nao e' cosmetica: na validacao contra o Gemini real em
+    06/08/2026 ele copiou o timestamp inteiro pro paragrafo — "conforme o
+    registro da aula de 5 de agosto de 2026, as 17:11:44". O segundo em que a
+    aula foi registrada nao diz nada ao professor, e o modelo repete o que
+    recebe. O jeito de ele nao falar do relogio e' nao lhe dar o relogio.
+    """
+    texto = (timestamp or "").strip()
+    if not texto:
+        return ""
+    try:
+        return datetime.strptime(texto[:19], "%Y-%m-%d %H:%M:%S").strftime("%d/%m/%Y")
+    except ValueError:
+        # Formato inesperado (linha editada na mao no banco): devolve a parte da
+        # data como veio, em vez de esconder a aula do prompt.
+        return texto[:10]
+
+
+def montar_prompt_da_continuidade(aulas, turma=None, materia=None):
+    """Prompt do "onde parei nesta turma?" (feature D).
+
+    Recebe os registros que a feature C ja gravou — JA FILTRADOS por quem chama,
+    aqui nao chega aula sem conteudo — e pede UM paragrafo costurando a
+    continuidade da turma.
+
+    Devolve texto corrido, nao JSON, e essa e' a diferenca pro prompt do
+    conteudo: aquele produz campos que o codigo consulta depois; este produz uma
+    frase que so' o professor le. Estruturar o que ninguem vai consultar seria
+    complexidade sem uso.
+
+    O RISCO AQUI E' MAIOR QUE NO REGISTRO DA AULA. La' o modelo tinha a
+    transcricao na frente e o pedido era descrever; aqui ele recebe duas ou tres
+    aulas resumidas e a pergunta e' sobre CONTINUIDADE — o convite direto a
+    completar a sequencia com o que "deveria" vir depois. O banco real de
+    06/08/2026 mostrou o cenario: a turma com mais historico util tinha DUAS
+    aulas. Por isso as proibicoes abaixo sao mais duras que as do registro.
+    """
+    partes = [
+        "Você ajuda um professor a retomar o fio de uma turma.",
+        "",
+        "Escreva UM parágrafo curto, em português, dizendo onde esta turma "
+        "parou. Fale direto com o professor. Não use títulos, listas nem "
+        "marcadores — só o parágrafo.",
+        "",
+        "No máximo três frases. O professor vai ler isso de relance antes de "
+        "entrar na sala.",
+        "",
+        "Comece pelo ponto de parada da aula mais recente — é a informação "
+        "principal. Só depois, e só se ajudar a situar esse ponto, diga em "
+        "poucas palavras o que vinha sendo trabalhado antes. NÃO repita a lista "
+        "de tópicos de cada aula: o professor já vê os tópicos na tela, ao lado "
+        "deste parágrafo. Escreva o que amarra as aulas, não o inventário "
+        "delas.",
+        "",
+        "Ao citar uma aula, use a data como ela aparece abaixo (dia/mês/ano). "
+        "Não escreva horário.",
+        "",
+        "Regras que você não pode quebrar:",
+        "",
+        "1. Use APENAS o que está nos registros abaixo. Não complete a "
+        "sequência com o que costuma vir depois no currículo, mesmo que você "
+        "conheça a matéria e a continuação pareça óbvia.",
+        "2. NÃO sugira o próximo passo, o próximo tópico nem o que a turma "
+        "deveria ver agora. Quem decide isso é o professor. Você só diz onde "
+        "ele parou.",
+        "3. NÃO invente aula, data ou assunto que não esteja nos registros.",
+        "4. Se os registros forem poucos ou rasos demais para dizer onde a "
+        "turma parou, DIGA ISSO com franqueza em vez de preencher o vazio. Uma "
+        "frase honesta de que há pouco histórico vale mais do que um resumo "
+        "montado a partir de nada.",
+        "5. NÃO avalie a aula, o ritmo da turma nem o professor. Nada de dizer "
+        "se a turma está atrasada, se rendeu ou se faltou aprofundar.",
+        "",
+    ]
+
+    identificacao = []
+    if turma:
+        identificacao.append(f"Turma: {turma}")
+    if materia:
+        identificacao.append(f"Matéria: {materia}")
+    if identificacao:
+        partes.extend(identificacao)
+        partes.append("")
+
+    # Da mais recente pra mais antiga, e dito explicitamente: sem a ordem
+    # declarada o modelo trata a primeira da lista como a mais antiga e inverte
+    # a historia da turma, apontando como "onde parou" uma aula do comeco.
+    partes.append(
+        "Registros das aulas, da MAIS RECENTE para a mais antiga:"
+    )
+    partes.append("")
+
+    for indice, aula in enumerate(aulas, start=1):
+        cabecalho = f"{indice}."
+        data = _data_legivel(aula.get("data"))
+        if data:
+            cabecalho += f" Aula de {data}"
+        else:
+            cabecalho += " Aula (data não registrada)"
+        partes.append(cabecalho)
+
+        topicos = [t for t in (aula.get("topicos") or []) if t]
+        if topicos:
+            partes.append(f"   Tópicos: {', '.join(topicos)}")
+
+        resumo = (aula.get("resumo") or "").strip()
+        if resumo:
+            partes.append(f"   Resumo: {resumo}")
+
+        ate_onde = (aula.get("ate_onde") or "").strip()
+        if ate_onde:
+            partes.append(f"   Parou em: {ate_onde}")
+
         partes.append("")
 
     return "\n".join(partes).strip()

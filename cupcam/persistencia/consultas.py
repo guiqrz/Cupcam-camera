@@ -32,12 +32,15 @@ from cupcam.config import (
 from cupcam import modos
 from cupcam.analytics import cruzamento
 from cupcam.gestao.turmas import DIAS_SEMANA
+from cupcam.persistencia import diario
 from cupcam.persistencia.banco import (
     ESTADO_FALHOU,
     ESTADO_TRANSCREVENDO,
+    buscar_conteudo_da_sessao,
     buscar_engajamento_da_sessao,
     buscar_transcricao_da_sessao,
     get_connection,
+    listar_conteudos_da_turma,
     listar_modos_da_sessao,
 )
 
@@ -929,6 +932,105 @@ def montar_transcricao_da_sessao(sessao_id):
         "atencao_na_fala": cruzamento.formatar_para_prompt(
             cruzamento.cruzar_fala_e_atencao(sessao_id)
         ),
+    }
+
+
+def montar_continuidade_da_turma(turma_id, limite=20):
+    """Tela "Onde parei nesta turma?" (feature D): historico do conteudo dado.
+
+    Devolve SO' o que esta no banco. O paragrafo costurado pela IA e' juntado
+    pela rota, nao aqui: este modulo e' persistencia pura, e importar cupcam.ia
+    inverteria a dependencia entre as camadas (hoje ia -> persistencia).
+
+    `ultima_aula` sai repetida dentro de `aulas` de proposito. A tela destaca o
+    ponto de parada no topo e lista o historico embaixo; devolver o destaque
+    pronto evita o site ter que decidir qual item da lista e' "a ultima", que e'
+    exatamente o tipo de regra que nao pode viver em dois lugares.
+
+    Aulas sem conteudo registrado (fonte 'nenhuma', ou geradas sem topico,
+    resumo e ate_onde) NAO sao filtradas aqui: elas contam no historico que o
+    professor ve — "esta aula nao teve registro" e' informacao legitima. Quem
+    filtra pro prompt e' cupcam.ia.continuidade.aulas_uteis, e as duas visoes
+    sao diferentes de proposito.
+    """
+    turma = _buscar_turma(turma_id)
+    if turma is None:
+        return None
+
+    conteudos = listar_conteudos_da_turma(turma_id, limite=limite)
+
+    aulas = [
+        {
+            "sessao_id": item["sessao_id"],
+            "data": item["sessao_iniciada_em"],
+            "topicos": item["topicos"],
+            "resumo": item["resumo"],
+            "ate_onde": item["ate_onde"],
+            "fonte": item["fonte"],
+            "editado_em": item["editado_em"],
+        }
+        for item in conteudos
+    ]
+
+    return {
+        "turma": {"id": turma["id"], "nome": turma["nome"]},
+        "ultima_aula": aulas[0] if aulas else None,
+        "aulas": aulas,
+        "total": len(aulas),
+    }
+
+
+def montar_diario_da_sessao(sessao_id):
+    """Tela "Diario de classe" (feature I): conteudo + presenca, pronto pra copiar.
+
+    Junta o que a feature C registrou com a chamada que ja existia. Nao gera
+    nada novo — e' por isso que nao ha IA aqui: o conteudo ja foi gerado no
+    encerramento da aula, e reinterpreta-lo abriria espaco pro texto divergir do
+    que esta gravado.
+
+    Devolve os dados estruturados E o texto pronto. O texto e' o que o professor
+    copia; os campos servem pra tela mostrar a mesma informacao formatada do
+    jeito dela, sem ter que reanalisar a string.
+
+    PRIVACIDADE: este e' o unico artefato que nasce pra SAIR do app, e ele
+    carrega nome de aluno ausente — decisao explicita do usuario em 06/08/2026,
+    registrada no CLAUDE.md. Carrega presenca e conteudo, e nada alem disso:
+    nunca engajamento, nunca transcricao.
+    """
+    sessao = _buscar_sessao_com_turma(sessao_id)
+    if sessao is None:
+        return None
+
+    conteudo = buscar_conteudo_da_sessao(sessao_id)
+    chamada = buscar_chamada_da_sessao(sessao_id)
+
+    identificacao = {
+        "id": sessao["id"],
+        "turma": sessao["turma_nome"],
+        "materia": sessao["materia_nome"],
+        "iniciada_em": sessao["iniciada_em"],
+        "encerrada_em": sessao["encerrada_em"],
+    }
+
+    total = len(chamada)
+    presentes = sum(1 for aluno in chamada if aluno["presente"] == 1)
+    ausentes = [
+        {"ra": aluno["ra"], "nome": aluno["nome"]}
+        for aluno in chamada
+        if aluno["presente"] != 1
+    ]
+
+    return {
+        "sessao": identificacao,
+        "conteudo": conteudo,
+        "chamada": {
+            "total": total,
+            "presentes": presentes,
+            "ausentes": total - presentes,
+            "presenca_pct": round(100.0 * presentes / total, 1) if total else None,
+            "nomes_ausentes": ausentes,
+        },
+        "texto": diario.montar_texto_do_diario(identificacao, conteudo, chamada),
     }
 
 

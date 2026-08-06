@@ -1309,3 +1309,145 @@ def test_aluno_movido_para_outra_turma_sai_da_chamada(banco_temporario):
         conn.execute("UPDATE alunos SET turma_id = ? WHERE ra = ?", (outra_turma, "202601"))
 
     assert consultas.buscar_chamada_da_sessao(sessao_id) == []
+
+
+# --- montar_continuidade_da_turma (feature D) --------------------------------
+
+def _registrar_conteudo(sessao_id, topicos=("mitose",), resumo="Explicou as fases.",
+                        ate_onde="Parou na anáfase.", fonte="transcricao"):
+    """Registro de conteudo da aula, do jeito que a feature C grava."""
+    return banco.registrar_conteudo(
+        sessao_id,
+        topicos=list(topicos),
+        resumo=resumo,
+        ate_onde=ate_onde,
+        fonte=fonte,
+        modelo="gemini-teste",
+    )
+
+
+def test_continuidade_de_turma_inexistente_e_none(banco_temporario):
+    assert consultas.montar_continuidade_da_turma(9999) is None
+
+
+def test_continuidade_de_turma_sem_aula_vem_vazia(banco_temporario):
+    """Turma nova nao e' erro: a tela mostra "nenhuma aula registrada ainda"."""
+    turma_id = _criar_turma()
+
+    resultado = consultas.montar_continuidade_da_turma(turma_id)
+
+    assert resultado["turma"]["id"] == turma_id
+    assert resultado["aulas"] == []
+    assert resultado["ultima_aula"] is None
+    assert resultado["total"] == 0
+
+
+def test_continuidade_traz_a_mais_recente_como_ultima_aula(banco_temporario):
+    turma_id = _criar_turma()
+    antiga = _criar_sessao(turma_id, iniciada_em="2026-07-01 08:00:00")
+    recente = _criar_sessao(turma_id, iniciada_em="2026-07-20 08:00:00")
+    _registrar_conteudo(antiga, ate_onde="parou no comeco")
+    _registrar_conteudo(recente, ate_onde="parou no fim")
+
+    resultado = consultas.montar_continuidade_da_turma(turma_id)
+
+    assert resultado["total"] == 2
+    assert resultado["ultima_aula"]["ate_onde"] == "parou no fim"
+    assert resultado["ultima_aula"]["sessao_id"] == recente
+    # A ultima aparece repetida na lista de proposito (destaque + historico).
+    assert resultado["aulas"][0]["sessao_id"] == recente
+    assert resultado["aulas"][1]["sessao_id"] == antiga
+
+
+def test_continuidade_nao_filtra_aula_sem_material(banco_temporario):
+    """Quem filtra pro prompt e' ia.continuidade; a TELA mostra o historico todo.
+
+    "Esta aula nao teve registro" e' informacao legitima pro professor.
+    """
+    turma_id = _criar_turma()
+    sessao_boa = _criar_sessao(turma_id, iniciada_em="2026-07-20 08:00:00")
+    sessao_vazia = _criar_sessao(turma_id, iniciada_em="2026-07-21 08:00:00")
+    _registrar_conteudo(sessao_boa)
+    _registrar_conteudo(sessao_vazia, topicos=(), resumo="", ate_onde="", fonte="nenhuma")
+
+    resultado = consultas.montar_continuidade_da_turma(turma_id)
+
+    assert resultado["total"] == 2
+    assert resultado["ultima_aula"]["fonte"] == "nenhuma"
+
+
+def test_continuidade_nao_mistura_outra_turma(banco_temporario):
+    turma_id = _criar_turma()
+    outra = _criar_turma(nome="9B", sala_id="sala_9B")
+    minha = _criar_sessao(turma_id)
+    alheia = _criar_sessao(outra)
+    _registrar_conteudo(minha, ate_onde="minha aula")
+    _registrar_conteudo(alheia, ate_onde="aula da outra turma")
+
+    resultado = consultas.montar_continuidade_da_turma(turma_id)
+
+    assert resultado["total"] == 1
+    assert resultado["aulas"][0]["ate_onde"] == "minha aula"
+
+
+def test_continuidade_devolve_topicos_como_lista(banco_temporario):
+    """A coluna e' JSON no banco; quem consome nunca deve precisar saber disso."""
+    turma_id = _criar_turma()
+    sessao_id = _criar_sessao(turma_id)
+    _registrar_conteudo(sessao_id, topicos=("mitose", "meiose"))
+
+    resultado = consultas.montar_continuidade_da_turma(turma_id)
+
+    assert resultado["aulas"][0]["topicos"] == ["mitose", "meiose"]
+
+
+# --- montar_diario_da_sessao (feature I) -------------------------------------
+
+def test_diario_de_sessao_inexistente_e_none(banco_temporario):
+    assert consultas.montar_diario_da_sessao(9999) is None
+
+
+def test_diario_junta_conteudo_e_chamada(banco_temporario):
+    turma_id = _criar_turma()
+    _criar_aluno("202601", "Ana", turma_id)
+    _criar_aluno("202602", "Bruno", turma_id)
+    sessao_id = _criar_sessao(turma_id)
+    _marcar_chamada(sessao_id, "202601", presente=1)
+    _marcar_chamada(sessao_id, "202602", presente=0)
+    _registrar_conteudo(sessao_id)
+
+    resultado = consultas.montar_diario_da_sessao(sessao_id)
+
+    assert resultado["chamada"]["total"] == 2
+    assert resultado["chamada"]["presentes"] == 1
+    assert resultado["chamada"]["ausentes"] == 1
+    assert resultado["chamada"]["presenca_pct"] == 50.0
+    assert [a["nome"] for a in resultado["chamada"]["nomes_ausentes"]] == ["Bruno"]
+    assert resultado["conteudo"]["ate_onde"] == "Parou na anáfase."
+    assert "Bruno" in resultado["texto"]
+
+
+def test_diario_de_aula_sem_conteudo_ainda_sai(banco_temporario):
+    """A presenca sozinha ja e' o que a escola cobra todo dia."""
+    turma_id = _criar_turma()
+    _criar_aluno("202601", "Ana", turma_id)
+    sessao_id = _criar_sessao(turma_id)
+    _marcar_chamada(sessao_id, "202601", presente=1)
+
+    resultado = consultas.montar_diario_da_sessao(sessao_id)
+
+    assert resultado["conteudo"] is None
+    assert resultado["chamada"]["presentes"] == 1
+    assert "Não há registro do conteúdo desta aula." in resultado["texto"]
+
+
+def test_diario_de_turma_sem_aluno_nao_divide_por_zero(banco_temporario):
+    turma_id = _criar_turma()
+    sessao_id = _criar_sessao(turma_id)
+    _registrar_conteudo(sessao_id)
+
+    resultado = consultas.montar_diario_da_sessao(sessao_id)
+
+    assert resultado["chamada"]["total"] == 0
+    assert resultado["chamada"]["presenca_pct"] is None
+    assert "Nenhum aluno cadastrado nesta turma." in resultado["texto"]
