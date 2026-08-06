@@ -38,6 +38,7 @@ from cupcam.persistencia.banco import (
     buscar_engajamento_da_sessao,
     buscar_transcricao_da_sessao,
     get_connection,
+    listar_conteudos_da_turma,
     listar_modos_da_sessao,
 )
 
@@ -929,6 +930,51 @@ def montar_transcricao_da_sessao(sessao_id):
         "atencao_na_fala": cruzamento.formatar_para_prompt(
             cruzamento.cruzar_fala_e_atencao(sessao_id)
         ),
+    }
+
+
+def montar_continuidade_da_turma(turma_id, limite=20):
+    """Tela "Onde parei nesta turma?" (feature D): historico do conteudo dado.
+
+    Devolve SO' o que esta no banco. O paragrafo costurado pela IA e' juntado
+    pela rota, nao aqui: este modulo e' persistencia pura, e importar cupcam.ia
+    inverteria a dependencia entre as camadas (hoje ia -> persistencia).
+
+    `ultima_aula` sai repetida dentro de `aulas` de proposito. A tela destaca o
+    ponto de parada no topo e lista o historico embaixo; devolver o destaque
+    pronto evita o site ter que decidir qual item da lista e' "a ultima", que e'
+    exatamente o tipo de regra que nao pode viver em dois lugares.
+
+    Aulas sem conteudo registrado (fonte 'nenhuma', ou geradas sem topico,
+    resumo e ate_onde) NAO sao filtradas aqui: elas contam no historico que o
+    professor ve — "esta aula nao teve registro" e' informacao legitima. Quem
+    filtra pro prompt e' cupcam.ia.continuidade.aulas_uteis, e as duas visoes
+    sao diferentes de proposito.
+    """
+    turma = _buscar_turma(turma_id)
+    if turma is None:
+        return None
+
+    conteudos = listar_conteudos_da_turma(turma_id, limite=limite)
+
+    aulas = [
+        {
+            "sessao_id": item["sessao_id"],
+            "data": item["sessao_iniciada_em"],
+            "topicos": item["topicos"],
+            "resumo": item["resumo"],
+            "ate_onde": item["ate_onde"],
+            "fonte": item["fonte"],
+            "editado_em": item["editado_em"],
+        }
+        for item in conteudos
+    ]
+
+    return {
+        "turma": {"id": turma["id"], "nome": turma["nome"]},
+        "ultima_aula": aulas[0] if aulas else None,
+        "aulas": aulas,
+        "total": len(aulas),
     }
 
 
