@@ -1399,3 +1399,55 @@ def test_continuidade_devolve_topicos_como_lista(banco_temporario):
     resultado = consultas.montar_continuidade_da_turma(turma_id)
 
     assert resultado["aulas"][0]["topicos"] == ["mitose", "meiose"]
+
+
+# --- montar_diario_da_sessao (feature I) -------------------------------------
+
+def test_diario_de_sessao_inexistente_e_none(banco_temporario):
+    assert consultas.montar_diario_da_sessao(9999) is None
+
+
+def test_diario_junta_conteudo_e_chamada(banco_temporario):
+    turma_id = _criar_turma()
+    _criar_aluno("202601", "Ana", turma_id)
+    _criar_aluno("202602", "Bruno", turma_id)
+    sessao_id = _criar_sessao(turma_id)
+    _marcar_chamada(sessao_id, "202601", presente=1)
+    _marcar_chamada(sessao_id, "202602", presente=0)
+    _registrar_conteudo(sessao_id)
+
+    resultado = consultas.montar_diario_da_sessao(sessao_id)
+
+    assert resultado["chamada"]["total"] == 2
+    assert resultado["chamada"]["presentes"] == 1
+    assert resultado["chamada"]["ausentes"] == 1
+    assert resultado["chamada"]["presenca_pct"] == 50.0
+    assert [a["nome"] for a in resultado["chamada"]["nomes_ausentes"]] == ["Bruno"]
+    assert resultado["conteudo"]["ate_onde"] == "Parou na anáfase."
+    assert "Bruno" in resultado["texto"]
+
+
+def test_diario_de_aula_sem_conteudo_ainda_sai(banco_temporario):
+    """A presenca sozinha ja e' o que a escola cobra todo dia."""
+    turma_id = _criar_turma()
+    _criar_aluno("202601", "Ana", turma_id)
+    sessao_id = _criar_sessao(turma_id)
+    _marcar_chamada(sessao_id, "202601", presente=1)
+
+    resultado = consultas.montar_diario_da_sessao(sessao_id)
+
+    assert resultado["conteudo"] is None
+    assert resultado["chamada"]["presentes"] == 1
+    assert "Não há registro do conteúdo desta aula." in resultado["texto"]
+
+
+def test_diario_de_turma_sem_aluno_nao_divide_por_zero(banco_temporario):
+    turma_id = _criar_turma()
+    sessao_id = _criar_sessao(turma_id)
+    _registrar_conteudo(sessao_id)
+
+    resultado = consultas.montar_diario_da_sessao(sessao_id)
+
+    assert resultado["chamada"]["total"] == 0
+    assert resultado["chamada"]["presenca_pct"] is None
+    assert "Nenhum aluno cadastrado nesta turma." in resultado["texto"]

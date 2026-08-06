@@ -1295,6 +1295,23 @@ def conteudo_da_aula(sessao_id: int):
     return registro
 
 
+@app.get("/sessoes/{sessao_id}/diario")
+def diario_da_aula(sessao_id: int):
+    """Diario de classe da aula: conteudo + presenca, pronto pra copiar.
+
+    404 so' quando a sessao nao existe. Aula SEM conteudo registrado devolve 200
+    com o diario montado assim mesmo — a presenca sozinha ja e' o que a escola
+    cobra todo dia, e um diario sem conteudo e' melhor que nenhum.
+
+    Nao chama a IA: o conteudo ja foi gerado no encerramento da aula, e este
+    texto e' formatacao pura do que esta no banco.
+    """
+    resultado = consultas.montar_diario_da_sessao(sessao_id)
+    if resultado is None:
+        raise HTTPException(status_code=404, detail=f"sessao {sessao_id} nao encontrada")
+    return resultado
+
+
 @app.put("/sessoes/{sessao_id}/conteudo")
 def editar_conteudo_da_aula(sessao_id: int, corpo: ConteudoEditado):
     """Grava a correcao do professor.

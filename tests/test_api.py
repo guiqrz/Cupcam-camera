@@ -2648,3 +2648,51 @@ def test_continuidade_exige_chave_de_api(cliente):
     resposta = cliente.get(f"/turmas/{turma_id}/continuidade")
 
     assert resposta.status_code == 401
+
+
+# --- GET /sessoes/{id}/diario (feature I) ------------------------------------
+
+def test_diario_de_sessao_inexistente_da_404(cliente):
+    resposta = cliente.get("/sessoes/9999/diario", headers=HEADERS)
+
+    assert resposta.status_code == 404
+
+
+def test_diario_traz_texto_pronto_e_dados(cliente):
+    turma_id = _criar_turma()
+    _criar_aluno("202601", "Ana", turma_id)
+    _criar_aluno("202602", "Bruno", turma_id)
+    sessao_id = _criar_sessao(turma_id)
+    _marcar_chamada(sessao_id, "202601", presente=1)
+    _marcar_chamada(sessao_id, "202602", presente=0)
+    _conteudo_da_sessao(sessao_id)
+
+    resposta = cliente.get(f"/sessoes/{sessao_id}/diario", headers=HEADERS)
+
+    assert resposta.status_code == 200
+    corpo = resposta.json()
+    assert corpo["chamada"]["presentes"] == 1
+    assert [a["nome"] for a in corpo["chamada"]["nomes_ausentes"]] == ["Bruno"]
+    assert "Ausentes: Bruno." in corpo["texto"]
+
+
+def test_diario_de_aula_sem_conteudo_da_200(cliente):
+    """Aula sem registro NAO e' 404: a presenca sozinha ja vale o diario."""
+    turma_id = _criar_turma()
+    _criar_aluno("202601", "Ana", turma_id)
+    sessao_id = _criar_sessao(turma_id)
+    _marcar_chamada(sessao_id, "202601", presente=1)
+
+    resposta = cliente.get(f"/sessoes/{sessao_id}/diario", headers=HEADERS)
+
+    assert resposta.status_code == 200
+    assert resposta.json()["conteudo"] is None
+
+
+def test_diario_exige_chave_de_api(cliente):
+    turma_id = _criar_turma()
+    sessao_id = _criar_sessao(turma_id)
+
+    resposta = cliente.get(f"/sessoes/{sessao_id}/diario")
+
+    assert resposta.status_code == 401
