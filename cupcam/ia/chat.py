@@ -17,7 +17,6 @@ from cupcam.ia import preferencias
 from cupcam.ia.prompt import (
     montar_prompt_da_aula,
     montar_prompt_do_assistente,
-    montar_prompt_do_resumo,
 )
 
 # ID VERSIONADO de proposito. O plano original pedia "gemini-flash-lite-latest",
@@ -204,7 +203,7 @@ def responder_na_conversa(
     `arquivos` sao dicts {nome, tipo_mime, dados} ja lidos em memoria.
 
     E' o unico caminho com FERRAMENTAS ligadas: aqui o professor pede acoes
-    ("cadastre esses alunos"), enquanto responder()/resumir_aula() so' leem uma
+    ("cadastre esses alunos"), enquanto responder() so' le uma
     transcricao. Devolve tambem `acoes` — o que foi de fato executado no banco,
     pra a tela poder recarregar a lista de alunos.
     """
@@ -248,37 +247,6 @@ def responder_na_conversa(
     return {"resposta": texto, "modelo": modelo, "acoes": acoes}
 
 
-def resumir_aula(transcricao, turma=None, materia=None, data=None, enviar=None):
-    """Resumo da aula pro botao do relatorio.
-
-    Usa o modelo escolhido pelo professor (lido AGORA, nao na inicializacao),
-    igual a `responder_na_conversa` — trocar o modelo na tela vale aqui tambem.
-
-    Transcricao vazia levanta ErroDeChat em vez de chamar o modelo: sem texto
-    ele inventaria uma aula inteira, que e' o pior resultado possivel num
-    resumo que o professor vai ler como registro do que aconteceu.
-    """
-    if not chave_configurada():
-        raise ErroDeChat(
-            "assistente não configurado: defina GEMINI_API_KEY no .env para gerar o resumo"
-        )
-    if not (transcricao or "").strip():
-        raise ErroDeChat("esta aula está sem transcrição para resumir")
-
-    enviar = enviar or _enviar_ao_gemini
-    modelo = preferencias.ler_modelo()
-    prompt = montar_prompt_do_resumo(
-        transcricao, turma=turma, materia=materia, data=data
-    )
-
-    try:
-        texto = enviar(prompt, modelo, os.environ[_VARIAVEL_DA_CHAVE].strip())
-    except Exception as erro:
-        raise ErroDeChat(f"falha ao gerar o resumo: {erro}") from erro
-
-    return {"resumo": texto, "modelo": modelo}
-
-
 def enviar_imagem(prompt, imagem, tipo_mime, modelo=None, enviar=None):
     """Manda UMA imagem com um prompt e devolve o texto da resposta.
 
@@ -287,7 +255,7 @@ def enviar_imagem(prompt, imagem, tipo_mime, modelo=None, enviar=None):
     ferramentas. Reusa `_enviar_ao_gemini`, que ja sabe mandar bytes inline —
     e' a mesma costura pela qual o cadastro por voz manda a foto do aluno.
 
-    `enviar` injetavel pelo mesmo motivo de resumir_aula: deixa o teste rodar
+    `enviar` injetavel pelo mesmo motivo de responder_na_conversa: deixa o teste rodar
     sem rede. Lembrando que duble NAO valida contrato de API — esta funcao
     precisa ser exercitada contra o Gemini real antes de ser dada por pronta.
     """

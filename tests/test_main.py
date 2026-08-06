@@ -1773,3 +1773,44 @@ def test_quadro_ilegivel_nao_grava_linha_no_banco(monkeypatch, relogio):
     m.main()
 
     assert ctx["lousas"] == []
+
+
+# --- registro de conteudo (feature C) ----------------------------------------
+
+
+def test_parar_audio_seguro_avisa_que_disparou(monkeypatch):
+    """O retorno True e' o que diz ao finally que o registro de conteudo ja tem
+    dono — sem ele, o main gravaria um registro vazio por cima do bom."""
+    class GravadorFalso:
+        def parar(self):
+            return "sessao-7-1.wav"
+
+    disparos = []
+    monkeypatch.setattr(
+        m, "disparar_pos_sessao", lambda sessao_id, caminho: disparos.append(caminho)
+    )
+
+    disparou = m._parar_audio_seguro(GravadorFalso(), 7)
+
+    assert disparou is True
+    assert disparos == ["sessao-7-1.wav"]
+
+
+def test_parar_audio_seguro_sem_gravador_devolve_false():
+    assert m._parar_audio_seguro(None, 7) is False
+
+
+def test_parar_audio_seguro_sem_arquivo_devolve_false():
+    class GravadorVazio:
+        def parar(self):
+            return None
+
+    assert m._parar_audio_seguro(GravadorVazio(), 7) is False
+
+
+def test_parar_audio_seguro_com_gravador_quebrado_devolve_false():
+    class GravadorQuebrado:
+        def parar(self):
+            raise RuntimeError("dispositivo sumiu")
+
+    assert m._parar_audio_seguro(GravadorQuebrado(), 7) is False

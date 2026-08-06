@@ -301,18 +301,27 @@ def _gravador_de_audio_seguro(sessao_id):
 
 
 def _parar_audio_seguro(gravador, sessao_id):
-    """Fecha o WAV e dispara a transcricao. Tolera gravador None ou quebrado."""
+    """Fecha o WAV e dispara a transcricao. Tolera gravador None ou quebrado.
+
+    Devolve True quando o pos-sessao foi disparado — e' o que diz ao `finally`
+    que o registro de conteudo (feature C) ja tem dono e ele nao deve gravar um
+    vazio por cima. Sem esse retorno, a unica pista seria `gravador_audio is
+    None`, que tambem e' verdade quando o audio parou no MEIO da aula (troca de
+    modo), e ai' o registro bom seria sobrescrito.
+    """
     if gravador is None:
-        return
+        return False
     try:
         caminho = gravador.parar()
     except Exception as erro:
         logging.getLogger("cupcam").warning(
             f"[audio] falha ao encerrar a gravacao: {erro!r}"
         )
-        return
+        return False
     if caminho is not None:
         disparar_pos_sessao(sessao_id, caminho)
+        return True
+    return False
 
 
 def limpar_estado_camera():
@@ -380,6 +389,10 @@ def main():
     # abertura da camera (antes da atribuicao la' dentro) viraria UnboundLocalError
     # — mascarando o erro real do encerramento.
     gravador_audio = None
+    # Marca se o pos-sessao chegou a ser disparado nesta aula. Acumulado, e nao
+    # lido do gravador no fim, porque o audio pode parar no MEIO da aula (troca
+    # de modo) — ver _parar_audio_seguro.
+    audio_foi_transcrito = False
     # Escolha de microfone em vigor. Nasce da MESMA condicao que a guarda
     # _gravador_de_audio_seguro usa pra decidir criar o gravador — as duas
     # precisam concordar, senao o loop desfaz no primeiro ciclo o que a guarda
@@ -710,7 +723,8 @@ def main():
                     if audio_em_vigor and gravador_audio is None and sessao_id is not None:
                         gravador_audio = _gravador_de_audio_seguro(sessao_id)
                     elif not audio_em_vigor and gravador_audio is not None:
-                        _parar_audio_seguro(gravador_audio, sessao_id)
+                        if _parar_audio_seguro(gravador_audio, sessao_id):
+                            audio_foi_transcrito = True
                         gravador_audio = None
 
                     # Estado ao vivo pro site ler via API (Task 5) — reusa os
@@ -788,10 +802,25 @@ def main():
         # processo separado. Fora do `if sessao_id` porque o gravador so' existe
         # quando ha sessao — e uma falha aqui nao pode impedir o encerramento
         # limpo da camera logo abaixo (a propria funcao ja engole excecao).
-        _parar_audio_seguro(gravador_audio, sessao_id)
+        if _parar_audio_seguro(gravador_audio, sessao_id):
+            audio_foi_transcrito = True
 
         if sessao_id is not None:
             encerrar_sessao(sessao_id)
+            # Registro do conteudo (feature C) SO' quando nao houve audio: com
+            # audio, quem registra e' o pos-sessao, depois de a transcricao
+            # ficar pronta — la' ele tem a fala, aqui so' teria o quadro.
+            # Gravar aqui tambem produziria um registro pobre que o pos-sessao
+            # depois nao substituiria.
+            if not audio_foi_transcrito:
+                try:
+                    from cupcam.ia.registro_aula import registrar_conteudo_da_sessao
+
+                    registrar_conteudo_da_sessao(sessao_id)
+                except Exception as erro:
+                    logger.warning(
+                        f"[conteudo] falha ao registrar a sessao {sessao_id}: {erro!r}"
+                    )
             # Insights (Fase 8) leem encerrada_em, entao rodam DEPOIS de encerrar.
             # Ficam num try/except proprio: se a geracao falhar, ainda precisamos
             # liberar camera/extrator/MQTT logo abaixo — um insight quebrado nunca

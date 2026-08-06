@@ -2216,72 +2216,6 @@ def test_rotas_de_ia_exigem_chave(cliente):
     assert cliente.get("/ia/conversas").status_code in (401, 403)
 
 
-def test_resumo_devolve_o_texto_do_modelo(cliente, monkeypatch):
-    """Caminho feliz do botao "Resumir aula" do relatorio."""
-    from cupcam.persistencia import banco
-
-    monkeypatch.setenv("GEMINI_API_KEY", "chave-de-teste")
-    monkeypatch.setattr(
-        "cupcam.web.api.chat_ia.resumir_aula",
-        lambda *args, **kwargs: {
-            "resumo": "Conteúdo dado — mitose.",
-            "modelo": "gemini-3.5-flash-lite",
-        },
-    )
-    turma_id = _criar_turma()
-    sessao_id = _criar_sessao(turma_id)
-    banco.gravar_transcricao(sessao_id, "aula sobre mitose", "parakeet", 42, [])
-
-    resposta = cliente.post(f"/sessoes/{sessao_id}/resumo", headers=HEADERS)
-
-    assert resposta.status_code == 200
-    assert resposta.json()["resumo"] == "Conteúdo dado — mitose."
-
-
-def test_resumo_sem_transcricao_da_404(cliente, monkeypatch):
-    """Aula que nao gravou audio. Caso NORMAL — a tela nem mostra o botao."""
-    monkeypatch.setenv("GEMINI_API_KEY", "chave-de-teste")
-    turma_id = _criar_turma()
-    sessao_id = _criar_sessao(turma_id)
-
-    resposta = cliente.post(f"/sessoes/{sessao_id}/resumo", headers=HEADERS)
-
-    assert resposta.status_code == 404
-
-
-def test_resumo_com_transcricao_em_andamento_da_409(cliente, monkeypatch):
-    """409 e nao 404: a transcricao EXISTE, so' nao terminou.
-
-    Sao mensagens diferentes pro professor — "esta aula nao tem audio" versus
-    "tente daqui a pouco".
-    """
-    from cupcam.persistencia import banco
-
-    monkeypatch.setenv("GEMINI_API_KEY", "chave-de-teste")
-    turma_id = _criar_turma()
-    sessao_id = _criar_sessao(turma_id)
-    # Linha criada mas nao concluida: e' o estado "transcrevendo".
-    banco.iniciar_transcricao(sessao_id, duracao_seg=60)
-
-    resposta = cliente.post(f"/sessoes/{sessao_id}/resumo", headers=HEADERS)
-
-    assert resposta.status_code == 409
-
-
-def test_resumo_sem_chave_da_503(cliente, monkeypatch):
-    """Capacidade nao configurada, nao bug: o resto do app funciona."""
-    from cupcam.persistencia import banco
-
-    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
-    turma_id = _criar_turma()
-    sessao_id = _criar_sessao(turma_id)
-    banco.gravar_transcricao(sessao_id, "aula sobre mitose", "parakeet", 42, [])
-
-    resposta = cliente.post(f"/sessoes/{sessao_id}/resumo", headers=HEADERS)
-
-    assert resposta.status_code == 503
-
-
 # --- modo Lousa ---------------------------------------------------------------
 
 
@@ -2499,3 +2433,125 @@ def test_rotas_da_lousa_exigem_a_chave(cliente):
     assert cliente.post("/camera/lousa/capturar").status_code == 401
     assert cliente.get(f"/sessoes/{sessao_id}/lousas").status_code == 401
     assert cliente.get(f"/sessoes/{sessao_id}/lousas/1/imagem").status_code == 401
+
+
+# --- conteudo da aula (feature C) --------------------------------------------
+
+
+def _sessao_com_conteudo(topicos=None, resumo="resumo da aula", ate_onde="anafase"):
+    turma_id = _criar_turma()
+    with banco.get_connection() as conn:
+        sessao_id = conn.execute(
+            "INSERT INTO sessoes (turma_id, iniciada_em) "
+            "VALUES (?, datetime('now', 'localtime'))",
+            (turma_id,),
+        ).lastrowid
+    banco.registrar_conteudo(
+        sessao_id,
+        topicos if topicos is not None else ["mitose"],
+        resumo,
+        ate_onde,
+        banco.FONTE_TRANSCRICAO,
+        "gemini-2.5-flash",
+    )
+    return sessao_id
+
+
+def test_get_conteudo_devolve_o_registro(cliente):
+    sessao_id = _sessao_com_conteudo()
+
+    resposta = cliente.get(f"/sessoes/{sessao_id}/conteudo", headers=HEADERS)
+
+    assert resposta.status_code == 200
+    corpo = resposta.json()
+    assert corpo["topicos"] == ["mitose"]
+    assert corpo["resumo"] == "resumo da aula"
+    assert corpo["ate_onde"] == "anafase"
+    assert corpo["fonte"] == "transcricao"
+    assert corpo["editado_em"] is None
+
+
+def test_get_conteudo_404_sem_registro(cliente):
+    turma_id = _criar_turma()
+    with banco.get_connection() as conn:
+        sessao_id = conn.execute(
+            "INSERT INTO sessoes (turma_id, iniciada_em) "
+            "VALUES (?, datetime('now', 'localtime'))",
+            (turma_id,),
+        ).lastrowid
+
+    resposta = cliente.get(f"/sessoes/{sessao_id}/conteudo", headers=HEADERS)
+
+    assert resposta.status_code == 404
+
+
+def test_put_conteudo_grava_a_correcao(cliente):
+    sessao_id = _sessao_com_conteudo()
+
+    resposta = cliente.put(
+        f"/sessoes/{sessao_id}/conteudo",
+        headers=HEADERS,
+        json={
+            "topicos": ["mitose", "meiose"],
+            "resumo": "corrigido pelo professor",
+            "ate_onde": "telofase",
+        },
+    )
+
+    assert resposta.status_code == 200
+    guardado = banco.buscar_conteudo_da_sessao(sessao_id)
+    assert guardado["resumo"] == "corrigido pelo professor"
+    assert guardado["topicos"] == ["mitose", "meiose"]
+    assert guardado["editado_em"] is not None
+
+
+def test_put_conteudo_404_sem_registro(cliente):
+    resposta = cliente.put(
+        "/sessoes/9999/conteudo",
+        headers=HEADERS,
+        json={"topicos": [], "resumo": "x", "ate_onde": ""},
+    )
+
+    assert resposta.status_code == 404
+
+
+def test_put_conteudo_rejeita_topicos_que_nao_sao_lista(cliente):
+    sessao_id = _sessao_com_conteudo()
+
+    resposta = cliente.put(
+        f"/sessoes/{sessao_id}/conteudo",
+        headers=HEADERS,
+        json={"topicos": "mitose", "resumo": "x", "ate_onde": ""},
+    )
+
+    assert resposta.status_code == 422
+
+
+def test_put_conteudo_rejeita_texto_absurdamente_longo(cliente):
+    sessao_id = _sessao_com_conteudo()
+
+    resposta = cliente.put(
+        f"/sessoes/{sessao_id}/conteudo",
+        headers=HEADERS,
+        json={"topicos": [], "resumo": "a" * 50_000, "ate_onde": ""},
+    )
+
+    assert resposta.status_code == 422
+
+
+def test_put_conteudo_rejeita_lista_de_topicos_gigante(cliente):
+    sessao_id = _sessao_com_conteudo()
+
+    resposta = cliente.put(
+        f"/sessoes/{sessao_id}/conteudo",
+        headers=HEADERS,
+        json={"topicos": [f"t{n}" for n in range(200)], "resumo": "x", "ate_onde": ""},
+    )
+
+    assert resposta.status_code == 422
+
+
+def test_conteudo_exige_chave_de_api(cliente):
+    sessao_id = _sessao_com_conteudo()
+
+    assert cliente.get(f"/sessoes/{sessao_id}/conteudo").status_code == 401

@@ -875,3 +875,265 @@ def test_apagar_lousas_expiradas(banco_temporario):
 
 def test_buscar_lousa_inexistente_devolve_none(banco_temporario):
     assert banco.buscar_lousa(9999) is None
+
+
+# --- conteudos_aula (feature C) ----------------------------------------------
+
+
+def _criar_sessao_simples(turma_id):
+    """Sessao minima pros testes de conteudo. Nao usa iniciar_sessao pra nao
+    depender de alunos cadastrados."""
+    with banco.get_connection() as conn:
+        cursor = conn.execute(
+            "INSERT INTO sessoes (turma_id, iniciada_em) "
+            "VALUES (?, datetime('now', 'localtime'))",
+            (turma_id,),
+        )
+        return cursor.lastrowid
+
+
+def test_registrar_conteudo_grava_e_devolve_id(banco_temporario):
+    with banco.get_connection() as conn:
+        turma_id = conn.execute(
+            "INSERT INTO turmas (nome, sala_id) VALUES ('3A', 'sala_1')"
+        ).lastrowid
+    sessao_id = _criar_sessao_simples(turma_id)
+
+    conteudo_id = banco.registrar_conteudo(
+        sessao_id,
+        topicos=["mitose", "fases da divisao celular"],
+        resumo="Explicou as 4 fases da mitose.",
+        ate_onde="Parou na anafase.",
+        fonte="transcricao",
+        modelo="gemini-2.5-flash",
+    )
+
+    assert conteudo_id is not None
+    guardado = banco.buscar_conteudo_da_sessao(sessao_id)
+    assert guardado["topicos"] == ["mitose", "fases da divisao celular"]
+    assert guardado["resumo"] == "Explicou as 4 fases da mitose."
+    assert guardado["ate_onde"] == "Parou na anafase."
+    assert guardado["fonte"] == "transcricao"
+    assert guardado["modelo"] == "gemini-2.5-flash"
+    assert guardado["editado_em"] is None
+
+
+def test_buscar_conteudo_devolve_none_quando_nao_existe(banco_temporario):
+    assert banco.buscar_conteudo_da_sessao(9999) is None
+
+
+def test_registrar_conteudo_nao_duplica(banco_temporario):
+    """Segunda chamada pra mesma sessao devolve None e nao cria linha nova.
+
+    pos_sessao e main podem em tese disparar pra mesma sessao; a protecao mora
+    aqui, e nao na ordem em que eles chamam.
+    """
+    with banco.get_connection() as conn:
+        turma_id = conn.execute(
+            "INSERT INTO turmas (nome, sala_id) VALUES ('3A', 'sala_1')"
+        ).lastrowid
+    sessao_id = _criar_sessao_simples(turma_id)
+
+    primeiro = banco.registrar_conteudo(
+        sessao_id, ["mitose"], "resumo bom", "anafase", "transcricao"
+    )
+    segundo = banco.registrar_conteudo(
+        sessao_id, [], "", "", "nenhuma"
+    )
+
+    assert primeiro is not None
+    assert segundo is None
+    guardado = banco.buscar_conteudo_da_sessao(sessao_id)
+    assert guardado["resumo"] == "resumo bom"
+
+
+def test_conteudo_aceita_aula_sem_fonte(banco_temporario):
+    """Aula sem audio e sem lousa: a linha existe, vazia, com fonte 'nenhuma'."""
+    with banco.get_connection() as conn:
+        turma_id = conn.execute(
+            "INSERT INTO turmas (nome, sala_id) VALUES ('3A', 'sala_1')"
+        ).lastrowid
+    sessao_id = _criar_sessao_simples(turma_id)
+
+    banco.registrar_conteudo(sessao_id, [], "", "", "nenhuma")
+
+    guardado = banco.buscar_conteudo_da_sessao(sessao_id)
+    assert guardado["topicos"] == []
+    assert guardado["resumo"] == ""
+    assert guardado["fonte"] == "nenhuma"
+    assert guardado["modelo"] is None
+
+
+def test_indice_unico_impede_duas_linhas_pra_mesma_sessao(banco_temporario):
+    """Prova que a garantia de uma linha por sessao mora no BANCO, e nao so'
+    na checagem em Python de registrar_conteudo.
+
+    Cenario real: `pos_sessao` roda em processo SEPARADO (subprocess.Popen em
+    main.py) e pode chamar registrar_conteudo no mesmo instante que o
+    `finally` do main -- os dois passariam pelo SELECT antes de qualquer
+    INSERT commitar. Este teste contorna o SELECT de proposito, com um INSERT
+    direto, pra provar que o indice unico rejeita a segunda linha mesmo sem a
+    checagem do Python no meio. Se alguem remover
+    `idx_conteudos_aula_sessao` do SCHEMA, este teste falha.
+    """
+    with banco.get_connection() as conn:
+        turma_id = conn.execute(
+            "INSERT INTO turmas (nome, sala_id) VALUES ('3A', 'sala_1')"
+        ).lastrowid
+    sessao_id = _criar_sessao_simples(turma_id)
+    banco.registrar_conteudo(sessao_id, ["mitose"], "resumo bom", "anafase", "transcricao")
+
+    with pytest.raises(sqlite3.IntegrityError):
+        with banco.get_connection() as conn:
+            conn.execute(
+                "INSERT INTO conteudos_aula "
+                "(sessao_id, topicos_json, resumo, ate_onde, fonte, gerado_em) "
+                "VALUES (?, '[]', 'outra linha', '', 'transcricao', "
+                "        datetime('now', 'localtime'))",
+                (sessao_id,),
+            )
+
+    linhas = None
+    with banco.get_connection() as conn:
+        linhas = conn.execute(
+            "SELECT COUNT(*) FROM conteudos_aula WHERE sessao_id = ?", (sessao_id,)
+        ).fetchone()[0]
+    assert linhas == 1
+
+
+def test_editar_conteudo_carimba_editado_em(banco_temporario):
+    with banco.get_connection() as conn:
+        turma_id = conn.execute(
+            "INSERT INTO turmas (nome, sala_id) VALUES ('3A', 'sala_1')"
+        ).lastrowid
+    sessao_id = _criar_sessao_simples(turma_id)
+    banco.registrar_conteudo(
+        sessao_id, ["mitose"], "resumo da IA", "anafase", "transcricao"
+    )
+
+    editou = banco.editar_conteudo(
+        sessao_id,
+        topicos=["mitose", "meiose"],
+        resumo="resumo corrigido pelo professor",
+        ate_onde="telofase",
+    )
+
+    assert editou is True
+    guardado = banco.buscar_conteudo_da_sessao(sessao_id)
+    assert guardado["resumo"] == "resumo corrigido pelo professor"
+    assert guardado["topicos"] == ["mitose", "meiose"]
+    assert guardado["ate_onde"] == "telofase"
+    assert guardado["editado_em"] is not None
+
+
+def test_editar_conteudo_devolve_false_sem_registro(banco_temporario):
+    assert banco.editar_conteudo(9999, [], "", "") is False
+
+
+def test_registrar_nao_sobrescreve_o_que_o_professor_editou(banco_temporario):
+    """A correcao do professor sobrevive a uma geracao automatica posterior.
+
+    Cenario real: ele corrige o registro, a transcricao e' reprocessada, e o
+    pos-sessao dispara de novo. Sem esta trava, o trabalho manual dele sumiria
+    sem aviso.
+    """
+    with banco.get_connection() as conn:
+        turma_id = conn.execute(
+            "INSERT INTO turmas (nome, sala_id) VALUES ('3A', 'sala_1')"
+        ).lastrowid
+    sessao_id = _criar_sessao_simples(turma_id)
+    banco.registrar_conteudo(sessao_id, ["mitose"], "da IA", "anafase", "transcricao")
+    banco.editar_conteudo(sessao_id, ["mitose"], "do professor", "telofase")
+
+    banco.registrar_conteudo(sessao_id, ["outra coisa"], "da IA de novo", "", "transcricao")
+
+    guardado = banco.buscar_conteudo_da_sessao(sessao_id)
+    assert guardado["resumo"] == "do professor"
+
+
+def test_registrar_conteudo_atualiza_quando_nao_editado_e_fonte_real(banco_temporario):
+    """Caminho 4: registro NAO editado + fonte real nova -> substitui, e a
+    funcao devolve o id existente (nao None).
+
+    Diferente de test_registrar_conteudo_nao_duplica (fonte 'nenhuma' na
+    segunda chamada, que NUNCA substitui): aqui a segunda chamada traz uma
+    transcricao de verdade, e o cenario e' "a transcricao foi reprocessada e
+    saiu um registro melhor" -- tem que vencer.
+    """
+    with banco.get_connection() as conn:
+        turma_id = conn.execute(
+            "INSERT INTO turmas (nome, sala_id) VALUES ('3A', 'sala_1')"
+        ).lastrowid
+    sessao_id = _criar_sessao_simples(turma_id)
+
+    primeiro = banco.registrar_conteudo(
+        sessao_id, ["mitose"], "resumo velho", "anafase", "transcricao"
+    )
+    segundo = banco.registrar_conteudo(
+        sessao_id, ["mitose", "meiose"], "resumo novo", "telofase", "transcricao"
+    )
+
+    assert primeiro is not None
+    assert segundo is not None
+    assert segundo == primeiro
+    guardado = banco.buscar_conteudo_da_sessao(sessao_id)
+    assert guardado["resumo"] == "resumo novo"
+    assert guardado["topicos"] == ["mitose", "meiose"]
+    assert guardado["ate_onde"] == "telofase"
+
+
+def test_listar_conteudos_da_turma_vem_do_mais_recente(banco_temporario):
+    with banco.get_connection() as conn:
+        turma_id = conn.execute(
+            "INSERT INTO turmas (nome, sala_id) VALUES ('3A', 'sala_1')"
+        ).lastrowid
+        outra_turma = conn.execute(
+            "INSERT INTO turmas (nome, sala_id) VALUES ('3B', 'sala_2')"
+        ).lastrowid
+
+    primeira = _criar_sessao_simples(turma_id)
+    segunda = _criar_sessao_simples(turma_id)
+    de_outra = _criar_sessao_simples(outra_turma)
+
+    banco.registrar_conteudo(primeira, ["aula 1"], "primeira", "", "transcricao")
+    banco.registrar_conteudo(segunda, ["aula 2"], "segunda", "", "transcricao")
+    banco.registrar_conteudo(de_outra, ["outra"], "de outra turma", "", "transcricao")
+
+    resultado = banco.listar_conteudos_da_turma(turma_id)
+
+    assert [c["resumo"] for c in resultado] == ["segunda", "primeira"]
+    assert all(c["sessao_iniciada_em"] is not None for c in resultado)
+
+
+def test_listar_conteudos_respeita_o_limite(banco_temporario):
+    with banco.get_connection() as conn:
+        turma_id = conn.execute(
+            "INSERT INTO turmas (nome, sala_id) VALUES ('3A', 'sala_1')"
+        ).lastrowid
+    for numero in range(5):
+        sessao_id = _criar_sessao_simples(turma_id)
+        banco.registrar_conteudo(sessao_id, [], f"aula {numero}", "", "transcricao")
+
+    assert len(banco.listar_conteudos_da_turma(turma_id, limite=2)) == 2
+
+
+def test_conteudo_sobrevive_a_transcricao_apagada(banco_temporario):
+    """O registro NAO expira junto com a transcricao que o originou.
+
+    E' a razao de a tabela nao ter `expira_em`: sem isto, D e I ficariam cegas
+    dois meses depois de cada aula.
+    """
+    with banco.get_connection() as conn:
+        turma_id = conn.execute(
+            "INSERT INTO turmas (nome, sala_id) VALUES ('3A', 'sala_1')"
+        ).lastrowid
+    sessao_id = _criar_sessao_simples(turma_id)
+    banco.gravar_transcricao(
+        sessao_id, "texto da aula", "parakeet", 100, [], dias_retencao=-1
+    )
+    banco.registrar_conteudo(sessao_id, ["mitose"], "resumo", "", "transcricao")
+
+    banco.apagar_transcricoes_expiradas()
+
+    assert banco.buscar_transcricao_da_sessao(sessao_id) is None
+    assert banco.buscar_conteudo_da_sessao(sessao_id)["resumo"] == "resumo"

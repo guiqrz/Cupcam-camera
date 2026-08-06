@@ -1229,40 +1229,52 @@ def trocar_modelo_da_ia(corpo: TrocaDeModelo):
     return {"modelo": corpo.modelo}
 
 
-@app.post("/sessoes/{sessao_id}/resumo")
-def resumir_a_aula(sessao_id: int):
-    """Resumo da aula, gerado na hora pro botao do relatorio.
+# Limites da edicao manual. Mesmos valores de cupcam/ia/conteudo.py: entrada do
+# professor tambem e' entrada, e o registro NAO expira — um campo gigante ficaria
+# no banco pra sempre e a tela o renderiza inteiro.
+LIMITE_DE_TEXTO_DO_CONTEUDO = 20_000
+LIMITE_DE_TOPICOS = 30
 
-    SOB DEMANDA, nao gravado: o professor clica quando quer. Resumir toda aula
-    no encerramento gastaria chamada ao modelo em aula que ninguem vai abrir —
-    e a maioria nao e' aberta duas vezes.
 
-    404 sem transcricao (a aula nao gravou audio, caso normal); 409 quando a
-    transcricao existe mas ainda nao esta pronta — sao coisas diferentes pra
-    tela, e so' a segunda pede "tente daqui a pouco".
+class ConteudoEditado(BaseModel):
+    """Corpo do PUT do conteudo da aula."""
+
+    topicos: list[str] = Field(default_factory=list, max_length=LIMITE_DE_TOPICOS)
+    resumo: str = Field(default="", max_length=LIMITE_DE_TEXTO_DO_CONTEUDO)
+    ate_onde: str = Field(default="", max_length=LIMITE_DE_TEXTO_DO_CONTEUDO)
+
+
+@app.get("/sessoes/{sessao_id}/conteudo")
+def conteudo_da_aula(sessao_id: int):
+    """O que foi ensinado nesta aula: topicos, resumo e ate onde a aula foi.
+
+    404 quando ainda nao ha registro — inclui a sessao que nao existe e a aula
+    cujo pos-sessao ainda nao rodou. A tela trata os dois igual: nao ha o que
+    mostrar.
     """
-    aula = consultas.montar_transcricao_da_sessao(sessao_id)
-    if aula is None:
+    registro = banco.buscar_conteudo_da_sessao(sessao_id)
+    if registro is None:
         raise HTTPException(
-            status_code=404, detail=f"sessao {sessao_id} nao tem transcricao"
+            status_code=404, detail=f"sessao {sessao_id} ainda nao tem conteudo registrado"
         )
-    if aula.get("estado") != "pronta":
+    return registro
+
+
+@app.put("/sessoes/{sessao_id}/conteudo")
+def editar_conteudo_da_aula(sessao_id: int, corpo: ConteudoEditado):
+    """Grava a correcao do professor.
+
+    Carimba `editado_em`, que impede a geracao automatica de sobrescrever esta
+    versao depois (ver banco.registrar_conteudo).
+    """
+    editou = banco.editar_conteudo(
+        sessao_id,
+        topicos=corpo.topicos,
+        resumo=corpo.resumo,
+        ate_onde=corpo.ate_onde,
+    )
+    if not editou:
         raise HTTPException(
-            status_code=409,
-            detail="a transcrição desta aula ainda não está pronta",
+            status_code=404, detail=f"sessao {sessao_id} ainda nao tem conteudo registrado"
         )
-
-    try:
-        resultado = chat_ia.resumir_aula(
-            aula["texto"],
-            turma=aula.get("turma"),
-            materia=aula.get("materia"),
-            data=aula.get("data"),
-        )
-    except chat_ia.ErroDeChat as erro:
-        # 503 sem chave (capacidade nao configurada, nao bug); 502 quando o
-        # modelo falhou de fato. A tela distingue os dois.
-        status = 503 if not chat_ia.chave_configurada() else 502
-        raise HTTPException(status_code=status, detail=str(erro)) from erro
-
-    return resultado
+    return banco.buscar_conteudo_da_sessao(sessao_id)
