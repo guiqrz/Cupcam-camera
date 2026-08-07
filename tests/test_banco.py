@@ -1137,3 +1137,40 @@ def test_conteudo_sobrevive_a_transcricao_apagada(banco_temporario):
 
     assert banco.buscar_transcricao_da_sessao(sessao_id) is None
     assert banco.buscar_conteudo_da_sessao(sessao_id)["resumo"] == "resumo"
+
+
+def test_listar_conteudos_da_turma_traz_a_materia_da_aula(banco_temporario):
+    """A materia vem de sessoes.aula_id -> aulas.materia_id, nao do registro."""
+    turma_id = gestao_turmas.cadastrar_turma("8A", "sala-1")
+    materia_id = gestao_materias.cadastrar_materia("Matematica")
+    dia_semana, hora_inicio, hora_fim = _janela_de_hoje_em_volta_de_agora()
+    aula_id = gestao_aulas.cadastrar_aula(turma_id, dia_semana, hora_inicio, hora_fim, materia_id=materia_id)
+    sessao_id = banco.iniciar_sessao(turma_id, aula_id=aula_id)
+    banco.registrar_conteudo(
+        sessao_id, topicos=["Funcao quadratica"], resumo="Vertice da parabola.",
+        ate_onde="Parou no calculo do vertice.", fonte="transcricao",
+        modelo="gemini-3.5-flash-lite",
+    )
+
+    conteudos = banco.listar_conteudos_da_turma(turma_id)
+
+    assert len(conteudos) == 1
+    assert conteudos[0]["materia"] == "Matematica"
+
+
+def test_listar_conteudos_da_turma_materia_none_quando_sessao_sem_aula(banco_temporario):
+    """Sessao sem aula_id (camera ligada fora da grade) nao tem materia.
+
+    None em vez de string vazia: quem le precisa distinguir 'nao ha materia'
+    de 'a materia se chama vazio'.
+    """
+    turma_id = gestao_turmas.cadastrar_turma("8B", "sala-2")
+    sessao_id = banco.iniciar_sessao(turma_id)
+    banco.registrar_conteudo(
+        sessao_id, topicos=["Revisao"], resumo="Revisao geral.",
+        ate_onde="", fonte="lousa", modelo="gemini-3.5-flash-lite",
+    )
+
+    conteudos = banco.listar_conteudos_da_turma(turma_id)
+
+    assert conteudos[0]["materia"] is None

@@ -1283,14 +1283,20 @@ def listar_conteudos_da_turma(turma_id, limite=20):
 
     Traz `sessao_iniciada_em` no join porque "quando foi essa aula" e' a
     primeira coisa que quem le precisa saber, e vem da sessao, nao do registro.
+    Traz tambem a `materia` (nome da materia), que vem de sessoes.aula_id ->
+    aulas.materia_id -> materias.nome; a chave e' None se a sessao nao tem
+    aula associada (camera ligada fora da grade).
     """
     with get_connection() as conn:
         linhas = conn.execute(
             "SELECT c.id, c.sessao_id, c.topicos_json, c.resumo, c.ate_onde, "
             "       c.fonte, c.modelo, c.gerado_em, c.editado_em, "
-            "       s.iniciada_em AS sessao_iniciada_em "
+            "       s.iniciada_em AS sessao_iniciada_em, "
+            "       materias.nome AS materia "
             "FROM conteudos_aula c "
             "JOIN sessoes s ON s.id = c.sessao_id "
+            "LEFT JOIN aulas ON aulas.id = s.aula_id "
+            "LEFT JOIN materias ON materias.id = aulas.materia_id "
             "WHERE s.turma_id = ? "
             "ORDER BY s.iniciada_em DESC, c.id DESC "
             "LIMIT ?",
@@ -1303,6 +1309,70 @@ def listar_conteudos_da_turma(turma_id, limite=20):
         bruto = item.pop("topicos_json")
         try:
             topicos = json.loads(bruto)
+        except (TypeError, ValueError):
+            topicos = []
+        item["topicos"] = topicos if isinstance(topicos, list) else []
+        resultado.append(item)
+    return resultado
+
+
+def listar_sessoes_da_turma_com_conteudo(turma_id, limite=20):
+    """As N ultimas SESSOES (aulas que aconteceram) de uma turma, com o
+    conteudo registrado quando existe.
+
+    Existe separada de `listar_conteudos_da_turma` por um bug real (feature E,
+    review de 06/08/2026): aquela consulta parte de `conteudos_aula` com JOIN
+    simples, entao uma sessao SEM linha em `conteudos_aula` e' invisivel pra
+    ela — o `LIMIT` conta linhas registradas, nao aulas ocorridas. No banco
+    real, 27 das 34 sessoes nao tinham linha (e' o caso DOMINANTE, nao
+    excecao: `registrar_conteudo_da_sessao` so' grava a linha vazia quando a
+    leitura da sessao da certo — ver `cupcam/ia/registro_aula.py`, que devolve
+    None sem gravar em tres pontos quando essa leitura falha; sessoes de antes
+    da feature C tambem nunca tiveram linha nenhuma). Um consumidor que
+    precisa saber "quais aulas ACONTECERAM nas ultimas N" (a feature E, que
+    monta material pro aluno) usando aquela consulta acaba puxando aula velha
+    demais pro lugar da que sumiu, em silencio.
+
+    Por isso o corte aqui parte de `sessoes`, nao de `conteudos_aula`: TODA
+    sessao da turma concorre pelo `LIMIT`, tenha ela linha de conteudo ou nao.
+
+    NAO ALTERA `listar_conteudos_da_turma` de proposito — a feature D (onde
+    parei) e a I (diario) dependem dela exatamente como esta, e mudar o
+    comportamento dali seria regressao fora do escopo de quem precisa desta
+    consulta nova.
+
+    Mesmos campos de `listar_conteudos_da_turma` (`topicos`, `resumo`,
+    `ate_onde`, `fonte`, `modelo`, `gerado_em`, `editado_em`, `materia`,
+    `sessao_iniciada_em`), mais o que ela nao tinha como expressar: `id` (o id
+    da LINHA de conteudo) vem None quando a sessao nao tem nenhuma — e' o
+    jeito de quem le distinguir "sem linha nenhuma" (a aula nunca foi
+    processada) de "linha existe, `fonte='nenhuma'`" (foi processada e nao
+    achou material). Os dois sao "sem conteudo aproveitavel" do ponto de
+    vista de `continuidade.aulas_uteis`, mas so' o primeiro caso nao tem nada
+    que o professor possa editar na tela do relatorio.
+    """
+    with get_connection() as conn:
+        linhas = conn.execute(
+            "SELECT c.id, c.topicos_json, c.resumo, c.ate_onde, "
+            "       c.fonte, c.modelo, c.gerado_em, c.editado_em, "
+            "       s.iniciada_em AS sessao_iniciada_em, "
+            "       materias.nome AS materia "
+            "FROM sessoes s "
+            "LEFT JOIN conteudos_aula c ON c.sessao_id = s.id "
+            "LEFT JOIN aulas ON aulas.id = s.aula_id "
+            "LEFT JOIN materias ON materias.id = aulas.materia_id "
+            "WHERE s.turma_id = ? "
+            "ORDER BY s.iniciada_em DESC, s.id DESC "
+            "LIMIT ?",
+            (turma_id, limite),
+        ).fetchall()
+
+    resultado = []
+    for linha in linhas:
+        item = dict(linha)
+        bruto = item.pop("topicos_json")
+        try:
+            topicos = json.loads(bruto) if bruto is not None else []
         except (TypeError, ValueError):
             topicos = []
         item["topicos"] = topicos if isinstance(topicos, list) else []
