@@ -4,10 +4,10 @@ from cupcam.gestao import alunos as gestao_alunos
 from cupcam.ia.ferramentas._comum import (
     _CAMPOS_OBRIGATORIOS,
     _achar_anexo,
-    _buscar_turma_por_nome,
     _texto,
     formatar_tabela,
     pedir_confirmacao,
+    resolver_turma_por_nome,
 )
 from cupcam.persistencia.banco import get_connection
 
@@ -28,13 +28,16 @@ def _validar_um(item, anexos):
             + ". Peça ao professor — não invente nenhum deles, principalmente o RA."
         )
 
-    turma_id = _buscar_turma_por_nome(dados["turma"])
-    if turma_id is None:
-        return None, (
-            f"a turma {dados['turma']!r} não está cadastrada. Use listar_turmas "
-            "para ver as que existem e confirme com o professor."
-        )
+    turma_id, turma_canonica, erro = resolver_turma_por_nome(dados["turma"])
+    if erro:
+        return None, erro["erro"]
     dados["turma_id"] = turma_id
+    # Nome CANONICO, nao o que o professor digitou: com match parcial, "8A" e
+    # "Turma 8A" podem ser textos diferentes, e este dict alimenta a tabela de
+    # confirmacao (formatar_tabela) — ela existe exatamente pra mostrar o que
+    # SERA gravado, nao o que foi digitado (ver IMPORTANT 2 do review de
+    # 06/08/2026).
+    dados["turma"] = turma_canonica
 
     nome_da_foto = _texto(item.get("foto"))
     dados["foto"] = nome_da_foto
@@ -215,12 +218,13 @@ def _editar_aluno(argumentos, anexos=None, gerar_embedding=None, gerar_thumb=Non
     turma_nova = _texto(argumentos.get("turma"))
     turma_id = atual["turma_id"]
     if turma_nova:
-        turma_id = _buscar_turma_por_nome(turma_nova)
-        if turma_id is None:
-            return {
-                "ok": False,
-                "erro": f"a turma {turma_nova!r} não está cadastrada.",
-            }
+        turma_id, turma_canonica, erro = resolver_turma_por_nome(turma_nova)
+        if erro:
+            return erro
+        # Nome CANONICO no lugar do digitado: e' o que entra na tabela "DE/
+        # PARA" que o professor confirma antes da troca (mesmo motivo do
+        # IMPORTANT 2 do review de 06/08/2026 em _validar_um).
+        turma_nova = turma_canonica
 
     nome_da_foto = _texto(argumentos.get("foto"))
     anexo = None

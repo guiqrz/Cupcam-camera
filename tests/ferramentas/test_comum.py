@@ -1,6 +1,7 @@
 """Testes do portao de confirmacao compartilhado."""
 
 import pytest
+from cupcam.gestao import turmas as gestao_turmas
 from cupcam.ia.ferramentas import _comum
 
 
@@ -103,3 +104,285 @@ def test_nome_errado_com_DOIS_anexos_recusa():
 def test_sem_anexo_nenhum_recusa():
     assert _comum._achar_anexo("ana.jpg", []) is None
     assert _comum._achar_anexo("ana.jpg", None) is None
+
+
+# --- resolver_turma_por_nome (match parcial) ----------------------------------
+#
+# Reproduz o cenario real de 06/08/2026: banco com '12A', '21TC', '32TB -
+# Biologia', '32TB - Teste' e 'Turma 8A'. O professor pediu "material da Turma
+# 8A", o modelo chamou a ferramenta com turma="8A", e a busca EXATA de antes
+# recusou uma turma que existia.
+
+
+@pytest.fixture
+def banco_com_turmas_reais(banco):
+    """As 5 turmas do banco real que motivou esta correcao."""
+    ids = {
+        "12A": gestao_turmas.cadastrar_turma("12A", "sala-1"),
+        "21TC": gestao_turmas.cadastrar_turma("21TC", "sala-2"),
+        "32TB - Biologia": gestao_turmas.cadastrar_turma("32TB - Biologia", "sala-3"),
+        "32TB - Teste": gestao_turmas.cadastrar_turma("32TB - Teste", "sala-4"),
+        "Turma 8A": gestao_turmas.cadastrar_turma("Turma 8A", "sala-5"),
+    }
+    return ids
+
+
+@pytest.fixture
+def banco_com_colisao_exato_vs_parcial(banco):
+    """'8A' e 'Turma 8A' coexistindo — o UNICO cenario onde a regra 1 (exato
+    antes de parcial) tem efeito observavel: "8A" e' nome exato de uma turma
+    E, ao mesmo tempo, substring do nome de outra. So' um teste que usa este
+    cenario pode provar que a regra 1 existe (ver IMPORTANT 1 do review de
+    06/08/2026 — o teste anterior usava "21TC", que nao colide com nada na
+    fixture `banco_com_turmas_reais`, e passava mesmo com a regra 1 apagada
+    do codigo).
+    """
+    return {
+        "8A": gestao_turmas.cadastrar_turma("8A", "sala-1"),
+        "Turma 8A": gestao_turmas.cadastrar_turma("Turma 8A", "sala-2"),
+    }
+
+
+def test_resolver_turma_nome_exato_resolve(banco_com_turmas_reais):
+    """Caminho de sempre: nome EXATO (case-insensitive) resolve direto."""
+    ids = banco_com_turmas_reais
+
+    resultado = _comum.resolver_turma_por_nome("turma 8a")
+
+    assert resultado.erro is None
+    assert resultado.turma_id == ids["Turma 8A"]
+
+
+def test_resolver_turma_parcial_unico_resolve(banco_com_turmas_reais):
+    """O caso real: "8A" bate so' com 'Turma 8A' por substring — resolve."""
+    ids = banco_com_turmas_reais
+
+    resultado = _comum.resolver_turma_por_nome("8A")
+
+    assert resultado.erro is None
+    assert resultado.turma_id == ids["Turma 8A"]
+
+
+def test_resolver_turma_parcial_devolve_o_nome_canonico_nao_o_digitado(banco_com_turmas_reais):
+    """IMPORTANT 2 do review de 06/08/2026: quem chama precisa do nome REAL
+    da turma pra tabela de confirmacao, nao do que o professor digitou —
+    "8A" digitado, "Turma 8A" e' o que tem que aparecer pro professor
+    confirmar (senao a tabela mente sobre o que vai ser gravado)."""
+    resultado = _comum.resolver_turma_por_nome("8A")
+
+    assert resultado.nome == "Turma 8A"
+
+
+def test_resolver_turma_exato_tambem_devolve_o_nome_canonico(banco_com_turmas_reais):
+    """Mesmo no caminho exato, `nome` vem do banco (maiuscula/acento corretos),
+    nao do texto que o professor digitou — "turma 8a" (minusculo) devolve
+    "Turma 8A"."""
+    resultado = _comum.resolver_turma_por_nome("turma 8a")
+
+    assert resultado.nome == "Turma 8A"
+
+
+def test_resolver_turma_exato_ganha_mesmo_sendo_substring_de_outra(
+    banco_com_colisao_exato_vs_parcial,
+):
+    """Regra 1 antes da regra 2, com colisao REAL: '8A' e 'Turma 8A' cadastradas
+    juntas. "8A" e' nome exato de uma E substring da outra ao mesmo tempo — sem
+    a regra 1, isso seria ambiguo (2 candidatas por substring) ou resolveria
+    pra turma errada. Com a regra 1, resolve pra "8A" (a exata), nunca pra
+    "Turma 8A" nem pra erro de ambiguidade.
+
+    Validado por mutation test: apagando o loop de match exato em
+    resolver_turma_por_nome (_comum.py), este teste falha (resultado.erro
+    deixa de ser None). Com o loop no lugar, passa.
+    """
+    ids = banco_com_colisao_exato_vs_parcial
+
+    resultado = _comum.resolver_turma_por_nome("8A")
+
+    assert resultado.erro is None
+    assert resultado.turma_id == ids["8A"]
+    assert resultado.nome == "8A"
+
+
+def test_resolver_turma_parcial_ambiguo_recusa_e_lista_candidatas(banco_com_turmas_reais):
+    """'32TB' bate com DUAS turmas por substring — a busca tem que recusar.
+
+    Escolher uma sozinha poria um aluno cadastrado na turma errada, e o erro
+    so' apareceria semanas depois, na chamada (ver docstring da funcao).
+    """
+    resultado = _comum.resolver_turma_por_nome("32TB")
+
+    assert resultado.turma_id is None
+    assert resultado.erro["ok"] is False
+    assert "32TB - Biologia" in resultado.erro["erro"]
+    assert "32TB - Teste" in resultado.erro["erro"]
+    assert "pergunte" in resultado.erro["erro"].lower()
+    assert "não escolha" in resultado.erro["erro"].lower()
+
+
+def test_resolver_turma_com_DOIS_nomes_exatos_iguais_recusa(banco):
+    """Duas turmas com o MESMO nome exato: recusa, nao devolve a primeira.
+
+    `turmas.nome` nao tem UNIQUE, e o banco real do professor em 06/08/2026
+    tinha duas 'Turma 8A' (uma com 4 sessoes, outra vazia). Antes deste fix o
+    match exato devolvia a primeira em silencio — o mesmo dano que a regra de
+    ambiguidade impede no caminho parcial, so' que pela porta do exato.
+    """
+    gestao_turmas.cadastrar_turma("Turma 8A", "sala_8A")
+    gestao_turmas.cadastrar_turma("Turma 8A", "sala-1")
+
+    resultado = _comum.resolver_turma_por_nome("Turma 8A")
+
+    assert resultado.turma_id is None
+    assert resultado.erro["ok"] is False
+    assert "não escolha" in resultado.erro["erro"].lower()
+
+
+def test_erro_de_ambiguidade_cita_a_sala_de_cada_candidata(banco):
+    """Com nomes iguais, so' a sala distingue — sem ela o professor nao tem
+    como responder "qual delas e'?"."""
+    gestao_turmas.cadastrar_turma("Turma 8A", "sala_8A")
+    gestao_turmas.cadastrar_turma("Turma 8A", "sala-1")
+
+    resultado = _comum.resolver_turma_por_nome("Turma 8A")
+
+    assert "sala_8A" in resultado.erro["erro"]
+    assert "sala-1" in resultado.erro["erro"]
+
+
+def test_ambiguidade_parcial_tambem_cita_a_sala(banco_com_turmas_reais):
+    """A sala entra nas duas ambiguidades (exata e parcial), nao so' numa."""
+    resultado = _comum.resolver_turma_por_nome("32TB")
+
+    assert "sala-3" in resultado.erro["erro"]
+    assert "sala-4" in resultado.erro["erro"]
+
+
+def test_resolver_turma_inexistente_recusa(banco_com_turmas_reais):
+    resultado = _comum.resolver_turma_por_nome("9Z")
+
+    assert resultado.turma_id is None
+    assert resultado.erro["ok"] is False
+    assert "9Z" in resultado.erro["erro"]
+    assert "não está cadastrada" in resultado.erro["erro"]
+
+
+def test_resolver_turma_ignora_acento_e_maiuscula(banco_com_turmas_reais):
+    """Mesma regra que ja existia pra maiuscula agora vale pra acento tambem."""
+    ids = banco_com_turmas_reais
+
+    resultado = _comum.resolver_turma_por_nome("TURMA 8A")
+
+    assert resultado.erro is None
+    assert resultado.turma_id == ids["Turma 8A"]
+
+
+def test_resolver_turma_sem_nenhuma_turma_cadastrada_recusa(banco):
+    resultado = _comum.resolver_turma_por_nome("qualquer coisa")
+
+    assert resultado.turma_id is None
+    assert resultado.erro["ok"] is False
+
+
+def test_resolver_turma_com_sugestao_extra_anexa_a_mensagem(banco_com_turmas_reais):
+    """MINOR 1 do review: adicionar_aulas tem uma acao de recuperacao propria
+    ("crie a turma antes com criar_turma") que as outras 5 ferramentas nao
+    tem — o parametro opcional preserva essa instrucao sem duplicar a
+    montagem da mensagem toda."""
+    resultado = _comum.resolver_turma_por_nome(
+        "9Z", sugestao_extra="Ou crie a turma antes com criar_turma."
+    )
+
+    assert resultado.erro["ok"] is False
+    assert "criar_turma" in resultado.erro["erro"]
+
+
+def test_resolver_turma_sem_sugestao_extra_nao_menciona_criar_turma(banco_com_turmas_reais):
+    """A sugestao extra e' so' pra quem pede — as outras 5 ferramentas nao
+    devem ganhar uma mencao a `criar_turma` que nao faz sentido pra elas."""
+    resultado = _comum.resolver_turma_por_nome("9Z")
+
+    assert "criar_turma" not in resultado.erro["erro"]
+
+
+# --- MINOR 2: piso minimo do parcial (2 caracteres) ---------------------------
+#
+# No banco real deste professor, "a" bate com 3 turmas por substring e "2"
+# com 4 — seguro (recusa por ambiguidade), mas degrada a mensagem de erro sem
+# necessidade, e numa escola com poucas turmas resolveria sozinho de menos.
+
+
+def test_resolver_turma_parcial_de_1_caractere_nao_resolve_mesmo_com_1_so_candidata(banco):
+    """Cenario onde o parcial de 1 char SERIA util (so' 1 turma no banco) e
+    mesmo assim tem que recusar — o piso vale independente de quantas
+    turmas existem."""
+    gestao_turmas.cadastrar_turma("Turma 8A", "sala-1")
+
+    resultado = _comum.resolver_turma_por_nome("8")
+
+    assert resultado.turma_id is None
+    assert resultado.erro["ok"] is False
+
+
+def test_resolver_turma_parcial_de_1_caractere_nao_vira_lista_de_candidatas(banco_com_turmas_reais):
+    """"a" bateria com '12A', '32TB - Biologia' e 'Turma 8A' por substring —
+    o piso impede que a mensagem de erro vire essa lista inteira."""
+    resultado = _comum.resolver_turma_por_nome("a")
+
+    assert resultado.turma_id is None
+    assert resultado.erro["ok"] is False
+    assert "não está cadastrada" in resultado.erro["erro"]
+
+
+def test_resolver_turma_exato_de_1_caractere_continua_valendo(banco):
+    """O piso e' so' pro PARCIAL — nome exato de 1 caractere (regra 1) nao e'
+    afetado, porque a regra 1 roda antes do piso."""
+    turma_id = gestao_turmas.cadastrar_turma("A", "sala-1")
+
+    resultado = _comum.resolver_turma_por_nome("a")
+
+    assert resultado.erro is None
+    assert resultado.turma_id == turma_id
+
+
+def test_resolver_turma_parcial_de_2_caracteres_resolve_normalmente(banco):
+    """O piso e' _TAMANHO_MINIMO_PARCIAL = 2 — no limite, ja funciona."""
+    turma_id = gestao_turmas.cadastrar_turma("Turma 8A", "sala-1")
+
+    resultado = _comum.resolver_turma_por_nome("8A")
+
+    assert resultado.erro is None
+    assert resultado.turma_id == turma_id
+
+
+# --- _buscar_turma_por_nome continua EXATA (uso: checagem de duplicata) ------
+
+
+def test_buscar_turma_por_nome_continua_exata_mesmo_sendo_substring(banco_com_turmas_reais):
+    """_buscar_turma_por_nome NAO pode virar parcial: e' quem `_criar_turma`
+    usa pra checar se o nome ja esta em uso. Se virasse parcial, tentar criar
+    uma turma "8A" acharia "Turma 8A" e recusaria uma turma nova e diferente.
+    """
+    assert _comum._buscar_turma_por_nome("8A") is None
+
+
+def test_buscar_turma_por_nome_exato_ainda_funciona(banco_com_turmas_reais):
+    ids = banco_com_turmas_reais
+
+    assert _comum._buscar_turma_por_nome("turma 8a") == ids["Turma 8A"]
+
+
+def test_criar_turma_com_nome_substring_de_turma_existente_e_permitido(banco):
+    """Prova de ponta a ponta: criar "8A" com "Turma 8A" ja cadastrada tem que
+    dar certo — a checagem de duplicata em _criar_turma continua exata.
+    """
+    from cupcam.ia.ferramentas import turma as ferramenta_turma
+
+    gestao_turmas.cadastrar_turma("Turma 8A", "sala-1")
+
+    resposta = ferramenta_turma._criar_turma({
+        "confirmado": True, "nome": "8A", "sala": "sala-2",
+    })
+
+    assert resposta["ok"] is True
+    assert resposta["turma"] == "8A"

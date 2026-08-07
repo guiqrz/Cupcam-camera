@@ -32,6 +32,7 @@ from cupcam.gestao import turmas as gestao_turmas
 from cupcam.gestao.turmas import DIAS_SEMANA
 from cupcam.ia.ferramentas._comum import (
     _buscar_turma_por_nome, _texto, formatar_tabela, pedir_confirmacao,
+    resolver_turma_por_nome,
 )
 from cupcam.persistencia.banco import get_connection
 
@@ -221,6 +222,10 @@ def _criar_turma(argumentos):
             ),
         }
 
+    # EXATO de proposito — NAO trocar por resolver_turma_por_nome (parcial).
+    # Isto aqui checa duplicata, nao "qual turma o professor quis dizer": com
+    # match parcial, criar a turma "8A" acharia "Turma 8A" e recusaria a
+    # criacao de uma turma legitimamente nova e diferente.
     if _buscar_turma_por_nome(dados["nome"]) is not None:
         return {
             "ok": False,
@@ -298,15 +303,24 @@ def _adicionar_aulas(argumentos):
     if not nome_turma:
         return {"ok": False, "erro": "diga de qual turma é a grade."}
 
-    turma_id = _buscar_turma_por_nome(nome_turma)
-    if turma_id is None:
-        return {
-            "ok": False,
-            "erro": (
-                f"não existe turma chamada {nome_turma!r}. Confira o nome com o "
-                "professor, ou crie a turma antes com criar_turma."
-            ),
-        }
+    # Aqui SIM e' parcial: esta ferramenta poe aula na grade da turma que o
+    # professor CITOU — diferente de criar_turma (acima), que precisa saber
+    # se o nome ja' existe, exato.
+    #
+    # sugestao_extra: esta e' a UNICA das 6 ferramentas com uma acao de
+    # recuperacao especifica quando a turma nao existe ("crie a turma antes
+    # com criar_turma") — as outras 5 mensagens sao equivalentes entre si e
+    # foram unificadas dentro de resolver_turma_por_nome (ver MINOR 1 do
+    # review de 06/08/2026).
+    turma_id, turma_canonica, erro = resolver_turma_por_nome(
+        nome_turma,
+        sugestao_extra=(
+            "Confira o nome com o professor, ou crie a turma antes com "
+            "criar_turma."
+        ),
+    )
+    if erro:
+        return erro
 
     aulas, erro = _normalizar_grade(argumentos.get("aulas"))
     if erro is not None:
@@ -315,17 +329,17 @@ def _adicionar_aulas(argumentos):
     if not argumentos.get("confirmado"):
         resumo = (
             f"Vou adicionar {len(aulas)} aula(s) na grade da turma "
-            f"{nome_turma}:\n\n"
+            f"{turma_canonica}:\n\n"
             + formatar_tabela(
                 ["DIA", "HORÁRIO", "MATÉRIA"], _linhas_da_grade(aulas)
             )
         )
-        return pedir_confirmacao(resumo, {"turma": nome_turma, "aulas": aulas})
+        return pedir_confirmacao(resumo, {"turma": turma_canonica, "aulas": aulas})
 
     gravadas, falharam = _gravar_grade(turma_id, aulas)
     return {
         "ok": True,
-        "turma": nome_turma,
+        "turma": turma_canonica,
         "aulas_gravadas": gravadas,
         "aulas_que_falharam": falharam,
         "aviso": (

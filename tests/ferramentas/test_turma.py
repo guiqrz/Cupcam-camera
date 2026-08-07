@@ -252,6 +252,34 @@ def test_adicionar_aulas_em_turma_inexistente_recusa(banco):
     assert "9Z" in resposta["erro"]
 
 
+def test_adicionar_aulas_em_turma_inexistente_sugere_criar_turma(banco):
+    """MINOR 1 do review de 06/08/2026: esta e' a UNICA das 6 ferramentas
+    onde a proxima acao certa e' `criar_turma`, nao `listar_turmas` — a
+    unificacao das mensagens de erro nao pode apagar essa instrucao
+    especifica."""
+    resposta = turma._adicionar_aulas({
+        "confirmado": True, "turma": "9Z",
+        "aulas": [{"dia_semana": "segunda", "hora_inicio": "07:30", "hora_fim": "08:20"}],
+    })
+
+    assert "criar_turma" in resposta["erro"]
+
+
+def test_adicionar_aulas_com_nome_parcial_mostra_o_canonico_no_resumo(banco):
+    """IMPORTANT 2 do review de 06/08/2026: turma="8A" digitado, "Turma 8A"
+    cadastrada — o resumo de confirmacao ("Vou adicionar N aula(s) na grade
+    da turma X") tem que citar "Turma 8A", nao "8A"."""
+    turmas.cadastrar_turma("Turma 8A", "sala-01")
+
+    resposta = turma._adicionar_aulas({
+        "turma": "8A",
+        "aulas": [{"dia_semana": "segunda", "hora_inicio": "07:30", "hora_fim": "08:20"}],
+    })
+
+    assert "Turma 8A" in resposta["resumo"]
+    assert resposta["proposta"]["turma"] == "Turma 8A"
+
+
 def test_dia_invalido_na_grade_reprova_o_lote_antes_de_gravar(banco):
     """Erro de FORMATO para tudo: nao adianta cadastrar metade de uma grade que
     o professor digitou (ou a IA leu) errado."""
