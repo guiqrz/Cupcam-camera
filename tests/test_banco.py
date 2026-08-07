@@ -35,17 +35,22 @@ def test_chave_estrangeira_invalida_e_bloqueada(banco_temporario):
             )
 
 
-def _criar_turma(sala_id="sala_32A"):
+def _criar_turma(sala_id="sala_32A", nome=None):
     """Cria so' a turma (nome+sala). A agenda vive nas aulas agora.
 
     A maioria dos testes deste arquivo so' precisa de uma turma_id valida pra
     testar sessao/chamada/insight — nenhum horario envolvido. Quem precisa de
     horario usa _criar_turma_com_aula.
+
+    O nome DERIVA da sala quando nao informado: `turmas.nome` tem UNIQUE desde
+    07/08/2026, entao um nome fixo fazia todo teste que cria duas turmas
+    estourar IntegrityError. Derivar mantem os testes independentes do nome, que
+    e' o que eles sempre quiseram — nenhum deles testa o nome em si.
     """
     with banco.get_connection() as conn:
         cursor = conn.execute(
             "INSERT INTO turmas (nome, sala_id) VALUES (?, ?)",
-            ("32TB - Biologia", sala_id),
+            (nome or f"32TB - {sala_id}", sala_id),
         )
         return cursor.lastrowid
 
@@ -141,7 +146,9 @@ def test_iniciar_sessao_sem_aula_id_deixa_null(banco_temporario):
 
 
 def test_buscar_turma_por_id_encontra(banco_temporario):
-    turma_id = _criar_turma()
+    # Nome explicito: e' o unico teste do arquivo que afirma sobre o NOME da
+    # turma, entao ele nao pode depender do nome derivado por _criar_turma.
+    turma_id = _criar_turma(nome="32TB - Biologia")
 
     turma = banco.buscar_turma_por_id(turma_id)
     assert turma is not None

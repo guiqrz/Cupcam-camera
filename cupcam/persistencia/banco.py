@@ -11,6 +11,11 @@ CREATE TABLE IF NOT EXISTS turmas (
     sala_id     TEXT NOT NULL
 );
 
+-- O indice UNIQUE de turmas.nome NAO mora aqui de proposito: o SCHEMA roda em
+-- TODO boot, e num banco que ja tem nome repetido o CREATE UNIQUE INDEX estoura
+-- e trava o sistema inteiro de iniciar. Ele e' criado por
+-- _migrar_unique_nome_da_turma, que confere antes. Ver a docstring de la'.
+
 -- `cor` e' opcional (NULL = materia sem cor, mostrada sem grifo na grade) e
 -- puramente visual: guarda o ID de uma paleta fixa definida no site, nunca um
 -- valor CSS livre. Nenhuma logica de visao/chamada/insights le esta coluna.
@@ -484,6 +489,50 @@ def _migrar_turma_aula(conn):
         conn.execute("PRAGMA foreign_keys = ON")
 
 
+def _migrar_unique_nome_da_turma(conn):
+    """Cria o indice UNIQUE de turmas.nome — mas so' se o banco puder recebe-lo.
+
+    Nome de turma e' unico na ESCOLA (decisao do usuario em 07/08/2026), nao por
+    sala: duas turmas de mesmo nome em salas diferentes nao existem no modelo
+    dele. Sem esta trava o banco real acumulou duas 'Turma 8A', e o professor
+    ficou preso num beco em 07/08/2026 — o assistente perguntava qual das duas
+    era e nao havia resposta possivel, porque as ferramentas so' aceitavam o
+    nome (ver resolver_turma_por_nome, que ganhou o desempate por sala no mesmo
+    dia). O desempate destravou o uso; este indice impede a repeticao.
+
+    COLLATE NOCASE porque resolver_turma_por_nome compara nome sem diferenciar
+    caixa: um indice sensivel a caixa deixaria entrar '12a' ao lado de '12A', e
+    a busca depois trataria as duas como ambiguas — o mesmo beco, pela porta do
+    lado.
+
+    ## Por que checar antes, em vez de so' rodar o CREATE
+
+    Um banco que JA' tem nome repetido faz o CREATE UNIQUE INDEX estourar. E
+    `inicializar_banco` roda no main.py e em toda funcao de gestao: uma excecao
+    aqui nao seria "a migracao falhou", seria o sistema inteiro parando de
+    iniciar, por causa de um dado que o professor pode nem saber que existe.
+
+    Entao, achando duplicata, a funcao NAO cria o indice e segue — o banco fica
+    exatamente como estava. E NAO apaga nem renomeia nada: qual das turmas
+    homonimas sobrevive e' decisao do professor (uma delas pode ter aula, sessao
+    e chamada penduradas), nunca de uma migracao que roda sozinha no boot. O
+    desempate por sala mantem o sistema usavel enquanto ele nao decide.
+
+    Idempotente pelo IF NOT EXISTS: rodar de novo com o indice ja criado nao
+    faz nada.
+    """
+    duplicata = conn.execute(
+        "SELECT 1 FROM turmas GROUP BY nome COLLATE NOCASE HAVING COUNT(*) > 1 LIMIT 1"
+    ).fetchone()
+    if duplicata is not None:
+        return
+
+    conn.execute(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_turmas_nome_unico "
+        "ON turmas (nome COLLATE NOCASE)"
+    )
+
+
 def inicializar_banco():
     with get_connection() as conn:
         conn.executescript(SCHEMA)
@@ -494,6 +543,10 @@ def inicializar_banco():
         _migrar_colunas_transcricao(conn)
         _migrar_coluna_gravacao_iniciada(conn)
         _migrar_coluna_anexos(conn)
+        # Por ULTIMO, e nao em qualquer ordem: _migrar_turma_aula recria a
+        # tabela turmas (DROP + RENAME), e indice criado antes dela morreria
+        # junto com a tabela velha, sem erro nenhum pra avisar.
+        _migrar_unique_nome_da_turma(conn)
 
 
 def buscar_aula_atual(sala_id):

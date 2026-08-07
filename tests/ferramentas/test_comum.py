@@ -3,6 +3,7 @@
 import pytest
 from cupcam.gestao import turmas as gestao_turmas
 from cupcam.ia.ferramentas import _comum
+from cupcam.persistencia.banco import get_connection
 
 
 def test_pedir_confirmacao_nunca_devolve_ok_verdadeiro():
@@ -220,16 +221,39 @@ def test_resolver_turma_parcial_ambiguo_recusa_e_lista_candidatas(banco_com_turm
     assert "não escolha" in resultado.erro["erro"].lower()
 
 
+def _cadastrar_turmas_homonimas():
+    """Duas turmas de mesmo nome, inseridas POR BAIXO do UNIQUE de turmas.nome.
+
+    `cadastrar_turma` nao consegue mais criar este cenario: o indice UNIQUE
+    entrou em 07/08/2026 justamente pra impedi-lo. Mas a regra de ambiguidade
+    continua tendo que funcionar, porque banco ANTIGO ja tem a duplicata — o do
+    professor tinha duas 'Turma 8A' ate' aquele dia, e o indice nao apaga o que
+    ja' existe (nem poderia: escolher qual sobrevive e' decisao dele).
+
+    Entao o INSERT aqui e' direto no SQL, com o indice desligado. Testar a
+    ambiguidade via `cadastrar_turma` seria testar um caminho que o banco nao
+    permite mais, e apagar estes testes deixaria a regra de ambiguidade sem
+    prova nenhuma — exatamente a regra que segura o banco legado.
+    """
+    with get_connection() as conn:
+        conn.execute("DROP INDEX IF EXISTS idx_turmas_nome_unico")
+        conn.execute(
+            "INSERT INTO turmas (nome, sala_id) VALUES ('Turma 8A', 'sala_8A')"
+        )
+        conn.execute(
+            "INSERT INTO turmas (nome, sala_id) VALUES ('Turma 8A', 'sala-1')"
+        )
+
+
 def test_resolver_turma_com_DOIS_nomes_exatos_iguais_recusa(banco):
     """Duas turmas com o MESMO nome exato: recusa, nao devolve a primeira.
 
-    `turmas.nome` nao tem UNIQUE, e o banco real do professor em 06/08/2026
-    tinha duas 'Turma 8A' (uma com 4 sessoes, outra vazia). Antes deste fix o
-    match exato devolvia a primeira em silencio — o mesmo dano que a regra de
-    ambiguidade impede no caminho parcial, so' que pela porta do exato.
+    O banco real do professor em 06/08/2026 tinha duas 'Turma 8A' (uma com 4
+    sessoes, outra vazia). Antes deste fix o match exato devolvia a primeira em
+    silencio — o mesmo dano que a regra de ambiguidade impede no caminho
+    parcial, so' que pela porta do exato.
     """
-    gestao_turmas.cadastrar_turma("Turma 8A", "sala_8A")
-    gestao_turmas.cadastrar_turma("Turma 8A", "sala-1")
+    _cadastrar_turmas_homonimas()
 
     resultado = _comum.resolver_turma_por_nome("Turma 8A")
 
@@ -241,8 +265,7 @@ def test_resolver_turma_com_DOIS_nomes_exatos_iguais_recusa(banco):
 def test_erro_de_ambiguidade_cita_a_sala_de_cada_candidata(banco):
     """Com nomes iguais, so' a sala distingue — sem ela o professor nao tem
     como responder "qual delas e'?"."""
-    gestao_turmas.cadastrar_turma("Turma 8A", "sala_8A")
-    gestao_turmas.cadastrar_turma("Turma 8A", "sala-1")
+    _cadastrar_turmas_homonimas()
 
     resultado = _comum.resolver_turma_por_nome("Turma 8A")
 
@@ -401,11 +424,20 @@ def test_criar_turma_com_nome_substring_de_turma_existente_e_permitido(banco):
 
 @pytest.fixture
 def banco_com_duas_turmas_de_nome_identico(banco):
-    """O caso do banco real: duas 'Turma 8A' em salas diferentes."""
-    return {
-        "sala_8A": gestao_turmas.cadastrar_turma("Turma 8A", "sala_8A"),
-        "sala-1": gestao_turmas.cadastrar_turma("Turma 8A", "sala-1"),
-    }
+    """O caso do banco real: duas 'Turma 8A' em salas diferentes.
+
+    Inserido por baixo do UNIQUE (ver _cadastrar_turmas_homonimas): o desempate
+    por sala existe justamente pra destravar o banco LEGADO, que ja tem a
+    duplicata que o indice agora impede de nascer.
+    """
+    _cadastrar_turmas_homonimas()
+    with get_connection() as conn:
+        return {
+            linha["sala_id"]: linha["id"]
+            for linha in conn.execute(
+                "SELECT id, sala_id FROM turmas WHERE nome = 'Turma 8A'"
+            )
+        }
 
 
 def test_sala_desempata_nomes_exatamente_iguais(banco_com_duas_turmas_de_nome_identico):
