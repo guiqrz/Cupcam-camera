@@ -49,3 +49,7 @@ comando_lousa.json
 # Os outros modelos em models/ SAO versionados de proposito (pra funcionar sem
 # internet numa apresentacao); este e' grande demais pro repositorio.
 /models/parakeet/
+
+# Area de trabalho do fluxo de execucao por subagente (ledger, briefs,
+# relatorios e diffs de review). E' rascunho de processo, nao codigo.
+/.superpowers/
