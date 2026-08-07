@@ -27,10 +27,15 @@ Desenho, em tres regras:
 Escopo do v1 (fechado com o usuario): cadastrar e editar aluno, e listar
 turmas. Editar NUNCA troca o RA (ver editar_aluno) — so' a tela de
 Administracao corrige RA. Deletar por voz continua de fora — errar um delete
-apaga historico de presenca.
+apaga historico de presenca. Leitura do conteudo das aulas entrou em 06/08/2026
+para a feature E (material do aluno).
 """
 
-from cupcam.ia.ferramentas import aluno, consulta, turma
+from cupcam.ia.ferramentas import aluno, consulta, material, turma
+from cupcam.ia.ferramentas.material import (
+    QUANTIDADE_MAXIMA as QUANTIDADE_MAXIMA_DO_MATERIAL,
+    QUANTIDADE_PADRAO as QUANTIDADE_PADRAO_DO_MATERIAL,
+)
 
 # Nome da ferramenta -> funcao que a executa. E' a fonte da verdade: as
 # declaracoes mandadas ao modelo sao conferidas contra este dict no teste, pra
@@ -40,6 +45,7 @@ EXECUTORES = {
     "listar_alunos": consulta._listar_alunos,
     "buscar_aluno": consulta._buscar_aluno,
     "ver_grade": consulta._ver_grade,
+    "buscar_conteudo_das_aulas": material._buscar_conteudo_das_aulas,
     "cadastrar_alunos": aluno._cadastrar_alunos,
     "editar_aluno": aluno._editar_aluno,
     "criar_turma": turma._criar_turma,
@@ -220,6 +226,56 @@ def declaracoes():
                     "turma": {
                         "type": "string",
                         "description": "Nome da turma, como aparece em listar_turmas.",
+                    },
+                },
+                "required": ["turma"],
+            },
+        },
+        {
+            "name": "buscar_conteudo_das_aulas",
+            "description": (
+                "Traz o que foi ensinado nas últimas aulas de uma turma: "
+                "tópicos, resumo e até onde cada aula foi. Use quando o "
+                "professor pedir material de estudo para os alunos — resumo, "
+                "slide, lista de revisão, material para quem faltou ou para a "
+                "prova. Chame esta ferramenta ANTES de escrever qualquer "
+                "material: sem ela você não tem acesso ao conteúdo das aulas. "
+                "Monte o material USANDO APENAS o que ela devolver. NÃO invente "
+                "assunto, exercício ou explicação que não esteja nos registros, "
+                "mesmo que você conheça a matéria e a continuação pareça óbvia "
+                "— este material vai para o ALUNO estudar, e um assunto "
+                "inventado vira matéria que ele estuda à toa. Se vier "
+                "'aulas_sem_registro', DIGA ao professor quais aulas ficaram de "
+                "fora, com as datas, antes de entregar o material. Escreva "
+                "para o aluno ler: linguagem direta, sem jargão de diário de "
+                "classe, e cite as datas das aulas de onde o material saiu."
+            ),
+            "parameters_json_schema": {
+                "type": "object",
+                "properties": {
+                    "turma": {
+                        "type": "string",
+                        "description": (
+                            "Nome da turma, como aparece em listar_turmas. "
+                            "Nunca inventado: se o professor não disse de qual "
+                            "turma é o material, pergunte."
+                        ),
+                    },
+                    "quantidade": {
+                        "type": "integer",
+                        "description": (
+                            "Quantas aulas para trás incluir, contando da mais "
+                            f"recente. Padrão {QUANTIDADE_PADRAO_DO_MATERIAL}, "
+                            f"máximo {QUANTIDADE_MAXIMA_DO_MATERIAL}. Use o "
+                            "número que o professor disse ('as últimas 3 "
+                            "aulas'). São as últimas aulas que aconteceram — "
+                            "se alguma não tiver conteúdo registrado, ela volta "
+                            "em 'aulas_sem_registro' e nenhuma aula mais antiga "
+                            "entra no lugar dela. Nunca inventado: se o "
+                            "professor não disse quantas aulas, omita este "
+                            "campo (o padrão entra sozinho) ou pergunte — nunca "
+                            "escolha um número por conta própria."
+                        ),
                     },
                 },
                 "required": ["turma"],

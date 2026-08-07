@@ -1,5 +1,6 @@
 from datetime import date
 
+from cupcam.ia.ferramentas import EXECUTORES
 from cupcam.ia.prompt import (
     LIMITE_CARACTERES_CONTEXTO,
     montar_prompt_da_aula,
@@ -298,24 +299,19 @@ def _bloco_de_ferramentas(texto):
     return texto[inicio:fim]
 
 
-def test_prompt_cita_as_sete_ferramentas_pelo_nome():
-    """Trava de regressao do achado do review: o bloco citava so 2 das 7.
+def test_prompt_cita_todas_as_ferramentas_pelo_nome():
+    """Trava de regressao do achado de review em 8b90d46: o bloco citava so
+    2 das 7 ferramentas que existiam na epoca.
 
-    Sem o nome literal de cada ferramenta aqui, o prompt fica acoplado as
-    declaracoes de tool calling da API pra explicar o que cada uma faz — se
-    alguem resumir essas declaracoes um dia, essa rede cai sem aviso.
+    Este teste compara contra EXECUTORES (a fonte da verdade de quais
+    ferramentas existem de verdade) em vez de repetir os nomes na mao aqui:
+    uma lista escrita a mao fica desatualizada em silencio a cada ferramenta
+    nova — foi o que aconteceu com a contagem "8 ferramentas" nesta mesma
+    task, quando a nona entrou.
     """
     bloco = _bloco_de_ferramentas(montar_prompt_do_assistente("oi"))
 
-    for nome in (
-        "listar_turmas",
-        "listar_alunos",
-        "buscar_aluno",
-        "ver_grade",
-        "cadastrar_alunos",
-        "editar_aluno",
-        "criar_turma",
-    ):
+    for nome in EXECUTORES:
         assert nome in bloco, f"ferramenta {nome} nao aparece pelo nome no bloco"
 
 
@@ -453,3 +449,104 @@ def test_prompt_do_conteudo_identifica_a_aula():
 
     assert "32TB" in texto
     assert "Biologia" in texto
+
+
+# --- material para o aluno (Task 4 da feature E) -----------------------------
+
+
+def test_prompt_do_assistente_lista_a_ferramenta_de_material():
+    prompt = montar_prompt_do_assistente("faz um resumo pros alunos")
+
+    assert "buscar_conteudo_das_aulas" in prompt
+
+
+def test_prompt_do_assistente_nao_afirma_uma_contagem_numerica_de_ferramentas():
+    """O numero escrito na mao vira mentira a cada ferramenta nova.
+
+    Ja aconteceu: o texto dizia '8 ferramentas' quando a nona (buscar_conteudo_
+    das_aulas, desta mesma task) entrou. Em vez de travar so' as strings
+    "8 ferramentas"/"9 ferramentas" (o que deixaria passar "10 ferramentas" na
+    proxima), procura qualquer digito seguido da palavra "ferramenta(s)" no
+    bloco de acoes — a intencao real e' o prompt nunca declarar QUANTAS
+    ferramentas existem, so' QUAIS.
+    """
+    import re
+
+    bloco = _bloco_de_ferramentas(montar_prompt_do_assistente("oi"))
+
+    assert not re.search(r"\d+\s+ferramentas?", bloco), (
+        "o bloco de acoes afirma uma contagem numerica de ferramentas"
+    )
+
+
+def test_prompt_manda_escrever_material_para_o_aluno_ler():
+    prompt = montar_prompt_do_assistente("faz um slide")
+
+    assert "material" in prompt.lower()
+    assert "aluno" in prompt.lower()
+
+
+def test_prompt_manda_chamar_a_ferramenta_antes_de_escrever_material():
+    """Sem a ferramenta o modelo so' tem a memoria dele — e um material de
+    memoria pra materia real seria invencao pura chegando ao aluno."""
+    bloco = _bloco_de_ferramentas(montar_prompt_do_assistente("oi"))
+
+    frases_de_material = [
+        frase
+        for frase in bloco.split(".")
+        if "buscar_conteudo_das_aulas" in frase and "material" in frase.lower()
+    ]
+    assert frases_de_material, (
+        "nenhuma frase amarra buscar_conteudo_das_aulas a material do aluno"
+    )
+    assert any(
+        "antes" in frase.lower() for frase in frases_de_material
+    ), "nenhuma frase manda chamar a ferramenta ANTES de escrever o material"
+
+
+def test_prompt_manda_avisar_aulas_sem_registro_antes_de_entregar():
+    bloco = _bloco_de_ferramentas(montar_prompt_do_assistente("oi"))
+
+    assert "aulas_sem_registro" in bloco
+
+
+def test_prompt_manda_citar_a_procedencia_das_datas_no_material():
+    """Instrucao de PROCEDENCIA ("cite as datas de onde o material saiu"),
+    distinta da instrucao de AUSENCIAS ("aulas_sem_registro... com as
+    datas").
+
+    Splitar por "." e checar "data" + "material" na mesma frase nao bastava:
+    a frase de aulas_sem_registro tambem casa "data" com "material" ('...com
+    as datas, antes de entregar o material'), entao ela sozinha sustentava o
+    teste mesmo com a frase de procedencia apagada — confirmado por mutation
+    test. A frase de procedencia e' a UNICA que fala em "de onde" o material
+    "saiu"/"veio"; ancorar nisso a distingue da frase vizinha.
+    """
+    bloco = _bloco_de_ferramentas(montar_prompt_do_assistente("oi"))
+
+    frases_de_procedencia = [
+        frase
+        for frase in bloco.split(".")
+        if "data" in frase.lower() and "de onde" in frase.lower()
+    ]
+    assert frases_de_procedencia, (
+        "nenhuma frase amarra as datas das aulas a procedencia do material "
+        "('de onde ele saiu/veio')"
+    )
+    assert any(
+        "material" in frase.lower() for frase in frases_de_procedencia
+    ), "a frase de procedencia nao menciona 'material'"
+
+
+def test_prompt_manda_avisar_as_datas_das_aulas_que_faltaram():
+    """Instrucao de AUSENCIAS, testada separado da de procedencia (ver teste
+    acima) para que uma sumir nao esconda a outra sumindo junto."""
+    bloco = _bloco_de_ferramentas(montar_prompt_do_assistente("oi"))
+
+    frases_de_ausencia = [
+        frase for frase in bloco.split(".") if "aulas_sem_registro" in frase
+    ]
+    assert frases_de_ausencia, "'aulas_sem_registro' nao aparece em nenhuma frase do bloco"
+    assert any(
+        "data" in frase.lower() for frase in frases_de_ausencia
+    ), "a frase de aulas_sem_registro nao manda citar as datas das ausencias"
