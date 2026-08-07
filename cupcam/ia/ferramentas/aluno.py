@@ -28,7 +28,12 @@ def _validar_um(item, anexos):
             + ". Peça ao professor — não invente nenhum deles, principalmente o RA."
         )
 
-    turma_id, turma_canonica, erro = resolver_turma_por_nome(dados["turma"])
+    # `sala` vem por ALUNO (do `item`, nao do lote) pelo mesmo motivo que
+    # `turma` vem: um lote pode misturar turmas, entao um desempate valido pra
+    # um aluno nao vale pros outros.
+    turma_id, turma_canonica, erro = resolver_turma_por_nome(
+        dados["turma"], sala=_texto(item.get("sala"))
+    )
     if erro:
         return None, erro["erro"]
     dados["turma_id"] = turma_id
@@ -218,7 +223,11 @@ def _editar_aluno(argumentos, anexos=None, gerar_embedding=None, gerar_thumb=Non
     turma_nova = _texto(argumentos.get("turma"))
     turma_id = atual["turma_id"]
     if turma_nova:
-        turma_id, turma_canonica, erro = resolver_turma_por_nome(turma_nova)
+        # A sala qualifica a turma NOVA (o destino da troca), nao a atual: a
+        # atual ja' vem resolvida por `atual["turma_id"]`.
+        turma_id, turma_canonica, erro = resolver_turma_por_nome(
+            turma_nova, sala=_texto(argumentos.get("sala"))
+        )
         if erro:
             return erro
         # Nome CANONICO no lugar do digitado: e' o que entra na tabela "DE/

@@ -318,6 +318,7 @@ def _adicionar_aulas(argumentos):
             "Confira o nome com o professor, ou crie a turma antes com "
             "criar_turma."
         ),
+        sala=_texto(argumentos.get("sala")),
     )
     if erro:
         return erro

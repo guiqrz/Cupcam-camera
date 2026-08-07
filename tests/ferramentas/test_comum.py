@@ -386,3 +386,124 @@ def test_criar_turma_com_nome_substring_de_turma_existente_e_permitido(banco):
 
     assert resposta["ok"] is True
     assert resposta["turma"] == "8A"
+
+
+# --- desempate por sala ------------------------------------------------------
+#
+# Achado contra o Gemini REAL em 07/08/2026, rodando o portao da feature E.
+# A recusa por ambiguidade funcionava e citava a sala de cada candidata, mas o
+# professor nao tinha como USAR essa informacao: `resolver_turma_por_nome` so'
+# aceitava o nome, e as duas turmas do banco real se chamam 'Turma 8A'. Ele
+# respondia a pergunta do sistema ("qual delas?") citando a sala e recebia a
+# MESMA pergunta de volta — beco sem saida. Nenhum teste pegaria: so' aparece
+# quando ha' duas turmas de nome identico E alguem tenta sair da ambiguidade.
+
+
+@pytest.fixture
+def banco_com_duas_turmas_de_nome_identico(banco):
+    """O caso do banco real: duas 'Turma 8A' em salas diferentes."""
+    return {
+        "sala_8A": gestao_turmas.cadastrar_turma("Turma 8A", "sala_8A"),
+        "sala-1": gestao_turmas.cadastrar_turma("Turma 8A", "sala-1"),
+    }
+
+
+def test_sala_desempata_nomes_exatamente_iguais(banco_com_duas_turmas_de_nome_identico):
+    """O furo que motivou esta funcionalidade: sem isto nao ha saida nenhuma."""
+    ids = banco_com_duas_turmas_de_nome_identico
+
+    resultado = _comum.resolver_turma_por_nome("Turma 8A", sala="sala_8A")
+
+    assert resultado.erro is None
+    assert resultado.turma_id == ids["sala_8A"]
+
+
+def test_sala_desempata_a_outra_turma_de_nome_igual(
+    banco_com_duas_turmas_de_nome_identico,
+):
+    """Prova que a sala ESCOLHE, e nao que a primeira linha ganhou por acaso."""
+    ids = banco_com_duas_turmas_de_nome_identico
+
+    resultado = _comum.resolver_turma_por_nome("Turma 8A", sala="sala-1")
+
+    assert resultado.erro is None
+    assert resultado.turma_id == ids["sala-1"]
+
+
+def test_sala_desempata_tambem_no_caminho_parcial(
+    banco_com_duas_turmas_de_nome_identico,
+):
+    """E' o caminho REAL: o modelo chama com "8A", nao com o nome completo."""
+    ids = banco_com_duas_turmas_de_nome_identico
+
+    resultado = _comum.resolver_turma_por_nome("8A", sala="sala_8A")
+
+    assert resultado.erro is None
+    assert resultado.turma_id == ids["sala_8A"]
+
+
+def test_sala_ignora_maiuscula_e_acento(banco_com_duas_turmas_de_nome_identico):
+    """Mesmo tratamento do nome: o modelo copia a sala do jeito que leu."""
+    ids = banco_com_duas_turmas_de_nome_identico
+
+    resultado = _comum.resolver_turma_por_nome("Turma 8A", sala="SALA_8A")
+
+    assert resultado.erro is None
+    assert resultado.turma_id == ids["sala_8A"]
+
+
+def test_sala_que_nao_existe_recusa_sem_escolher_sozinho(
+    banco_com_duas_turmas_de_nome_identico,
+):
+    """Sala errada nao pode virar "entao ignoro a sala e escolho uma": isso
+    reabriria o furo que a regra de ambiguidade existe pra fechar.
+    """
+    resultado = _comum.resolver_turma_por_nome("Turma 8A", sala="sala-99")
+
+    assert resultado.turma_id is None
+    assert resultado.erro["ok"] is False
+    assert "sala-99" in resultado.erro["erro"]
+
+
+def test_sala_vazia_se_comporta_como_sala_nao_informada(
+    banco_com_duas_turmas_de_nome_identico,
+):
+    """O modelo manda "" no lugar de omitir o parametro com frequencia."""
+    resultado = _comum.resolver_turma_por_nome("Turma 8A", sala="")
+
+    assert resultado.turma_id is None
+    assert "mais de uma turma" in resultado.erro["erro"]
+
+
+def test_sala_nao_atrapalha_quando_o_nome_ja_e_unico(banco_com_turmas_reais):
+    """Turma sem homonima continua resolvendo com a sala junto."""
+    ids = banco_com_turmas_reais
+
+    resultado = _comum.resolver_turma_por_nome("21TC", sala="sala-2")
+
+    assert resultado.erro is None
+    assert resultado.turma_id == ids["21TC"]
+
+
+def test_sala_errada_recusa_mesmo_com_nome_unico(banco_com_turmas_reais):
+    """Nome bate, sala nao: recusar e' o certo — o professor pode estar
+    pensando em outra turma, e gravar na que "sobrou" seria escolher sozinho.
+    """
+    resultado = _comum.resolver_turma_por_nome("21TC", sala="sala-99")
+
+    assert resultado.turma_id is None
+    assert resultado.erro["ok"] is False
+
+
+def test_erro_de_ambiguidade_ensina_o_modelo_a_usar_a_sala(
+    banco_com_duas_turmas_de_nome_identico,
+):
+    """A mensagem de ambiguidade tem que dizer COMO sair dela.
+
+    Sem esta instrucao o modelo vê a sala na lista de candidatas mas nao sabe
+    que pode devolve-la como argumento — foi exatamente o que aconteceu contra
+    o Gemini real em 07/08/2026.
+    """
+    resultado = _comum.resolver_turma_por_nome("Turma 8A")
+
+    assert "sala" in resultado.erro["erro"].lower()

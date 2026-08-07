@@ -106,7 +106,9 @@ def _buscar_conteudo_das_aulas(argumentos):
             "erro": "informe a turma das aulas. Não invente o nome dela.",
         }
 
-    turma_id, turma_canonica, erro = resolver_turma_por_nome(nome_turma)
+    turma_id, turma_canonica, erro = resolver_turma_por_nome(
+        nome_turma, sala=_texto(argumentos.get("sala"))
+    )
     if erro:
         return erro
 

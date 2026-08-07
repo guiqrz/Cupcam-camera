@@ -40,7 +40,9 @@ def _listar_alunos(argumentos):
     if not nome_turma:
         return {"ok": False, "erro": "informe a turma. Não invente o nome dela."}
 
-    turma_id, turma_canonica, erro = resolver_turma_por_nome(nome_turma)
+    turma_id, turma_canonica, erro = resolver_turma_por_nome(
+        nome_turma, sala=_texto(argumentos.get("sala"))
+    )
     if erro:
         return erro
 
@@ -107,7 +109,9 @@ def _ver_grade(argumentos):
     if not nome_turma:
         return {"ok": False, "erro": "informe a turma."}
 
-    turma_id, turma_canonica, erro = resolver_turma_por_nome(nome_turma)
+    turma_id, turma_canonica, erro = resolver_turma_por_nome(
+        nome_turma, sala=_texto(argumentos.get("sala"))
+    )
     if erro:
         return erro
 

@@ -101,13 +101,19 @@ def _erro_de_ambiguidade(nome_pedido, candidatas):
         "ok": False,
         "erro": (
             f"{nome_pedido!r} bate com mais de uma turma cadastrada: {descritas}. "
-            "Pergunte ao professor qual delas é — não escolha sozinho."
+            "Pergunte ao professor qual delas é — não escolha sozinho. "
+            "Quando ele responder, chame esta ferramenta de novo passando "
+            "também o parâmetro 'sala' com a sala que ele disse."
         ),
     }
 
 
-def resolver_turma_por_nome(nome, sugestao_extra=None):
+def resolver_turma_por_nome(nome, sugestao_extra=None, sala=None):
     """Acha a turma que o professor citou, com match parcial quando precisa.
+
+    `sala`, quando informada, filtra as turmas ANTES de qualquer regra de nome
+    (ver "Por que a sala existe", abaixo). Sala que nao existe RECUSA — nunca
+    reexecuta ignorando o filtro.
 
     A regra, nesta ordem:
 
@@ -142,6 +148,26 @@ def resolver_turma_por_nome(nome, sugestao_extra=None):
     quando ha' mais de uma resposta possivel, quem decide e' o professor, nao
     um palpite da ferramenta.
 
+    ## Por que a sala existe (achado contra o Gemini real em 07/08/2026)
+
+    A recusa por ambiguidade acima ja' citava a sala de cada candidata, mas o
+    professor nao tinha como USAR essa informacao: a busca so' aceitava o nome,
+    e as duas turmas do banco real se chamam exatamente 'Turma 8A'. Rodando o
+    portao da feature E, o professor respondeu a pergunta do proprio sistema
+    ("qual delas?") citando a sala — e recebeu a MESMA pergunta de volta. Um
+    beco sem saida: o sistema pedia uma informacao que nao conseguia receber, e
+    nenhuma resposta em linguagem natural resolvia.
+
+    A sala e' o criterio certo pra isso porque e' o que distingue turma neste
+    modelo (a camera fica fisicamente numa sala) e e' o que o professor
+    reconhece — e' a mesma coisa que a mensagem de ambiguidade ja' mostrava a
+    ele.
+
+    O filtro roda ANTES das regras 1-4, e nao como mais uma regra: assim a sala
+    restringe o universo e o que sobra passa pelas mesmas tres regras de
+    sempre, valendo tanto no caminho exato quanto no parcial sem duplicar
+    nenhuma delas.
+
     `sugestao_extra`, quando dado, e' anexado a mensagem de "turma nao
     encontrada" (nao a de ambiguidade). Existe porque uma ferramenta
     (adicionar_aulas) tem uma acao de recuperacao especifica ("crie a turma
@@ -157,6 +183,30 @@ def resolver_turma_por_nome(nome, sugestao_extra=None):
     alvo = _sem_acento(nome)
     with get_connection() as conn:
         linhas = conn.execute("SELECT id, nome, sala_id FROM turmas").fetchall()
+
+    # A sala filtra ANTES das regras de nome, entao ela restringe o universo
+    # em vez de competir com o nome: o que sobra passa pelas mesmas tres regras
+    # de sempre. E' o que faz a sala funcionar tanto no caminho exato quanto no
+    # parcial sem duplicar nenhuma delas.
+    sala_pedida = _texto(sala)
+    if sala_pedida:
+        alvo_sala = _sem_acento(sala_pedida)
+        linhas = [
+            linha for linha in linhas if _sem_acento(linha["sala_id"]) == alvo_sala
+        ]
+        if not linhas:
+            # Recusa em vez de reexecutar sem o filtro. Ignorar a sala aqui
+            # reabriria exatamente o furo que a regra de ambiguidade fecha: o
+            # professor citou uma sala pensando numa turma especifica, e
+            # resolver pela "que sobrou" seria escolher sozinho por ele.
+            return ResultadoBuscaTurma(None, None, {
+                "ok": False,
+                "erro": (
+                    f"não há turma cadastrada na sala {sala_pedida!r}. Confira "
+                    "a sala com o professor, ou use listar_turmas para ver as "
+                    "turmas que existem e em que sala cada uma fica."
+                ),
+            })
 
     exatas = [linha for linha in linhas if _sem_acento(linha["nome"]) == alvo]
 

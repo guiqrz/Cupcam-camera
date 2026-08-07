@@ -52,6 +52,23 @@ EXECUTORES = {
     "adicionar_aulas": turma._adicionar_aulas,
 }
 
+# Descricao do parametro `sala`, identica nas 6 ferramentas que resolvem turma
+# por nome. Uma constante, e nao seis copias do texto: e' instrucao de
+# comportamento pro modelo, e seis copias divergem na primeira vez que alguem
+# ajustar a frase em cinco lugares e esquecer o sexto.
+#
+# Existe por um beco sem saida achado contra o Gemini real em 07/08/2026: a
+# recusa por ambiguidade mostrava a sala de cada turma candidata, mas nao havia
+# parametro nenhum onde devolver essa sala — o professor respondia "a da
+# sala_8A" e recebia a mesma pergunta de volta, indefinidamente.
+_DESCRICAO_DA_SALA = (
+    "Sala da turma, e SÓ quando precisar desempatar. Se uma chamada anterior "
+    "recusou dizendo que o nome bate com mais de uma turma, mostre as salas ao "
+    "professor, pergunte qual é, e chame de novo com a sala que ele responder. "
+    "Nunca inventada e nunca deduzida: fora do caso de desempate, omita este "
+    "campo."
+)
+
 # Quem recebe os arquivos anexados a' mensagem. Fica explicito (e nao "toda
 # ferramenta ganha anexos") pra uma ferramenta futura nao passar a receber a
 # foto do aluno sem que alguem tenha decidido isso.
@@ -185,6 +202,7 @@ def declaracoes():
                         "type": "string",
                         "description": "Nome da turma, como aparece em listar_turmas.",
                     },
+                    "sala": {"type": "string", "description": _DESCRICAO_DA_SALA},
                 },
                 "required": ["turma"],
             },
@@ -227,6 +245,7 @@ def declaracoes():
                         "type": "string",
                         "description": "Nome da turma, como aparece em listar_turmas.",
                     },
+                    "sala": {"type": "string", "description": _DESCRICAO_DA_SALA},
                 },
                 "required": ["turma"],
             },
@@ -277,6 +296,7 @@ def declaracoes():
                             "escolha um número por conta própria."
                         ),
                     },
+                    "sala": {"type": "string", "description": _DESCRICAO_DA_SALA},
                 },
                 "required": ["turma"],
             },
@@ -322,6 +342,10 @@ def declaracoes():
                                         "Nome da turma, como aparece em "
                                         "listar_turmas."
                                     ),
+                                },
+                                "sala": {
+                                    "type": "string",
+                                    "description": _DESCRICAO_DA_SALA,
                                 },
                                 "foto": {
                                     "type": "string",
@@ -385,6 +409,13 @@ def declaracoes():
                         "type": "string",
                         "description": (
                             "Nome da turma nova. Omita para manter a atual."
+                        ),
+                    },
+                    "sala": {
+                        "type": "string",
+                        "description": (
+                            "Sala da turma NOVA (o destino da troca). "
+                            + _DESCRICAO_DA_SALA
                         ),
                     },
                     "foto": {
@@ -473,6 +504,7 @@ def declaracoes():
                             "cadastrada. Use listar_turmas se não tiver certeza."
                         ),
                     },
+                    "sala": {"type": "string", "description": _DESCRICAO_DA_SALA},
                     "aulas": _SCHEMA_DAS_AULAS,
                     "confirmado": {
                         "type": "boolean",
