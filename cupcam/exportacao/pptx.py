@@ -45,25 +45,56 @@ def _agrupar_em_slides(blocos):
     slides = []
     titulo_atual = None
     atuais = []
+    # True so' no instante em que o fechamento vem do TETO de volume (secao
+    # estourou o limite e continua na proxima). Serve pra distinguir esse
+    # fechamento do fechamento por Titulo/Separador legitimos la' embaixo.
+    continuacao_pendente = False
+    # False ate' o primeiro Titulo/Separador real aparecer. Sem isso, o
+    # fechar() inicial (chamado no primeiro Titulo do texto, quando ainda nao
+    # existe secao nenhuma aberta) tambem passaria no teste de "titulo sem
+    # corpo legitimo" e geraria um slide (None, []) fantasma no INICIO do
+    # arquivo — bug distinto do que este fix resolve, mas a mesma armadilha.
+    secao_aberta = False
 
     def fechar():
-        # Só fecha slide se houver conteudo real (blocos). Titulo sozinho (ex. "A (cont.)"
-        # quando a secao A terminou exatamente no multiplo do teto) gera slide vazio, que
-        # e' pior pra o aluno do que pular a continuacao.
-        if atuais:
+        nonlocal continuacao_pendente
+        # Suprime SO' dois casos de slide fantasma, nunca um titulo legitimo:
+        # 1) nenhuma secao foi aberta ainda (fechar() de "abertura", chamado
+        #    antes do primeiro bloco real existir);
+        # 2) a continuacao sintetica do corte por TETO de volume — quando uma
+        #    secao estoura o teto exatamente no fim (ex. secao com 10 itens =
+        #    o teto), o loop fecha o slide cheio, cria um titulo "X (cont.)"
+        #    pra continuar, e o proximo bloco real e' um Titulo ou Separador —
+        #    fecha de novo, agora vazio. Ninguem escreveu esse titulo, e'
+        #    artefato do corte por volume: suprimir e' correto.
+        #
+        # Um Titulo LEGITIMO sem corpo (professor escreveu so' "## Obs: ..."
+        # sem bullet embaixo) tem que SOBREVIVER mesmo vazio — e' a forma
+        # natural de redigir um titulo curto, e o aviso de "aula sem
+        # registro" (ferramenta buscar_conteudo_das_aulas, CLAUDE.md) chega
+        # assim com frequencia. Sumir com esse slide apaga o aviso do .pptx
+        # sem erro e sem rastro: o aluno recebe material que ESCONDE aula sem
+        # registro, exatamente o que o projeto proibe. Por isso so' suprime
+        # pelos dois sinais explicitos acima — nunca por inferir do texto do
+        # titulo (ex. checar " (cont.)" no titulo quebraria se um professor
+        # escrevesse "(cont.)" no proprio titulo dele).
+        if atuais or (secao_aberta and not continuacao_pendente):
             slides.append((titulo_atual, list(atuais)))
+        continuacao_pendente = False
 
     for bloco in blocos:
         if isinstance(bloco, Titulo):
             fechar()
             titulo_atual = bloco.texto
             atuais = []
+            secao_aberta = True
             continue
 
         if isinstance(bloco, Separador):
             fechar()
             titulo_atual = None
             atuais = []
+            secao_aberta = True
             continue
 
         atuais.append(bloco)
@@ -79,6 +110,7 @@ def _agrupar_em_slides(blocos):
             fechar()
             titulo_atual = f"{titulo_atual} (cont.)" if titulo_atual else None
             atuais = []
+            continuacao_pendente = True
 
     fechar()
     return slides
@@ -86,13 +118,16 @@ def _agrupar_em_slides(blocos):
 
 def _texto_do_bloco(bloco):
     # Invariante: so' Item e Paragrafo chegam aqui. Titulo e Separador sao consumidos
-    # por _agrupar_em_slides, nunca entram em blocos_do_slide. Um tipo novo de bloco
-    # sumiria do slide sem aviso sem este comentario.
+    # por _agrupar_em_slides, nunca entram em blocos_do_slide.
     if isinstance(bloco, Item):
         return f"• {bloco.texto}"
     if isinstance(bloco, Paragrafo):
         return bloco.texto
-    return ""
+    # Espelha o isinstance explicito do pdf.py: um tipo NOVO de bloco em
+    # markdown.py tem que estourar aqui, nao sumir do slide em silencio.
+    # Devolver "" faria o mesmo bug que o titulo sem corpo tinha — conteudo
+    # do material do aluno desaparecendo sem erro e sem rastro.
+    raise TypeError(f"bloco de tipo inesperado no material: {type(bloco).__name__}")
 
 
 def gerar_pptx(texto, titulo):
@@ -117,9 +152,15 @@ def gerar_pptx(texto, titulo):
     for titulo_do_slide, blocos_do_slide in _agrupar_em_slides(blocos):
         slide = apresentacao.slides.add_slide(layout_conteudo)
         slide.shapes.title.text = titulo_do_slide or titulo
-        slide.shapes.title.text_frame.paragraphs[0].runs[0].font.size = (
-            TAMANHO_DO_TITULO
-        )
+        # python-pptx nao cria run nenhum quando o texto do titulo e' "" — os
+        # dois "or titulo" acima cobrem o caso comum, mas se o titulo da capa
+        # (`titulo`) TAMBEM vier vazio, .runs fica vazio e o indice [0]
+        # estoura IndexError. A rota HTTP hoje sempre manda um titulo nao
+        # vazio, mas o gerador nao pode depender de quem chama pra nao
+        # crashar — ele tem que ser seguro sozinho.
+        runs = slide.shapes.title.text_frame.paragraphs[0].runs
+        if runs:
+            runs[0].font.size = TAMANHO_DO_TITULO
 
         corpo = slide.placeholders[1].text_frame
         corpo.word_wrap = True

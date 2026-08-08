@@ -8,7 +8,9 @@ import io
 
 import pytest
 from pptx import Presentation
+from pypdf import PdfReader
 
+from cupcam.exportacao.pdf import gerar_pdf
 from cupcam.exportacao.pptx import gerar_pptx
 
 
@@ -18,6 +20,18 @@ def _abrir(bytes_do_arquivo):
 
 def _textos_do_slide(slide):
     return [f.text_frame.text for f in slide.shapes if f.has_text_frame]
+
+
+def _todo_o_texto_do_pptx(bytes_do_arquivo):
+    apresentacao = _abrir(bytes_do_arquivo)
+    return " ".join(
+        " ".join(_textos_do_slide(s)) for s in apresentacao.slides
+    )
+
+
+def _todo_o_texto_do_pdf(bytes_do_arquivo):
+    leitor = PdfReader(io.BytesIO(bytes_do_arquivo))
+    return "".join(pagina.extract_text() for pagina in leitor.pages)
 
 
 def test_gera_arquivo_que_o_pptx_consegue_abrir():
@@ -120,3 +134,89 @@ def test_material_sem_titulo_no_teto_de_6_nao_gera_slide_vazio():
         f"Esperados 3 slides, obtive {len(apresentacao.slides)}. "
         f"Pode estar gerando slide vazio quando blocos caem no teto sem titulo."
     )
+
+
+def test_titulo_sem_corpo_aparece_no_slide():
+    """BLOQUEADOR: titulo sem bullet embaixo e' a forma natural de escrever um
+    aviso curto (ex. "aula sem registro" da ferramenta buscar_conteudo_das_aulas).
+
+    Reproducao real: material com um titulo de aviso no fim, sem nenhum bullet
+    ou paragrafo embaixo dele. O bug antigo (`if atuais:` puro) descartava esse
+    slide inteiro — o aviso desaparecia do .pptx sem erro e sem rastro,
+    enquanto o PDF (que escreve Titulo incondicionalmente) continuava certo.
+    """
+    texto = (
+        "# Material de estudo\n"
+        "## Aula de 06/08\n"
+        "- heranca genetica\n"
+        "- dominancia completa\n"
+        "\n"
+        "## Obs: as aulas de 07/08 e 08/08 nao tem registro"
+    )
+    todo_o_texto = _todo_o_texto_do_pptx(gerar_pptx(texto, "M"))
+    assert "Obs: as aulas de 07/08 e 08/08 nao tem registro" in todo_o_texto
+
+
+def test_pptx_e_pdf_carregam_o_mesmo_conteudo():
+    """Trava contra a divergencia entre formatos: qualquer trecho significativo
+    que exista num tem que existir no outro. E' este teste que impede o bug do
+    titulo sem corpo (ou qualquer bug parecido) de voltar sem ser notado —
+    testes que so' contam slides/paginas nao pegam perda de CONTEUDO.
+    """
+    texto = (
+        "# Material de estudo\n"
+        "## Aula de 06/08\n"
+        "- heranca genetica\n"
+        "- dominancia completa\n"
+        "\n"
+        "## Obs: as aulas de 07/08 e 08/08 nao tem registro"
+    )
+    texto_pptx = _todo_o_texto_do_pptx(gerar_pptx(texto, "Material"))
+    texto_pdf = _todo_o_texto_do_pdf(gerar_pdf(texto, "Material"))
+
+    trechos_significativos = [
+        "Aula de 06/08",
+        "heranca genetica",
+        "dominancia completa",
+        "Obs: as aulas de 07/08 e 08/08 nao tem registro",
+    ]
+    for trecho in trechos_significativos:
+        assert trecho in texto_pptx, f"'{trecho}' esta' no PDF mas sumiu do .pptx"
+        assert trecho in texto_pdf, f"'{trecho}' esta' no .pptx mas sumiu do PDF"
+
+
+def test_slide_de_continuacao_sintetico_continua_suprimido():
+    """O bug ANTERIOR (slide "(cont.)" fantasma quando a secao estoura
+    exatamente no multiplo do teto) nao pode voltar com este fix. A correcao
+    do bug atual precisa distinguir os dois casos, nao so' remover o `if`.
+    """
+    texto = "# A\n" + "\n".join(f"- x{n}" for n in range(10)) + "\n# B\n- y"
+    apresentacao = _abrir(gerar_pptx(texto, "M"))
+
+    # 3 slides: capa, secao A (10 blocos, atinge teto), e secao B — sem
+    # slide vazio "A (cont.)" no meio.
+    assert len(apresentacao.slides) == 3
+    titulos = [" ".join(_textos_do_slide(s)) for s in apresentacao.slides]
+    assert not any("(cont.)" in t for t in titulos)
+
+
+def test_bloco_de_tipo_desconhecido_levanta_typeerror():
+    """Alinha o .pptx com o pdf.py: tipo novo de bloco tem que estourar, nao
+    sumir do slide em silencio (mesmo modo de falha do bug do titulo sem corpo).
+    """
+    from cupcam.exportacao.pptx import _texto_do_bloco
+
+    class _BlocoDesconhecido:
+        pass
+
+    with pytest.raises(TypeError):
+        _texto_do_bloco(_BlocoDesconhecido())
+
+
+def test_titulo_vazio_nao_crasha():
+    """`.runs[0]` estoura IndexError quando python-pptx nao cria run pra
+    texto vazio. O gerador tem que ser seguro sozinho, sem depender de quem
+    chama (a rota HTTP) pra nunca mandar titulo vazio.
+    """
+    apresentacao = _abrir(gerar_pptx("# Aula\n- ponto", ""))
+    assert len(apresentacao.slides) >= 1
