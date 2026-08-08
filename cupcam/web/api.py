@@ -18,11 +18,14 @@ config.API_KEY (definir CUPCAM_API_KEY no ambiente no dia — ver config.py).
 Rodar localmente:  py -m uvicorn cupcam.web.api:app --port 8000
 """
 
+import datetime
+import re
 import secrets
 import sqlite3
 
 from fastapi import (
     BackgroundTasks,
+    Body,
     Depends,
     FastAPI,
     File,
@@ -40,6 +43,7 @@ from cupcam import modos
 from cupcam.audio.comando_audio import escrever_comando_audio, ler_comando_audio
 from cupcam.audio.gravacao import apagar_wavs_da_sessao, listar_wavs_da_sessao
 from cupcam.config import API_KEY, AUDIO_DIR, COMANDO_AUDIO_PATH
+from cupcam.exportacao import gerar_pdf, gerar_pptx
 from cupcam.ia import anexos_pendentes
 from cupcam.ia import ferramentas as ferramentas_ia
 from cupcam.ia import chat as chat_ia
@@ -1330,3 +1334,92 @@ def editar_conteudo_da_aula(sessao_id: int, corpo: ConteudoEditado):
             status_code=404, detail=f"sessao {sessao_id} ainda nao tem conteudo registrado"
         )
     return banco.buscar_conteudo_da_sessao(sessao_id)
+
+
+# ---------------------------------------------------------- exportacao (IA)
+
+# Teto do material aceito pra exportar. Material real tem ~3 KB; 100 KB e' 30x
+# de folga e ainda impede que um texto absurdo consuma memoria montando slide.
+# O LimitadorDeCorpo global (~9 MB) e' rede externa, dimensionado pra foto e
+# anexo — este teto e' o desta rota.
+TAMANHO_MAXIMO_MATERIAL_CARACTERES = 100_000
+
+_FORMATOS_DE_EXPORTACAO = {
+    "pdf": (
+        gerar_pdf,
+        "application/pdf",
+        "pdf",
+    ),
+    "pptx": (
+        gerar_pptx,
+        "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        "pptx",
+    ),
+}
+
+# So' o que e' seguro num nome de arquivo e num header. O resto vira hifen.
+_CARACTERES_DO_NOME = re.compile(r"[^A-Za-z0-9 \-]+")
+
+# Teto do trecho sanitizado do titulo dentro do nome do arquivo. Nao e' sobre
+# seguranca (a sanitizacao acima ja' cuida disso) — e' so' pra nome de arquivo
+# nao ficar absurdamente longo se o professor colar um titulo gigante.
+TAMANHO_MAXIMO_NOME_ARQUIVO_CARACTERES = 60
+
+
+def _nome_do_arquivo(titulo, extensao):
+    """Nome de arquivo seguro a partir de um titulo que veio do cliente.
+
+    O titulo vai pro header Content-Disposition. Um titulo com aspas ou \r\n
+    quebraria o header — header injection e' bug de seguranca real. Aqui sobra
+    apenas letra, numero, espaco e hifen.
+    """
+    limpo = _CARACTERES_DO_NOME.sub("-", titulo or "").strip(" -")
+    limpo = limpo[:TAMANHO_MAXIMO_NOME_ARQUIVO_CARACTERES]
+    base = f"material-{datetime.date.today().isoformat()}"
+    if limpo:
+        base = f"{base}-{limpo.replace(' ', '-')}"
+    return f"{base}.{extensao}"
+
+
+@app.post("/ia/exportar")
+def exportar_material(corpo: dict = Body(...)):
+    """Transforma o material escrito no chat em .pptx ou PDF.
+
+    Recebe o TEXTO pronto, e nao um id de sessao ou turma: o professor le' e
+    aprova o material na conversa antes de qualquer coisa sair pro aluno. Se
+    esta rota pudesse buscar sozinha no banco, existiria um caminho de gerar
+    material sem ninguem ter lido — a trava humana da feature E morreria em
+    silencio.
+
+    Nada e' persistido: sem arquivo em disco, sem linha no banco, sem log do
+    conteudo. Gera em memoria, devolve, esquece.
+    """
+    texto = (corpo.get("texto") or "").strip()
+    if not texto:
+        raise HTTPException(status_code=400, detail="não há material para exportar")
+
+    if len(texto) > TAMANHO_MAXIMO_MATERIAL_CARACTERES:
+        raise HTTPException(
+            status_code=413, detail="este material é grande demais para exportar"
+        )
+
+    formato = (corpo.get("formato") or "").strip().lower()
+    if formato not in _FORMATOS_DE_EXPORTACAO:
+        raise HTTPException(
+            status_code=400, detail="formato inválido: use 'pdf' ou 'pptx'"
+        )
+
+    gerador, tipo_de_midia, extensao = _FORMATOS_DE_EXPORTACAO[formato]
+    titulo = (corpo.get("titulo") or "").strip() or "Material de estudo"
+
+    try:
+        dados = gerador(texto, titulo)
+    except ValueError as erro:
+        raise HTTPException(status_code=400, detail=str(erro))
+
+    nome = _nome_do_arquivo(corpo.get("titulo") or "", extensao)
+    return Response(
+        content=dados,
+        media_type=tipo_de_midia,
+        headers={"Content-Disposition": f'attachment; filename="{nome}"'},
+    )
