@@ -7,7 +7,7 @@ daqui vai pro ALUNO, entao precisa ser auditavel linha a linha.
 """
 
 from cupcam.exportacao.markdown import analisar_markdown
-# from cupcam.exportacao.pdf import gerar_pdf
-# from cupcam.exportacao.pptx import gerar_pptx
+from cupcam.exportacao.pdf import gerar_pdf
+from cupcam.exportacao.pptx import gerar_pptx
 
-__all__ = ["analisar_markdown"]  # , "gerar_pdf", "gerar_pptx"]
+__all__ = ["analisar_markdown", "gerar_pdf", "gerar_pptx"]
