@@ -19,7 +19,7 @@ from fastapi.testclient import TestClient
 import cupcam.persistencia.banco as banco
 import cupcam.web.api as api
 from cupcam import modos
-from cupcam.exportacao.pdf import FonteIndisponivelError
+from cupcam.exportacao.fonte import FonteIndisponivelError
 from cupcam.web.api import LimitadorDeCorpo
 
 CHAVE_TESTE = "chave-de-teste"

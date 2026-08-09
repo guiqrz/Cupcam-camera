@@ -11,15 +11,25 @@ Detalhe que so' o teste real revelou: o primeiro caractere a quebrar foi o
 TRAVESSAO ("—"), que o modelo usa o tempo todo — nao o "a til". Acento latino
 cabe no Latin-1; travessao nao. Um teste so' com "ao" teria passado.
 
-O fpdf2 2.8.7 NAO empacota mais DejaVuSans (a pasta do pacote nao tem .ttf).
-Daí a busca por fonte do sistema abaixo.
-"""
+A FONTE VEM DO PACOTE, NAO DO SISTEMA (09/08/2026)
+---------------------------------------------------
+Ate' 08/08 este modulo caçava `C:\\Windows\\Fonts\\arial.ttf` e caia pro
+DejaVuSans do matplotlib — o que funciona na maquina do professor e falha em
+qualquer outro lugar (servidor Linux, Windows sem Arial, container), e ainda
+dependia do matplotlib, que NAO e' dependencia declarada. Agora usa a mesma
+Poppins embarcada do `pdf_slides.py` (ver `fonte.py`): o A4 e o 16:9 sao dois
+formatos do MESMO material e o professor compara os dois lado a lado, entao
+tipografia diferente entre eles seria diferenca sem motivo.
 
-import os
+O subset embarcado foi conferido em 09/08/2026 e tem os glifos que este modulo
+usa alem do texto do modelo: o BULLET ("•", montado aqui em `Item`), travessao,
+aspas curvas e reticencias. O bullet e' o especifico daqui — o slide nao usa.
+"""
 
 from fpdf import FPDF
 from fpdf.enums import XPos, YPos
 
+from cupcam.exportacao.fonte import NOME_DA_FONTE, registrar_fonte
 from cupcam.exportacao.markdown import (
     Item,
     Paragrafo,
@@ -33,70 +43,27 @@ TAMANHO_DO_TITULO = 16
 TAMANHO_DO_CORPO = 11
 ALTURA_DA_LINHA_MM = 6
 
-# Ordem deliberada: Arial e' garantida no Windows, que e' o ambiente real do
-# projeto. O matplotlib traz DejaVuSans mas NAO e' dependencia declarada — pode
-# sumir numa limpeza de ambiente sem ninguem notar.
-_CAMINHOS_DE_FONTE = (
-    r"C:\Windows\Fonts\arial.ttf",
-    r"C:\Windows\Fonts\segoeui.ttf",
-)
-
-
-class FonteIndisponivelError(RuntimeError):
-    """Nenhuma fonte Unicode foi encontrada.
-
-    Falhar alto de proposito: gerar o PDF com a fonte interna Latin-1 poria
-    material com acento quebrado na mao do aluno, e ninguem do outro lado tem
-    como perceber que o arquivo saiu errado.
-    """
-
-
-def _localizar_fonte():
-    for caminho in _CAMINHOS_DE_FONTE:
-        if os.path.exists(caminho):
-            return caminho
-
-    # Ultima tentativa: o matplotlib empacota DejaVuSans.
-    try:
-        import matplotlib
-
-        caminho = os.path.join(
-            os.path.dirname(matplotlib.__file__),
-            "mpl-data",
-            "fonts",
-            "ttf",
-            "DejaVuSans.ttf",
-        )
-        if os.path.exists(caminho):
-            return caminho
-    except ImportError:
-        pass
-
-    raise FonteIndisponivelError(
-        "nenhuma fonte Unicode encontrada para gerar o PDF; "
-        "sem ela o material sairia com os acentos quebrados"
-    )
-
 
 def gerar_pdf(texto, titulo):
     """Bytes de um PDF com o material.
 
     Levanta ValueError se o material esta' vazio, e FonteIndisponivelError se
-    nao ha' fonte Unicode no sistema.
+    a fonte embarcada sumiu do pacote.
     """
     blocos = analisar_markdown(texto)
     if not blocos:
         raise ValueError("o material está vazio")
 
-    caminho_da_fonte = _localizar_fonte()
-
     pdf = FPDF()
     pdf.set_auto_page_break(auto=True, margin=MARGEM_MM)
     pdf.set_margins(MARGEM_MM, MARGEM_MM, MARGEM_MM)
-    pdf.add_font("material", "", caminho_da_fonte)
+    registrar_fonte(pdf)
     pdf.add_page()
 
-    pdf.set_font("material", size=TAMANHO_DO_TITULO)
+    # Titulo do documento no peso 600: com a Poppins ha' negrito de verdade,
+    # entao a hierarquia nao depende so' do tamanho como dependia com a Arial
+    # de peso unico.
+    pdf.set_font(NOME_DA_FONTE, "B", size=TAMANHO_DO_TITULO)
     pdf.multi_cell(0, ALTURA_DA_LINHA_MM + 2, titulo, new_x=XPos.LMARGIN, new_y=YPos.NEXT)
     pdf.ln(4)
 
@@ -107,7 +74,7 @@ def gerar_pdf(texto, titulo):
 
         if isinstance(bloco, Titulo):
             pdf.ln(3)
-            pdf.set_font("material", size=TAMANHO_DO_TITULO - 2)
+            pdf.set_font(NOME_DA_FONTE, "B", size=TAMANHO_DO_TITULO - 2)
             pdf.multi_cell(0, ALTURA_DA_LINHA_MM, bloco.texto, new_x=XPos.LMARGIN, new_y=YPos.NEXT)
             pdf.ln(1)
             continue
@@ -120,7 +87,7 @@ def gerar_pdf(texto, titulo):
         if not isinstance(bloco, (Item, Paragrafo)):
             raise TypeError(f"bloco de tipo inesperado no material: {type(bloco).__name__}")
 
-        pdf.set_font("material", size=TAMANHO_DO_CORPO)
+        pdf.set_font(NOME_DA_FONTE, size=TAMANHO_DO_CORPO)
         conteudo = f"• {bloco.texto}" if isinstance(bloco, Item) else bloco.texto
         pdf.multi_cell(0, ALTURA_DA_LINHA_MM, conteudo, new_x=XPos.LMARGIN, new_y=YPos.NEXT)
 
