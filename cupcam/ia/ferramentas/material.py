@@ -30,7 +30,10 @@ Dai as duas regras que governam o retorno:
 
 from cupcam.ia.continuidade import FONTE_SEM_MATERIAL, aulas_uteis
 from cupcam.ia.ferramentas._comum import _texto, resolver_turma_por_nome
-from cupcam.persistencia.banco import listar_sessoes_da_turma_com_conteudo
+from cupcam.persistencia.banco import (
+    listar_sessoes_da_turma_com_conteudo,
+    listar_sessoes_por_id_com_conteudo,
+)
 
 # Quantas aulas pra tras quando o professor nao diz. Tres cobre "a materia da
 # prova" sem encher o contexto do modelo.
@@ -53,6 +56,53 @@ def _quantidade_valida(valor):
     if valor < 1:
         return QUANTIDADE_PADRAO
     return min(valor, QUANTIDADE_MAXIMA)
+
+
+def _sessao_ids_validos(valor):
+    """Lista de ids inteiros, ou None quando nao ha pedido por anexo.
+
+    Devolve `(ids, erro)`. Ao contrario de `_quantidade_valida`, que assume o
+    padrao quando o modelo erra o tipo, aqui um valor invalido RECUSA: o padrao
+    de "quantidade" e' um palpite inofensivo, mas ignorar um `sessao_ids` que
+    veio torto significaria montar material de aulas diferentes das que o
+    professor anexou — e ele nao teria como perceber.
+
+    `bool` e' checado antes de `int` porque em Python `True` e' `int` e viraria
+    a sessao de id 1, silenciosamente.
+    """
+    if valor is None:
+        return None, None
+
+    if not isinstance(valor, (list, tuple)):
+        return None, {
+            "ok": False,
+            "erro": (
+                "sessao_ids deve ser uma lista de números (os ids das aulas "
+                "anexadas). Se o professor não anexou aulas, omita o campo."
+            ),
+        }
+
+    ids = []
+    for bruto in valor:
+        if isinstance(bruto, bool) or not isinstance(bruto, int):
+            return None, {
+                "ok": False,
+                "erro": (
+                    f"sessao_ids tem um valor inválido ({bruto!r}). Use apenas "
+                    "os ids numéricos das aulas anexadas — nunca invente um id."
+                ),
+            }
+        ids.append(bruto)
+
+    # Lista vazia e' AUSENCIA, nao pedido: o modelo manda [] com frequencia
+    # quando o professor nao anexou nada, e recusar seria quebrar o caminho
+    # normal por causa de um campo que ele nem devia ter mandado.
+    if not ids:
+        return None, None
+
+    # Ordem preservada, duplicata fora: anexar a mesma aula duas vezes nao pode
+    # repetir a materia dela no material do aluno.
+    return list(dict.fromkeys(ids)), None
 
 
 def _data_da_aula(registro):
@@ -112,35 +162,93 @@ def _buscar_conteudo_das_aulas(argumentos):
     if erro:
         return erro
 
-    quantidade = _quantidade_valida(argumentos.get("quantidade"))
+    sessao_ids, erro_ids = _sessao_ids_validos(argumentos.get("sessao_ids"))
+    if erro_ids:
+        return erro_ids
 
-    # Le exatamente as N ultimas SESSOES que ACONTECERAM (nao as N ultimas com
-    # linha de conteudo — listar_conteudos_da_turma faria o corte a partir da
-    # linha, e uma sessao sem linha nenhuma sumiria em silencio, deixando uma
-    # aula mais antiga entrar no lugar dela sem aviso). O corte e' aqui, antes
-    # do filtro de aula util: e' o que impede a busca de andar pra tras pra
-    # completar a conta.
-    registros = listar_sessoes_da_turma_com_conteudo(turma_id, limite=quantidade)
+    if sessao_ids is not None:
+        # Os dois caminhos sao EXCLUSIVOS. Com os dois preenchidos nao da' pra
+        # saber se o professor quer as aulas que anexou ou as ultimas N — e
+        # escolher um em silencio entregaria material de um intervalo que ele
+        # nao pediu.
+        if argumentos.get("quantidade") is not None:
+            return {
+                "ok": False,
+                "erro": (
+                    "não dá para usar 'quantidade' junto com aulas anexadas. "
+                    "Use as aulas que o professor anexou, ou pergunte a ele "
+                    "quantas aulas quer — nunca as duas coisas."
+                ),
+            }
+
+        registros = listar_sessoes_por_id_com_conteudo(sessao_ids, turma_id=turma_id)
+
+        # Comparar os tamanhos e' o que revela id inexistente OU sessao de
+        # outra turma: os dois somem da consulta do mesmo jeito. Recusa em vez
+        # de seguir com as que sobraram — material a menos, sem aviso, e' o
+        # modo de falha que a feature E inteira existe pra impedir.
+        if len(registros) != len(sessao_ids):
+            achados = {registro.get("sessao_id") for registro in registros}
+            faltando = [str(i) for i in sessao_ids if i not in achados]
+            return {
+                "ok": False,
+                "erro": (
+                    f"não encontrei estas aulas na turma {turma_canonica}: "
+                    f"{', '.join(faltando)}. Confira se as aulas anexadas são "
+                    "mesmo dessa turma antes de montar o material."
+                ),
+            }
+
+        quantidade = len(registros)
+    else:
+        quantidade = _quantidade_valida(argumentos.get("quantidade"))
+
+        # Le exatamente as N ultimas SESSOES que ACONTECERAM (nao as N ultimas
+        # com linha de conteudo — listar_conteudos_da_turma faria o corte a
+        # partir da linha, e uma sessao sem linha nenhuma sumiria em silencio,
+        # deixando uma aula mais antiga entrar no lugar dela sem aviso). O
+        # corte e' aqui, antes do filtro de aula util: e' o que impede a busca
+        # de andar pra tras pra completar a conta.
+        registros = listar_sessoes_da_turma_com_conteudo(turma_id, limite=quantidade)
 
     # Reusa o filtro da feature D de proposito. Duas regras de "aula util"
     # fariam a tela do 'onde parei' e este material discordarem sobre o que
-    # existe no historico da turma. Sem `limite` aqui: `registros` ja' veio
-    # cortado nas N sessoes certas, e reaplicar um teto em cima do resultado
-    # filtrado truncaria em silencio se um dia esta funcao passar a ler mais
-    # registros do que `quantidade` antes de filtrar.
-    uteis = aulas_uteis(registros)
+    # existe no historico da turma.
+    #
+    # `limite=None` E' OBRIGATORIO AQUI — nao e' redundancia (achado no review
+    # de 09/08/2026). `aulas_uteis` tem `limite=LIMITE_DE_AULAS` (5) como
+    # PADRAO, pro card "onde parei" da feature D, que mostra poucas aulas.
+    # Omitir o argumento ATIVA esse teto em vez de desliga-lo, e aqui o teto e'
+    # `QUANTIDADE_MAXIMA` (10). O estrago nao era so' material a menos: as
+    # aulas cortadas caem em `registros - uteis`, ou seja, viram
+    # `aulas_sem_registro`, e o `aviso` passa a AFIRMAR ao professor que elas
+    # nao tinham conteudo registrado — quando tinham. Esconder aula COM
+    # registro e mentir no aviso sao as duas travas que esta ferramenta existe
+    # pra sustentar, e o professor nao tem como auditar nenhuma das duas.
+    #
+    # `registros` ja' veio cortado nas N sessoes certas (por `limite=quantidade`
+    # na consulta, ou pelos `sessao_ids` que ele anexou), entao o corte correto
+    # ja aconteceu antes desta linha.
+    uteis = aulas_uteis(registros, limite=None)
     # Identidade por objeto, nao pelo `id` da linha de conteudo: sessao sem
     # linha nenhuma tem `id` None, e duas delas colidiriam num set de ids.
     ids_uteis = {id(registro) for registro in uteis}
 
     if not uteis:
+        # O texto muda com o caminho: dizer "as últimas 2 aulas" pra quem
+        # anexou aulas especificas descreveria um pedido que ele nao fez.
+        quais = (
+            f"nenhuma das {quantidade} aulas anexadas"
+            if sessao_ids is not None
+            else f"nenhuma das últimas {quantidade} aulas"
+        )
         return {
             "ok": False,
             "erro": (
-                f"nenhuma das últimas {quantidade} aulas da turma {turma_canonica} "
-                "tem conteúdo registrado. Diga isso ao professor e sugira que "
-                "ele registre o conteúdo na tela do relatório da aula — não "
-                "monte o material sem esses registros."
+                f"{quais} da turma {turma_canonica} tem conteúdo registrado. "
+                "Diga isso ao professor e sugira que ele registre o conteúdo "
+                "na tela do relatório da aula — não monte o material sem "
+                "esses registros."
             ),
         }
 
@@ -183,10 +291,11 @@ def _buscar_conteudo_das_aulas(argumentos):
     if sem_registro:
         # Instrucao, nao decoracao: sem esta frase o modelo trata a lista menor
         # como o intervalo inteiro e o professor nunca fica sabendo do buraco.
+        origem = "aulas anexadas" if sessao_ids is not None else f"últimas {quantidade} aulas"
         resposta["aviso"] = (
-            f"{len(sem_registro)} das últimas {quantidade} aulas não têm "
-            "conteúdo registrado e ficaram de fora. DIGA isso ao professor, "
-            "citando as datas, antes de entregar o material."
+            f"{len(sem_registro)} das {origem} não têm conteúdo registrado e "
+            "ficaram de fora. DIGA isso ao professor, citando as datas, antes "
+            "de entregar o material."
         )
 
     return resposta

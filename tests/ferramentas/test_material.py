@@ -186,10 +186,22 @@ def test_quantidade_padrao_e_tres(banco_com_muitas_aulas):
 
 def test_quantidade_acima_do_teto_e_cortada(banco_com_muitas_aulas):
     """Teto de 10: o prompt cresce por aula, e material do semestre inteiro
-    vira resumo generico inutil."""
+    vira resumo generico inutil.
+
+    A igualdade e' deliberada, nao `<=`. Com `<=` este teste passava enquanto a
+    ferramenta devolvia 5 aulas de 10 pedidas (review de 09/08/2026): o teto de
+    outra feature entrava por um argumento omitido, e as 5 cortadas ainda eram
+    declaradas ao professor como "sem conteudo registrado". Uma assercao frouxa
+    aqui esconde exatamente o modo de falha que a feature E existe pra impedir.
+    """
     resultado = material._buscar_conteudo_das_aulas({"turma": "8A", "quantidade": 999})
 
-    assert len(resultado["aulas"]) <= material.QUANTIDADE_MAXIMA
+    assert len(resultado["aulas"]) == material.QUANTIDADE_MAXIMA
+    # Todas as 12 aulas da fixture TEM registro: nenhuma pode aparecer como
+    # ausente. Quem foi cortada pelo teto ficou de fora do intervalo pedido —
+    # nao e' aula "sem conteudo", e chama-la assim seria mentir no aviso.
+    assert resultado["aulas_sem_registro"] == []
+    assert "aviso" not in resultado
 
 
 def test_quantidade_invalida_cai_no_padrao(banco_com_muitas_aulas):

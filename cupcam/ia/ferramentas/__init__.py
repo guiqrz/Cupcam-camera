@@ -296,6 +296,21 @@ def declaracoes():
                             "escolha um número por conta própria."
                         ),
                     },
+                    "sessao_ids": {
+                        "type": "array",
+                        "items": {"type": "integer"},
+                        "description": (
+                            "Ids das aulas que o professor ANEXOU nesta "
+                            "mensagem. Use SEMPRE que houver aula anexada e o "
+                            "pedido for material de estudo: o material sai do "
+                            "conteúdo registrado dessas aulas, e não do texto "
+                            "da transcrição delas. Os ids aparecem no bloco de "
+                            "aulas anexadas do contexto — nunca invente um id, "
+                            "e nunca use ids de aulas que o professor não "
+                            "anexou. Quando usar este campo, NÃO mande "
+                            "'quantidade': as aulas já estão escolhidas."
+                        ),
+                    },
                     "sala": {"type": "string", "description": _DESCRICAO_DA_SALA},
                 },
                 "required": ["turma"],

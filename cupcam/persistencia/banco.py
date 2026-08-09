@@ -1369,6 +1369,73 @@ def listar_conteudos_da_turma(turma_id, limite=20):
     return resultado
 
 
+def _linha_de_conteudo(linha):
+    """Linha crua da consulta -> dict com `topicos` ja' desserializado.
+
+    Compartilhada pelas duas consultas de conteudo por sessao: `topicos_json`
+    invalido vira lista vazia em vez de estourar, porque uma aula com JSON
+    corrompido nao pode derrubar o material das outras.
+    """
+    item = dict(linha)
+    bruto = item.pop("topicos_json")
+    try:
+        topicos = json.loads(bruto) if bruto is not None else []
+    except (TypeError, ValueError):
+        topicos = []
+    item["topicos"] = topicos if isinstance(topicos, list) else []
+    return item
+
+
+def listar_sessoes_por_id_com_conteudo(sessao_ids, turma_id=None):
+    """As sessoes pedidas por ID, com o conteudo registrado quando existe.
+
+    Irma de `listar_sessoes_da_turma_com_conteudo`: mesmos campos e mesma
+    semantica de `id` None ("a sessao nunca foi processada"), mas o corte vem
+    de uma LISTA DE IDS em vez do "ultimas N da turma". Serve o caminho em que
+    o professor ANEXA aulas especificas no chat (09/08/2026) — ele escolheu os
+    chips na tela, entao nao ha "ultimas N" nenhuma pra pedir.
+
+    `turma_id` filtra por turma quando informado. Nao e' redundante com a
+    checagem de quem chama: o material sai com o nome de uma turma no topo, e
+    uma sessao de outra turma dentro dele viraria materia que aquela turma
+    nunca teve. Quem chama compara os tamanhos pra saber se algo foi barrado.
+
+    A ordem e' cronologica (mais recente primeiro), NAO a ordem dos ids
+    recebidos: o professor clica nos chips em qualquer ordem, e o aluno le' a
+    materia na sequencia em que ela foi dada.
+
+    Lista vazia devolve lista vazia, sem ir ao banco — um `IN ()` vazio e' erro
+    de sintaxe no SQLite.
+    """
+    ids = list(sessao_ids or [])
+    if not ids:
+        return []
+
+    # Placeholders parametrizados, nunca interpolacao: os ids chegam de fora
+    # (o modelo os repassa do que a tela mandou).
+    marcadores = ",".join("?" for _ in ids)
+    condicao_de_turma = " AND s.turma_id = ?" if turma_id is not None else ""
+    parametros = [*ids, turma_id] if turma_id is not None else ids
+
+    with get_connection() as conn:
+        linhas = conn.execute(
+            "SELECT c.id, c.topicos_json, c.resumo, c.ate_onde, "
+            "       c.fonte, c.modelo, c.gerado_em, c.editado_em, "
+            "       s.id AS sessao_id, "
+            "       s.iniciada_em AS sessao_iniciada_em, "
+            "       materias.nome AS materia "
+            "FROM sessoes s "
+            "LEFT JOIN conteudos_aula c ON c.sessao_id = s.id "
+            "LEFT JOIN aulas ON aulas.id = s.aula_id "
+            "LEFT JOIN materias ON materias.id = aulas.materia_id "
+            f"WHERE s.id IN ({marcadores}){condicao_de_turma} "
+            "ORDER BY s.iniciada_em DESC, s.id DESC",
+            parametros,
+        ).fetchall()
+
+    return [_linha_de_conteudo(linha) for linha in linhas]
+
+
 def listar_sessoes_da_turma_com_conteudo(turma_id, limite=20):
     """As N ultimas SESSOES (aulas que aconteceram) de uma turma, com o
     conteudo registrado quando existe.
@@ -1420,14 +1487,4 @@ def listar_sessoes_da_turma_com_conteudo(turma_id, limite=20):
             (turma_id, limite),
         ).fetchall()
 
-    resultado = []
-    for linha in linhas:
-        item = dict(linha)
-        bruto = item.pop("topicos_json")
-        try:
-            topicos = json.loads(bruto) if bruto is not None else []
-        except (TypeError, ValueError):
-            topicos = []
-        item["topicos"] = topicos if isinstance(topicos, list) else []
-        resultado.append(item)
-    return resultado
+    return [_linha_de_conteudo(linha) for linha in linhas]
