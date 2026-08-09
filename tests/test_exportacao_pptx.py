@@ -204,13 +204,13 @@ def test_bloco_de_tipo_desconhecido_levanta_typeerror():
     """Alinha o .pptx com o pdf.py: tipo novo de bloco tem que estourar, nao
     sumir do slide em silencio (mesmo modo de falha do bug do titulo sem corpo).
     """
-    from cupcam.exportacao.pptx import _texto_do_bloco
+    from cupcam.exportacao.secoes import texto_do_bloco
 
     class _BlocoDesconhecido:
         pass
 
     with pytest.raises(TypeError):
-        _texto_do_bloco(_BlocoDesconhecido())
+        texto_do_bloco(_BlocoDesconhecido())
 
 
 def test_titulo_vazio_nao_crasha():

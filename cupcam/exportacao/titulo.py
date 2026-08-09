@@ -104,7 +104,12 @@ def derivar_titulo(blocos, padrao=""):
         None,
     )
     if primeiro_item is not None:
-        return primeiro_item.texto
+        # Cortado igual ao paragrafo logo abaixo. Passou despercebido ate' o
+        # review de 09/08/2026: um topico de 197 caracteres virava titulo
+        # inteiro, a 32pt, enquanto o mesmo texto como Paragrafo era cortado em
+        # 45. E' o caminho MAIS comum dos dois (topico de aula chega como
+        # Item), justamente o que escapava da regra.
+        return _cortar_na_palavra(primeiro_item.texto)
 
     primeiro_paragrafo = next(
         (

@@ -43,7 +43,7 @@ from cupcam import modos
 from cupcam.audio.comando_audio import escrever_comando_audio, ler_comando_audio
 from cupcam.audio.gravacao import apagar_wavs_da_sessao, listar_wavs_da_sessao
 from cupcam.config import API_KEY, AUDIO_DIR, COMANDO_AUDIO_PATH
-from cupcam.exportacao import gerar_pdf, gerar_pptx
+from cupcam.exportacao import gerar_pdf, gerar_pdf_slides, gerar_pptx
 from cupcam.ia import anexos_pendentes
 from cupcam.ia import ferramentas as ferramentas_ia
 from cupcam.ia import chat as chat_ia
@@ -1350,6 +1350,14 @@ _FORMATOS_DE_EXPORTACAO = {
         "application/pdf",
         "pdf",
     ),
+    # Slides em PDF: o professor nao tem PowerPoint, e um PDF 16:9 "Apresenta"
+    # sozinho no leitor. Extensao `.pdf` como o irmao acima, mas com "-slides"
+    # no nome do arquivo pra que os dois nao se confundam na pasta Downloads.
+    "pdf-slides": (
+        gerar_pdf_slides,
+        "application/pdf",
+        "pdf",
+    ),
     "pptx": (
         gerar_pptx,
         "application/vnd.openxmlformats-officedocument.presentationml.presentation",
@@ -1366,16 +1374,19 @@ _CARACTERES_DO_NOME = re.compile(r"[^A-Za-z0-9 \-]+")
 TAMANHO_MAXIMO_NOME_ARQUIVO_CARACTERES = 60
 
 
-def _nome_do_arquivo(titulo, extensao):
+def _nome_do_arquivo(titulo, extensao, sufixo=""):
     """Nome de arquivo seguro a partir de um titulo que veio do cliente.
 
     O titulo vai pro header Content-Disposition. Um titulo com aspas ou \r\n
     quebraria o header — header injection e' bug de seguranca real. Aqui sobra
     apenas letra, numero, espaco e hifen.
+
+    `sufixo` distingue formatos que compartilham extensao (o PDF documento e o
+    PDF de slides). Ele vem de constante nossa, nunca do cliente.
     """
     limpo = _CARACTERES_DO_NOME.sub("-", titulo or "").strip(" -")
     limpo = limpo[:TAMANHO_MAXIMO_NOME_ARQUIVO_CARACTERES]
-    base = f"material-{datetime.date.today().isoformat()}"
+    base = f"material-{datetime.date.today().isoformat()}{sufixo}"
     if limpo:
         base = f"{base}-{limpo.replace(' ', '-')}"
     return f"{base}.{extensao}"
@@ -1383,7 +1394,7 @@ def _nome_do_arquivo(titulo, extensao):
 
 @app.post("/ia/exportar")
 def exportar_material(corpo: dict = Body(...)):
-    """Transforma o material escrito no chat em .pptx ou PDF.
+    """Transforma o material escrito no chat em .pptx, PDF ou PDF de slides.
 
     Recebe o TEXTO pronto, e nao um id de sessao ou turma: o professor le' e
     aprova o material na conversa antes de qualquer coisa sair pro aluno. Se
@@ -1405,8 +1416,9 @@ def exportar_material(corpo: dict = Body(...)):
 
     formato = (corpo.get("formato") or "").strip().lower()
     if formato not in _FORMATOS_DE_EXPORTACAO:
+        validos = ", ".join(f"'{f}'" for f in sorted(_FORMATOS_DE_EXPORTACAO))
         raise HTTPException(
-            status_code=400, detail="formato inválido: use 'pdf' ou 'pptx'"
+            status_code=400, detail=f"formato inválido: use {validos}"
         )
 
     gerador, tipo_de_midia, extensao = _FORMATOS_DE_EXPORTACAO[formato]
@@ -1417,7 +1429,10 @@ def exportar_material(corpo: dict = Body(...)):
     except ValueError as erro:
         raise HTTPException(status_code=400, detail=str(erro))
 
-    nome = _nome_do_arquivo(corpo.get("titulo") or "", extensao)
+    # "pdf" e "pdf-slides" compartilham a extensao: sem o sufixo, baixar os dois
+    # geraria dois arquivos de mesmo nome na pasta do professor.
+    sufixo = "-slides" if formato == "pdf-slides" else ""
+    nome = _nome_do_arquivo(corpo.get("titulo") or "", extensao, sufixo=sufixo)
     return Response(
         content=dados,
         media_type=tipo_de_midia,
