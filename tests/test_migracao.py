@@ -311,3 +311,120 @@ def test_migracao_de_cor_e_idempotente(monkeypatch, tmp_path):
 
     with banco.get_connection() as conn:
         assert conn.execute("SELECT cor FROM materias WHERE id = 1").fetchone()["cor"] == "azul"
+
+
+# --- UNIQUE em turmas.nome ---------------------------------------------------
+#
+# `turmas.nome` nunca teve UNIQUE, e o banco real acumulou duas turmas chamadas
+# 'Turma 8A'. Isso trancou o professor num beco em 07/08/2026 (ver
+# resolver_turma_por_nome): o sistema perguntava qual das duas era, e ele nao
+# tinha como responder. O desempate por sala destravou o uso; o UNIQUE impede
+# que a situacao se repita. Decisao do usuario em 07/08/2026: nome de turma e'
+# unico na ESCOLA, nao por sala — duas turmas de mesmo nome em salas diferentes
+# nao existem no modelo dele.
+
+
+def _montar_turmas_sem_unique(caminho, nomes):
+    """Banco no schema atual, mas com turmas SEM o indice UNIQUE — e' o estado
+    real do cupcam.db antes desta migracao. `nomes` e' uma lista de (id, nome,
+    sala_id) pra montar tanto o caso limpo quanto o duplicado."""
+    conn = sqlite3.connect(caminho)
+    conn.executescript(
+        """
+        CREATE TABLE turmas (
+            id      INTEGER PRIMARY KEY AUTOINCREMENT,
+            nome    TEXT NOT NULL,
+            sala_id TEXT NOT NULL
+        );
+        """
+    )
+    conn.executemany(
+        "INSERT INTO turmas (id, nome, sala_id) VALUES (?, ?, ?)", nomes
+    )
+    conn.commit()
+    conn.close()
+
+
+def test_migracao_cria_o_unique_em_banco_sem_duplicata(monkeypatch, tmp_path):
+    caminho = tmp_path / "sem_unique.db"
+    _montar_turmas_sem_unique(
+        caminho, [(1, "12A", "sala-1"), (2, "21TC", "sala-2")]
+    )
+    monkeypatch.setattr(banco, "DB_PATH", str(caminho))
+
+    banco.inicializar_banco()
+
+    with banco.get_connection() as conn:
+        with pytest.raises(sqlite3.IntegrityError):
+            conn.execute("INSERT INTO turmas (nome, sala_id) VALUES ('12A', 'sala-9')")
+
+
+def test_unique_ignora_maiuscula_e_nao_deixa_passar_12a_minusculo(
+    monkeypatch, tmp_path
+):
+    """'12a' e '12A' sao a MESMA turma pro professor.
+
+    resolver_turma_por_nome ja compara sem diferenciar caixa, entao um UNIQUE
+    sensivel a caixa deixaria entrar exatamente a duplicata que a busca depois
+    trataria como ambigua — o beco de volta, pela porta dos lados.
+    """
+    caminho = tmp_path / "sem_unique.db"
+    _montar_turmas_sem_unique(caminho, [(1, "12A", "sala-1")])
+    monkeypatch.setattr(banco, "DB_PATH", str(caminho))
+
+    banco.inicializar_banco()
+
+    with banco.get_connection() as conn:
+        with pytest.raises(sqlite3.IntegrityError):
+            conn.execute("INSERT INTO turmas (nome, sala_id) VALUES ('12a', 'sala-9')")
+
+
+def test_migracao_com_duplicata_NAO_apaga_turma_e_nao_estoura(monkeypatch, tmp_path):
+    """O caso perigoso: banco que ja tem duas turmas de mesmo nome.
+
+    A migracao NAO pode apagar nenhuma das duas — uma delas pode ter aula,
+    sessao e chamada penduradas, e escolher qual sobrevive e' decisao do
+    professor, nunca de uma migracao que roda sozinha no boot. Tambem nao pode
+    estourar: inicializar_banco roda no main.py e em toda funcao de gestao, e
+    uma excecao aqui trava o sistema inteiro de iniciar.
+
+    O comportamento certo e' seguir sem criar o indice, deixando o banco
+    exatamente como estava.
+    """
+    caminho = tmp_path / "com_duplicata.db"
+    _montar_turmas_sem_unique(
+        caminho,
+        [(1, "Turma 8A", "sala_8A"), (2, "Turma 8A", "sala-1"), (3, "12A", "sala-3")],
+    )
+    monkeypatch.setattr(banco, "DB_PATH", str(caminho))
+
+    banco.inicializar_banco()
+
+    with banco.get_connection() as conn:
+        ids = [r["id"] for r in conn.execute("SELECT id FROM turmas ORDER BY id")]
+        assert ids == [1, 2, 3], "a migracao apagou uma turma do professor"
+
+
+def test_migracao_do_unique_e_idempotente(monkeypatch, tmp_path):
+    """Segunda chamada nao pode estourar 'index already exists'."""
+    caminho = tmp_path / "sem_unique.db"
+    _montar_turmas_sem_unique(caminho, [(1, "12A", "sala-1")])
+    monkeypatch.setattr(banco, "DB_PATH", str(caminho))
+
+    banco.inicializar_banco()
+    banco.inicializar_banco()
+
+    with banco.get_connection() as conn:
+        assert conn.execute("SELECT COUNT(*) AS n FROM turmas").fetchone()["n"] == 1
+
+
+def test_banco_novo_ja_nasce_com_o_unique(monkeypatch, tmp_path):
+    """Banco criado do zero pelo SCHEMA, sem passar por migracao nenhuma."""
+    monkeypatch.setattr(banco, "DB_PATH", str(tmp_path / "novo.db"))
+
+    banco.inicializar_banco()
+
+    with banco.get_connection() as conn:
+        conn.execute("INSERT INTO turmas (nome, sala_id) VALUES ('8A', 'sala-1')")
+        with pytest.raises(sqlite3.IntegrityError):
+            conn.execute("INSERT INTO turmas (nome, sala_id) VALUES ('8A', 'sala-2')")

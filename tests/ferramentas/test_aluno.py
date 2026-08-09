@@ -44,6 +44,23 @@ def test_resumo_da_proposta_lista_todos_os_alunos(banco):
     assert "(sem foto)" in resposta["resumo"]
 
 
+def test_resumo_da_proposta_mostra_o_nome_canonico_da_turma_nao_o_digitado(banco):
+    """IMPORTANT 2 do review de 06/08/2026: o professor digitou (o modelo
+    mandou) turma="8A", mas a turma cadastrada e' "Turma 8A". A tabela que o
+    professor le antes de confirmar tem que mostrar "Turma 8A" — senao ele
+    confirma "8A" e o aluno e' gravado numa turma com outro nome na tela,
+    quebrando a garantia de formatar_tabela (mostrar o que SERA gravado).
+    """
+    turmas.cadastrar_turma("Turma 8A", "sala-01")
+
+    resposta = aluno._cadastrar_alunos({
+        "alunos": [{"ra": "10234", "nome": "Ana Souza", "turma": "8A"}],
+    })
+
+    assert "Turma 8A" in resposta["resumo"]
+    assert resposta["proposta"][0]["turma"] == "Turma 8A"
+
+
 # --- Caminho feliz -------------------------------------------------------------
 
 def test_lote_confirmado_grava_todos(banco):
@@ -538,6 +555,21 @@ def test_mudar_de_turma(banco):
 
     assert resposta["ok"] is True
     assert consulta._buscar_aluno({"termo": "10234"})["alunos"][0]["turma"] == "3B"
+
+
+def test_mudar_de_turma_com_nome_parcial_mostra_o_canonico_no_resumo(banco):
+    """Mesmo furo do IMPORTANT 2, agora em _editar_aluno: turma="8A" digitado,
+    "Turma 8A" cadastrada — a tabela DE/PARA que o professor confirma tem que
+    mostrar "Turma 8A" na coluna PARA, nao "8A"."""
+    turma_a = turmas.cadastrar_turma("3A", "sala-01")
+    turmas.cadastrar_turma("Turma 8A", "sala-02")
+    alunos.cadastrar_aluno_por_id("10234", "Ana Souza", turma_a)
+
+    resposta = aluno._editar_aluno({"ra": "10234", "turma": "8A"})
+
+    assert "Turma 8A" in resposta["resumo"]
+    mudanca_turma = next(m for m in resposta["proposta"]["mudancas"] if m[0] == "turma")
+    assert mudanca_turma[2] == "Turma 8A"
 
 
 def test_trocar_a_foto_nomeia_o_arquivo_na_proposta(banco):

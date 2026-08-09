@@ -35,17 +35,22 @@ def test_chave_estrangeira_invalida_e_bloqueada(banco_temporario):
             )
 
 
-def _criar_turma(sala_id="sala_32A"):
+def _criar_turma(sala_id="sala_32A", nome=None):
     """Cria so' a turma (nome+sala). A agenda vive nas aulas agora.
 
     A maioria dos testes deste arquivo so' precisa de uma turma_id valida pra
     testar sessao/chamada/insight — nenhum horario envolvido. Quem precisa de
     horario usa _criar_turma_com_aula.
+
+    O nome DERIVA da sala quando nao informado: `turmas.nome` tem UNIQUE desde
+    07/08/2026, entao um nome fixo fazia todo teste que cria duas turmas
+    estourar IntegrityError. Derivar mantem os testes independentes do nome, que
+    e' o que eles sempre quiseram — nenhum deles testa o nome em si.
     """
     with banco.get_connection() as conn:
         cursor = conn.execute(
             "INSERT INTO turmas (nome, sala_id) VALUES (?, ?)",
-            ("32TB - Biologia", sala_id),
+            (nome or f"32TB - {sala_id}", sala_id),
         )
         return cursor.lastrowid
 
@@ -141,7 +146,9 @@ def test_iniciar_sessao_sem_aula_id_deixa_null(banco_temporario):
 
 
 def test_buscar_turma_por_id_encontra(banco_temporario):
-    turma_id = _criar_turma()
+    # Nome explicito: e' o unico teste do arquivo que afirma sobre o NOME da
+    # turma, entao ele nao pode depender do nome derivado por _criar_turma.
+    turma_id = _criar_turma(nome="32TB - Biologia")
 
     turma = banco.buscar_turma_por_id(turma_id)
     assert turma is not None
@@ -1137,3 +1144,40 @@ def test_conteudo_sobrevive_a_transcricao_apagada(banco_temporario):
 
     assert banco.buscar_transcricao_da_sessao(sessao_id) is None
     assert banco.buscar_conteudo_da_sessao(sessao_id)["resumo"] == "resumo"
+
+
+def test_listar_conteudos_da_turma_traz_a_materia_da_aula(banco_temporario):
+    """A materia vem de sessoes.aula_id -> aulas.materia_id, nao do registro."""
+    turma_id = gestao_turmas.cadastrar_turma("8A", "sala-1")
+    materia_id = gestao_materias.cadastrar_materia("Matematica")
+    dia_semana, hora_inicio, hora_fim = _janela_de_hoje_em_volta_de_agora()
+    aula_id = gestao_aulas.cadastrar_aula(turma_id, dia_semana, hora_inicio, hora_fim, materia_id=materia_id)
+    sessao_id = banco.iniciar_sessao(turma_id, aula_id=aula_id)
+    banco.registrar_conteudo(
+        sessao_id, topicos=["Funcao quadratica"], resumo="Vertice da parabola.",
+        ate_onde="Parou no calculo do vertice.", fonte="transcricao",
+        modelo="gemini-3.5-flash-lite",
+    )
+
+    conteudos = banco.listar_conteudos_da_turma(turma_id)
+
+    assert len(conteudos) == 1
+    assert conteudos[0]["materia"] == "Matematica"
+
+
+def test_listar_conteudos_da_turma_materia_none_quando_sessao_sem_aula(banco_temporario):
+    """Sessao sem aula_id (camera ligada fora da grade) nao tem materia.
+
+    None em vez de string vazia: quem le precisa distinguir 'nao ha materia'
+    de 'a materia se chama vazio'.
+    """
+    turma_id = gestao_turmas.cadastrar_turma("8B", "sala-2")
+    sessao_id = banco.iniciar_sessao(turma_id)
+    banco.registrar_conteudo(
+        sessao_id, topicos=["Revisao"], resumo="Revisao geral.",
+        ate_onde="", fonte="lousa", modelo="gemini-3.5-flash-lite",
+    )
+
+    conteudos = banco.listar_conteudos_da_turma(turma_id)
+
+    assert conteudos[0]["materia"] is None

@@ -11,6 +11,11 @@ CREATE TABLE IF NOT EXISTS turmas (
     sala_id     TEXT NOT NULL
 );
 
+-- O indice UNIQUE de turmas.nome NAO mora aqui de proposito: o SCHEMA roda em
+-- TODO boot, e num banco que ja tem nome repetido o CREATE UNIQUE INDEX estoura
+-- e trava o sistema inteiro de iniciar. Ele e' criado por
+-- _migrar_unique_nome_da_turma, que confere antes. Ver a docstring de la'.
+
 -- `cor` e' opcional (NULL = materia sem cor, mostrada sem grifo na grade) e
 -- puramente visual: guarda o ID de uma paleta fixa definida no site, nunca um
 -- valor CSS livre. Nenhuma logica de visao/chamada/insights le esta coluna.
@@ -484,6 +489,50 @@ def _migrar_turma_aula(conn):
         conn.execute("PRAGMA foreign_keys = ON")
 
 
+def _migrar_unique_nome_da_turma(conn):
+    """Cria o indice UNIQUE de turmas.nome — mas so' se o banco puder recebe-lo.
+
+    Nome de turma e' unico na ESCOLA (decisao do usuario em 07/08/2026), nao por
+    sala: duas turmas de mesmo nome em salas diferentes nao existem no modelo
+    dele. Sem esta trava o banco real acumulou duas 'Turma 8A', e o professor
+    ficou preso num beco em 07/08/2026 — o assistente perguntava qual das duas
+    era e nao havia resposta possivel, porque as ferramentas so' aceitavam o
+    nome (ver resolver_turma_por_nome, que ganhou o desempate por sala no mesmo
+    dia). O desempate destravou o uso; este indice impede a repeticao.
+
+    COLLATE NOCASE porque resolver_turma_por_nome compara nome sem diferenciar
+    caixa: um indice sensivel a caixa deixaria entrar '12a' ao lado de '12A', e
+    a busca depois trataria as duas como ambiguas — o mesmo beco, pela porta do
+    lado.
+
+    ## Por que checar antes, em vez de so' rodar o CREATE
+
+    Um banco que JA' tem nome repetido faz o CREATE UNIQUE INDEX estourar. E
+    `inicializar_banco` roda no main.py e em toda funcao de gestao: uma excecao
+    aqui nao seria "a migracao falhou", seria o sistema inteiro parando de
+    iniciar, por causa de um dado que o professor pode nem saber que existe.
+
+    Entao, achando duplicata, a funcao NAO cria o indice e segue — o banco fica
+    exatamente como estava. E NAO apaga nem renomeia nada: qual das turmas
+    homonimas sobrevive e' decisao do professor (uma delas pode ter aula, sessao
+    e chamada penduradas), nunca de uma migracao que roda sozinha no boot. O
+    desempate por sala mantem o sistema usavel enquanto ele nao decide.
+
+    Idempotente pelo IF NOT EXISTS: rodar de novo com o indice ja criado nao
+    faz nada.
+    """
+    duplicata = conn.execute(
+        "SELECT 1 FROM turmas GROUP BY nome COLLATE NOCASE HAVING COUNT(*) > 1 LIMIT 1"
+    ).fetchone()
+    if duplicata is not None:
+        return
+
+    conn.execute(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_turmas_nome_unico "
+        "ON turmas (nome COLLATE NOCASE)"
+    )
+
+
 def inicializar_banco():
     with get_connection() as conn:
         conn.executescript(SCHEMA)
@@ -494,6 +543,10 @@ def inicializar_banco():
         _migrar_colunas_transcricao(conn)
         _migrar_coluna_gravacao_iniciada(conn)
         _migrar_coluna_anexos(conn)
+        # Por ULTIMO, e nao em qualquer ordem: _migrar_turma_aula recria a
+        # tabela turmas (DROP + RENAME), e indice criado antes dela morreria
+        # junto com a tabela velha, sem erro nenhum pra avisar.
+        _migrar_unique_nome_da_turma(conn)
 
 
 def buscar_aula_atual(sala_id):
@@ -1283,14 +1336,20 @@ def listar_conteudos_da_turma(turma_id, limite=20):
 
     Traz `sessao_iniciada_em` no join porque "quando foi essa aula" e' a
     primeira coisa que quem le precisa saber, e vem da sessao, nao do registro.
+    Traz tambem a `materia` (nome da materia), que vem de sessoes.aula_id ->
+    aulas.materia_id -> materias.nome; a chave e' None se a sessao nao tem
+    aula associada (camera ligada fora da grade).
     """
     with get_connection() as conn:
         linhas = conn.execute(
             "SELECT c.id, c.sessao_id, c.topicos_json, c.resumo, c.ate_onde, "
             "       c.fonte, c.modelo, c.gerado_em, c.editado_em, "
-            "       s.iniciada_em AS sessao_iniciada_em "
+            "       s.iniciada_em AS sessao_iniciada_em, "
+            "       materias.nome AS materia "
             "FROM conteudos_aula c "
             "JOIN sessoes s ON s.id = c.sessao_id "
+            "LEFT JOIN aulas ON aulas.id = s.aula_id "
+            "LEFT JOIN materias ON materias.id = aulas.materia_id "
             "WHERE s.turma_id = ? "
             "ORDER BY s.iniciada_em DESC, c.id DESC "
             "LIMIT ?",
@@ -1308,3 +1367,124 @@ def listar_conteudos_da_turma(turma_id, limite=20):
         item["topicos"] = topicos if isinstance(topicos, list) else []
         resultado.append(item)
     return resultado
+
+
+def _linha_de_conteudo(linha):
+    """Linha crua da consulta -> dict com `topicos` ja' desserializado.
+
+    Compartilhada pelas duas consultas de conteudo por sessao: `topicos_json`
+    invalido vira lista vazia em vez de estourar, porque uma aula com JSON
+    corrompido nao pode derrubar o material das outras.
+    """
+    item = dict(linha)
+    bruto = item.pop("topicos_json")
+    try:
+        topicos = json.loads(bruto) if bruto is not None else []
+    except (TypeError, ValueError):
+        topicos = []
+    item["topicos"] = topicos if isinstance(topicos, list) else []
+    return item
+
+
+def listar_sessoes_por_id_com_conteudo(sessao_ids, turma_id=None):
+    """As sessoes pedidas por ID, com o conteudo registrado quando existe.
+
+    Irma de `listar_sessoes_da_turma_com_conteudo`: mesmos campos e mesma
+    semantica de `id` None ("a sessao nunca foi processada"), mas o corte vem
+    de uma LISTA DE IDS em vez do "ultimas N da turma". Serve o caminho em que
+    o professor ANEXA aulas especificas no chat (09/08/2026) — ele escolheu os
+    chips na tela, entao nao ha "ultimas N" nenhuma pra pedir.
+
+    `turma_id` filtra por turma quando informado. Nao e' redundante com a
+    checagem de quem chama: o material sai com o nome de uma turma no topo, e
+    uma sessao de outra turma dentro dele viraria materia que aquela turma
+    nunca teve. Quem chama compara os tamanhos pra saber se algo foi barrado.
+
+    A ordem e' cronologica (mais recente primeiro), NAO a ordem dos ids
+    recebidos: o professor clica nos chips em qualquer ordem, e o aluno le' a
+    materia na sequencia em que ela foi dada.
+
+    Lista vazia devolve lista vazia, sem ir ao banco — um `IN ()` vazio e' erro
+    de sintaxe no SQLite.
+    """
+    ids = list(sessao_ids or [])
+    if not ids:
+        return []
+
+    # Placeholders parametrizados, nunca interpolacao: os ids chegam de fora
+    # (o modelo os repassa do que a tela mandou).
+    marcadores = ",".join("?" for _ in ids)
+    condicao_de_turma = " AND s.turma_id = ?" if turma_id is not None else ""
+    parametros = [*ids, turma_id] if turma_id is not None else ids
+
+    with get_connection() as conn:
+        linhas = conn.execute(
+            "SELECT c.id, c.topicos_json, c.resumo, c.ate_onde, "
+            "       c.fonte, c.modelo, c.gerado_em, c.editado_em, "
+            "       s.id AS sessao_id, "
+            "       s.iniciada_em AS sessao_iniciada_em, "
+            "       materias.nome AS materia "
+            "FROM sessoes s "
+            "LEFT JOIN conteudos_aula c ON c.sessao_id = s.id "
+            "LEFT JOIN aulas ON aulas.id = s.aula_id "
+            "LEFT JOIN materias ON materias.id = aulas.materia_id "
+            f"WHERE s.id IN ({marcadores}){condicao_de_turma} "
+            "ORDER BY s.iniciada_em DESC, s.id DESC",
+            parametros,
+        ).fetchall()
+
+    return [_linha_de_conteudo(linha) for linha in linhas]
+
+
+def listar_sessoes_da_turma_com_conteudo(turma_id, limite=20):
+    """As N ultimas SESSOES (aulas que aconteceram) de uma turma, com o
+    conteudo registrado quando existe.
+
+    Existe separada de `listar_conteudos_da_turma` por um bug real (feature E,
+    review de 06/08/2026): aquela consulta parte de `conteudos_aula` com JOIN
+    simples, entao uma sessao SEM linha em `conteudos_aula` e' invisivel pra
+    ela — o `LIMIT` conta linhas registradas, nao aulas ocorridas. No banco
+    real, 27 das 34 sessoes nao tinham linha (e' o caso DOMINANTE, nao
+    excecao: `registrar_conteudo_da_sessao` so' grava a linha vazia quando a
+    leitura da sessao da certo — ver `cupcam/ia/registro_aula.py`, que devolve
+    None sem gravar em tres pontos quando essa leitura falha; sessoes de antes
+    da feature C tambem nunca tiveram linha nenhuma). Um consumidor que
+    precisa saber "quais aulas ACONTECERAM nas ultimas N" (a feature E, que
+    monta material pro aluno) usando aquela consulta acaba puxando aula velha
+    demais pro lugar da que sumiu, em silencio.
+
+    Por isso o corte aqui parte de `sessoes`, nao de `conteudos_aula`: TODA
+    sessao da turma concorre pelo `LIMIT`, tenha ela linha de conteudo ou nao.
+
+    NAO ALTERA `listar_conteudos_da_turma` de proposito — a feature D (onde
+    parei) e a I (diario) dependem dela exatamente como esta, e mudar o
+    comportamento dali seria regressao fora do escopo de quem precisa desta
+    consulta nova.
+
+    Mesmos campos de `listar_conteudos_da_turma` (`topicos`, `resumo`,
+    `ate_onde`, `fonte`, `modelo`, `gerado_em`, `editado_em`, `materia`,
+    `sessao_iniciada_em`), mais o que ela nao tinha como expressar: `id` (o id
+    da LINHA de conteudo) vem None quando a sessao nao tem nenhuma — e' o
+    jeito de quem le distinguir "sem linha nenhuma" (a aula nunca foi
+    processada) de "linha existe, `fonte='nenhuma'`" (foi processada e nao
+    achou material). Os dois sao "sem conteudo aproveitavel" do ponto de
+    vista de `continuidade.aulas_uteis`, mas so' o primeiro caso nao tem nada
+    que o professor possa editar na tela do relatorio.
+    """
+    with get_connection() as conn:
+        linhas = conn.execute(
+            "SELECT c.id, c.topicos_json, c.resumo, c.ate_onde, "
+            "       c.fonte, c.modelo, c.gerado_em, c.editado_em, "
+            "       s.iniciada_em AS sessao_iniciada_em, "
+            "       materias.nome AS materia "
+            "FROM sessoes s "
+            "LEFT JOIN conteudos_aula c ON c.sessao_id = s.id "
+            "LEFT JOIN aulas ON aulas.id = s.aula_id "
+            "LEFT JOIN materias ON materias.id = aulas.materia_id "
+            "WHERE s.turma_id = ? "
+            "ORDER BY s.iniciada_em DESC, s.id DESC "
+            "LIMIT ?",
+            (turma_id, limite),
+        ).fetchall()
+
+    return [_linha_de_conteudo(linha) for linha in linhas]

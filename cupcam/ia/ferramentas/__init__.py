@@ -27,10 +27,15 @@ Desenho, em tres regras:
 Escopo do v1 (fechado com o usuario): cadastrar e editar aluno, e listar
 turmas. Editar NUNCA troca o RA (ver editar_aluno) — so' a tela de
 Administracao corrige RA. Deletar por voz continua de fora — errar um delete
-apaga historico de presenca.
+apaga historico de presenca. Leitura do conteudo das aulas entrou em 06/08/2026
+para a feature E (material do aluno).
 """
 
-from cupcam.ia.ferramentas import aluno, consulta, turma
+from cupcam.ia.ferramentas import aluno, consulta, material, turma
+from cupcam.ia.ferramentas.material import (
+    QUANTIDADE_MAXIMA as QUANTIDADE_MAXIMA_DO_MATERIAL,
+    QUANTIDADE_PADRAO as QUANTIDADE_PADRAO_DO_MATERIAL,
+)
 
 # Nome da ferramenta -> funcao que a executa. E' a fonte da verdade: as
 # declaracoes mandadas ao modelo sao conferidas contra este dict no teste, pra
@@ -40,11 +45,29 @@ EXECUTORES = {
     "listar_alunos": consulta._listar_alunos,
     "buscar_aluno": consulta._buscar_aluno,
     "ver_grade": consulta._ver_grade,
+    "buscar_conteudo_das_aulas": material._buscar_conteudo_das_aulas,
     "cadastrar_alunos": aluno._cadastrar_alunos,
     "editar_aluno": aluno._editar_aluno,
     "criar_turma": turma._criar_turma,
     "adicionar_aulas": turma._adicionar_aulas,
 }
+
+# Descricao do parametro `sala`, identica nas 6 ferramentas que resolvem turma
+# por nome. Uma constante, e nao seis copias do texto: e' instrucao de
+# comportamento pro modelo, e seis copias divergem na primeira vez que alguem
+# ajustar a frase em cinco lugares e esquecer o sexto.
+#
+# Existe por um beco sem saida achado contra o Gemini real em 07/08/2026: a
+# recusa por ambiguidade mostrava a sala de cada turma candidata, mas nao havia
+# parametro nenhum onde devolver essa sala — o professor respondia "a da
+# sala_8A" e recebia a mesma pergunta de volta, indefinidamente.
+_DESCRICAO_DA_SALA = (
+    "Sala da turma, e SÓ quando precisar desempatar. Se uma chamada anterior "
+    "recusou dizendo que o nome bate com mais de uma turma, mostre as salas ao "
+    "professor, pergunte qual é, e chame de novo com a sala que ele responder. "
+    "Nunca inventada e nunca deduzida: fora do caso de desempate, omita este "
+    "campo."
+)
 
 # Quem recebe os arquivos anexados a' mensagem. Fica explicito (e nao "toda
 # ferramenta ganha anexos") pra uma ferramenta futura nao passar a receber a
@@ -179,6 +202,7 @@ def declaracoes():
                         "type": "string",
                         "description": "Nome da turma, como aparece em listar_turmas.",
                     },
+                    "sala": {"type": "string", "description": _DESCRICAO_DA_SALA},
                 },
                 "required": ["turma"],
             },
@@ -221,6 +245,73 @@ def declaracoes():
                         "type": "string",
                         "description": "Nome da turma, como aparece em listar_turmas.",
                     },
+                    "sala": {"type": "string", "description": _DESCRICAO_DA_SALA},
+                },
+                "required": ["turma"],
+            },
+        },
+        {
+            "name": "buscar_conteudo_das_aulas",
+            "description": (
+                "Traz o que foi ensinado nas últimas aulas de uma turma: "
+                "tópicos, resumo e até onde cada aula foi. Use quando o "
+                "professor pedir material de estudo para os alunos — resumo, "
+                "slide, lista de revisão, material para quem faltou ou para a "
+                "prova. Chame esta ferramenta ANTES de escrever qualquer "
+                "material: sem ela você não tem acesso ao conteúdo das aulas. "
+                "Monte o material USANDO APENAS o que ela devolver. NÃO invente "
+                "assunto, exercício ou explicação que não esteja nos registros, "
+                "mesmo que você conheça a matéria e a continuação pareça óbvia "
+                "— este material vai para o ALUNO estudar, e um assunto "
+                "inventado vira matéria que ele estuda à toa. Se vier "
+                "'aulas_sem_registro', DIGA ao professor quais aulas ficaram de "
+                "fora, com as datas, antes de entregar o material. Escreva "
+                "para o aluno ler: linguagem direta, sem jargão de diário de "
+                "classe, e cite as datas das aulas de onde o material saiu."
+            ),
+            "parameters_json_schema": {
+                "type": "object",
+                "properties": {
+                    "turma": {
+                        "type": "string",
+                        "description": (
+                            "Nome da turma, como aparece em listar_turmas. "
+                            "Nunca inventado: se o professor não disse de qual "
+                            "turma é o material, pergunte."
+                        ),
+                    },
+                    "quantidade": {
+                        "type": "integer",
+                        "description": (
+                            "Quantas aulas para trás incluir, contando da mais "
+                            f"recente. Padrão {QUANTIDADE_PADRAO_DO_MATERIAL}, "
+                            f"máximo {QUANTIDADE_MAXIMA_DO_MATERIAL}. Use o "
+                            "número que o professor disse ('as últimas 3 "
+                            "aulas'). São as últimas aulas que aconteceram — "
+                            "se alguma não tiver conteúdo registrado, ela volta "
+                            "em 'aulas_sem_registro' e nenhuma aula mais antiga "
+                            "entra no lugar dela. Nunca inventado: se o "
+                            "professor não disse quantas aulas, omita este "
+                            "campo (o padrão entra sozinho) ou pergunte — nunca "
+                            "escolha um número por conta própria."
+                        ),
+                    },
+                    "sessao_ids": {
+                        "type": "array",
+                        "items": {"type": "integer"},
+                        "description": (
+                            "Ids das aulas que o professor ANEXOU nesta "
+                            "mensagem. Use SEMPRE que houver aula anexada e o "
+                            "pedido for material de estudo: o material sai do "
+                            "conteúdo registrado dessas aulas, e não do texto "
+                            "da transcrição delas. Os ids aparecem no bloco de "
+                            "aulas anexadas do contexto — nunca invente um id, "
+                            "e nunca use ids de aulas que o professor não "
+                            "anexou. Quando usar este campo, NÃO mande "
+                            "'quantidade': as aulas já estão escolhidas."
+                        ),
+                    },
+                    "sala": {"type": "string", "description": _DESCRICAO_DA_SALA},
                 },
                 "required": ["turma"],
             },
@@ -266,6 +357,10 @@ def declaracoes():
                                         "Nome da turma, como aparece em "
                                         "listar_turmas."
                                     ),
+                                },
+                                "sala": {
+                                    "type": "string",
+                                    "description": _DESCRICAO_DA_SALA,
                                 },
                                 "foto": {
                                     "type": "string",
@@ -329,6 +424,13 @@ def declaracoes():
                         "type": "string",
                         "description": (
                             "Nome da turma nova. Omita para manter a atual."
+                        ),
+                    },
+                    "sala": {
+                        "type": "string",
+                        "description": (
+                            "Sala da turma NOVA (o destino da troca). "
+                            + _DESCRICAO_DA_SALA
                         ),
                     },
                     "foto": {
@@ -417,6 +519,7 @@ def declaracoes():
                             "cadastrada. Use listar_turmas se não tiver certeza."
                         ),
                     },
+                    "sala": {"type": "string", "description": _DESCRICAO_DA_SALA},
                     "aulas": _SCHEMA_DAS_AULAS,
                     "confirmado": {
                         "type": "boolean",

@@ -19,6 +19,7 @@ from fastapi.testclient import TestClient
 import cupcam.persistencia.banco as banco
 import cupcam.web.api as api
 from cupcam import modos
+from cupcam.exportacao.fonte import FonteIndisponivelError
 from cupcam.web.api import LimitadorDeCorpo
 
 CHAVE_TESTE = "chave-de-teste"
@@ -2696,3 +2697,132 @@ def test_diario_exige_chave_de_api(cliente):
     resposta = cliente.get(f"/sessoes/{sessao_id}/diario")
 
     assert resposta.status_code == 401
+
+
+# ---------------------------------------------------------------- exportacao
+
+MATERIAL_DE_EXEMPLO = "# Revisão\n- fotossíntese\n- composição química"
+
+
+def test_exportar_exige_chave(cliente):
+    resposta = cliente.post(
+        "/ia/exportar",
+        json={"texto": MATERIAL_DE_EXEMPLO, "formato": "pdf"},
+        headers={"X-API-Key": "chave-errada"},
+    )
+    assert resposta.status_code == 401
+
+
+def test_exportar_pdf_devolve_arquivo(cliente):
+    resposta = cliente.post(
+        "/ia/exportar",
+        json={"texto": MATERIAL_DE_EXEMPLO, "formato": "pdf", "titulo": "Biologia"},
+        headers=HEADERS,
+    )
+    assert resposta.status_code == 200
+    assert resposta.content.startswith(b"%PDF")
+    assert resposta.headers["content-type"] == "application/pdf"
+    assert "attachment" in resposta.headers["content-disposition"]
+
+
+def test_exportar_pptx_devolve_arquivo(cliente):
+    resposta = cliente.post(
+        "/ia/exportar",
+        json={"texto": MATERIAL_DE_EXEMPLO, "formato": "pptx", "titulo": "Biologia"},
+        headers=HEADERS,
+    )
+    assert resposta.status_code == 200
+    # .pptx e' um zip: assinatura PK
+    assert resposta.content.startswith(b"PK")
+
+
+def test_exportar_recusa_texto_vazio(cliente):
+    resposta = cliente.post(
+        "/ia/exportar",
+        json={"texto": "   ", "formato": "pdf"},
+        headers=HEADERS,
+    )
+    assert resposta.status_code == 400
+
+
+def test_exportar_recusa_formato_desconhecido(cliente):
+    """Nunca deduzir o formato por heuristica."""
+    resposta = cliente.post(
+        "/ia/exportar",
+        json={"texto": MATERIAL_DE_EXEMPLO, "formato": "docx"},
+        headers=HEADERS,
+    )
+    assert resposta.status_code == 400
+
+
+def test_exportar_recusa_material_grande_demais(cliente):
+    resposta = cliente.post(
+        "/ia/exportar",
+        json={"texto": "a" * 200_000, "formato": "pdf"},
+        headers=HEADERS,
+    )
+    assert resposta.status_code == 413
+
+
+def test_exportar_sanitiza_o_nome_do_arquivo(cliente):
+    """Titulo vem do cliente e vai pro header — aspas e \\r\\n quebrariam ele.
+
+    Header injection e' bug de seguranca real, nao teorico.
+    """
+    resposta = cliente.post(
+        "/ia/exportar",
+        json={
+            "texto": MATERIAL_DE_EXEMPLO,
+            "formato": "pdf",
+            "titulo": 'aula "x"\r\nX-Injetado: sim',
+        },
+        headers=HEADERS,
+    )
+    assert resposta.status_code == 200
+    disposicao = resposta.headers["content-disposition"]
+    assert "\r" not in disposicao and "\n" not in disposicao
+    assert "X-Injetado" not in resposta.headers
+
+
+def test_exportar_sem_titulo_ainda_funciona(cliente):
+    resposta = cliente.post(
+        "/ia/exportar",
+        json={"texto": MATERIAL_DE_EXEMPLO, "formato": "pdf"},
+        headers=HEADERS,
+    )
+    assert resposta.status_code == 200
+
+
+def test_exportar_pdf_sem_fonte_devolve_erro_de_servidor(cliente, monkeypatch):
+    """FonteIndisponivelError e' falha de infraestrutura, nao entrada invalida.
+
+    A rota captura so' `except ValueError` de proposito: se um dia alguem
+    "simplificar" pra `except (ValueError, RuntimeError)` (FonteIndisponivelError
+    e' subclasse de RuntimeError), uma maquina sem fonte Unicode passaria a
+    devolver 400 — o professor leria "material invalido" quando o defeito e' a
+    maquina, nao o que ele escreveu. Este teste trava o 500 como comportamento
+    correto e quebra se essa captura for alargada.
+
+    O TestClient por padrao RE-LEVANTA excecoes nao tratadas em vez de devolver
+    a resposta 500 (confirmado empiricamente) — por isso usa
+    raise_server_exceptions=False aqui, so' pra este teste.
+    """
+
+    def _levanta_sem_fonte(texto, titulo):
+        raise FonteIndisponivelError("nenhuma fonte Unicode encontrada")
+
+    # A rota olha o dict _FORMATOS_DE_EXPORTACAO, nao o nome `gerar_pdf` do
+    # modulo (foi capturado por valor na hora que o dict foi montado) — por
+    # isso o patch e' na entrada do dict, nao em api.gerar_pdf.
+    original = api._FORMATOS_DE_EXPORTACAO["pdf"]
+    monkeypatch.setitem(
+        api._FORMATOS_DE_EXPORTACAO, "pdf", (_levanta_sem_fonte, original[1], original[2])
+    )
+
+    cliente_sem_relevantar = TestClient(api.app, raise_server_exceptions=False)
+    resposta = cliente_sem_relevantar.post(
+        "/ia/exportar",
+        json={"texto": MATERIAL_DE_EXEMPLO, "formato": "pdf"},
+        headers=HEADERS,
+    )
+    assert resposta.status_code == 500

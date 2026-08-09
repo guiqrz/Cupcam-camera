@@ -31,9 +31,13 @@ def test_sao_as_oito_ferramentas_do_escopo():
 
     adicionar_aulas entrou em 04/08/2026: o professor pediu pra cadastrar a
     grade de uma turma ja criada e o assistente respondeu que nao era possivel.
+
+    buscar_conteudo_das_aulas entrou em 06/08/2026: leitura pura do material
+    das ultimas aulas, pro Cup AI gerar conteudo do aluno sem inventar.
     """
     assert {d["name"] for d in ferramentas.declaracoes()} == {
         "listar_turmas", "listar_alunos", "buscar_aluno", "ver_grade",
+        "buscar_conteudo_das_aulas",
         "cadastrar_alunos", "editar_aluno", "criar_turma", "adicionar_aulas",
     }
 
@@ -166,3 +170,61 @@ def test_o_cadastro_de_um_aluno_so_nao_existe_mais():
     de um item da' a mesma tela do v1."""
     assert "cadastrar_aluno" not in ferramentas.EXECUTORES
     assert "cadastrar_aluno" not in {d["name"] for d in ferramentas.declaracoes()}
+
+
+def test_buscar_conteudo_das_aulas_esta_declarada():
+    nomes = {d["name"] for d in ferramentas.declaracoes()}
+    assert "buscar_conteudo_das_aulas" in nomes
+    assert "buscar_conteudo_das_aulas" in ferramentas.EXECUTORES
+
+
+def test_buscar_conteudo_das_aulas_nao_escreve_no_banco():
+    """Leitura pura: sem portao de confirmacao e sem anexo.
+
+    Se ela entrasse em FERRAMENTAS_QUE_ESCREVEM, um ok=True dela descartaria os
+    anexos pendentes de um cadastro em andamento.
+    """
+    assert "buscar_conteudo_das_aulas" not in ferramentas.FERRAMENTAS_QUE_ESCREVEM
+    assert "buscar_conteudo_das_aulas" not in ferramentas.FERRAMENTAS_COM_ANEXO
+
+
+def test_declaracao_do_material_proibe_completar_o_conteudo():
+    """A proibicao mora no SCHEMA, nao so' no prompt de sistema.
+
+    Licao de 04/08/2026: o modelo inventou uma grade inteira porque nada NO
+    CAMPO dizia o contrario.
+    """
+    declaracao = next(
+        d for d in ferramentas.declaracoes()
+        if d["name"] == "buscar_conteudo_das_aulas"
+    )
+    descricao = declaracao["description"].lower()
+    assert "não invente" in descricao or "nao invente" in descricao
+    assert "aulas_sem_registro" in descricao
+
+
+def test_campo_quantidade_proibe_o_modelo_de_escolher_sozinho():
+    """Mesmo padrao de test_campos_da_grade_proibem_o_modelo_de_inventar,
+    aplicado ao campo 'quantidade' de buscar_conteudo_das_aulas.
+
+    Todo outro campo fabricavel do arquivo ('sala', 'dia_semana',
+    'hora_inicio', 'hora_fim', 'materia', 'ra') ja' carrega "Nunca
+    inventado(a)" na propria descricao. 'quantidade' era a excecao: o codigo
+    se defende (_quantidade_valida corta fora de 1-10), mas a licao de
+    04/08/2026 foi que proibicao so' no prompt de sistema nao impede o
+    modelo de preencher um campo que ninguem pediu — a trava tem que estar
+    em duas camadas.
+    """
+    declaracao = next(
+        d for d in ferramentas.declaracoes()
+        if d["name"] == "buscar_conteudo_das_aulas"
+    )
+    campo = declaracao["parameters_json_schema"]["properties"]["quantidade"]
+    descricao = campo["description"].lower()
+
+    assert "nunca invent" in descricao, (
+        "Campo 'quantidade' de buscar_conteudo_das_aulas nao proibe o "
+        "modelo de inventar. Sem essa instrucao ele pode preencher um "
+        "numero que o professor nao pediu, em vez de omitir o campo (o "
+        "padrao entra sozinho) ou perguntar."
+    )

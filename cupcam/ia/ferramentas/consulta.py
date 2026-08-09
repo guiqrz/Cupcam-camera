@@ -5,21 +5,13 @@ confirmacao. Pedir "pode?" pra listar alunos seria ruido, e nada e' gravado.
 Se alguma funcao daqui algum dia precisar escrever, ela muda de arquivo.
 """
 
-import unicodedata
-
 from cupcam.gestao.turmas import DIAS_SEMANA
-from cupcam.ia.ferramentas._comum import _buscar_turma_por_nome, _texto
+from cupcam.ia.ferramentas._comum import _sem_acento, _texto, resolver_turma_por_nome
 from cupcam.persistencia.banco import get_connection
 
 # Teto de resultados da busca por nome. Uma escola inteira no retorno encheria
 # o contexto do modelo e exporia mais nome de aluno do que a pergunta pedia.
 _LIMITE_BUSCA = 20
-
-
-def _sem_acento(texto):
-    """Normaliza pra busca: o professor fala "antonio" e o banco tem "Antônio"."""
-    decomposto = unicodedata.normalize("NFKD", texto)
-    return "".join(c for c in decomposto if not unicodedata.combining(c)).lower()
 
 
 def _listar_turmas(_argumentos):
@@ -48,15 +40,11 @@ def _listar_alunos(argumentos):
     if not nome_turma:
         return {"ok": False, "erro": "informe a turma. Não invente o nome dela."}
 
-    turma_id = _buscar_turma_por_nome(nome_turma)
-    if turma_id is None:
-        return {
-            "ok": False,
-            "erro": (
-                f"a turma {nome_turma!r} não está cadastrada. Use listar_turmas "
-                "para ver as que existem."
-            ),
-        }
+    turma_id, turma_canonica, erro = resolver_turma_por_nome(
+        nome_turma, sala=_texto(argumentos.get("sala"))
+    )
+    if erro:
+        return erro
 
     with get_connection() as conn:
         linhas = conn.execute(
@@ -66,7 +54,7 @@ def _listar_alunos(argumentos):
 
     return {
         "ok": True,
-        "turma": nome_turma,
+        "turma": turma_canonica,
         "alunos": [{"ra": linha["ra"], "nome": linha["nome"]} for linha in linhas],
     }
 
@@ -121,12 +109,11 @@ def _ver_grade(argumentos):
     if not nome_turma:
         return {"ok": False, "erro": "informe a turma."}
 
-    turma_id = _buscar_turma_por_nome(nome_turma)
-    if turma_id is None:
-        return {
-            "ok": False,
-            "erro": f"a turma {nome_turma!r} não está cadastrada.",
-        }
+    turma_id, turma_canonica, erro = resolver_turma_por_nome(
+        nome_turma, sala=_texto(argumentos.get("sala"))
+    )
+    if erro:
+        return erro
 
     with get_connection() as conn:
         linhas = conn.execute(
@@ -142,7 +129,7 @@ def _ver_grade(argumentos):
 
     return {
         "ok": True,
-        "turma": nome_turma,
+        "turma": turma_canonica,
         "aulas": [
             {
                 "dia": DIAS_SEMANA[linha["dia_semana"]],
