@@ -31,7 +31,8 @@ CREATE TABLE IF NOT EXISTS aulas (
     dia_semana  INTEGER NOT NULL,
     hora_inicio TEXT NOT NULL,
     hora_fim    TEXT NOT NULL,
-    materia_id  INTEGER REFERENCES materias(id)
+    materia_id  INTEGER REFERENCES materias(id),
+    plano       TEXT NOT NULL DEFAULT ''
 );
 
 CREATE TABLE IF NOT EXISTS alunos (
@@ -259,6 +260,61 @@ CREATE TABLE IF NOT EXISTS conteudos_aula (
 -- indice e' criado do mesmo jeito nas duas situacoes.
 CREATE UNIQUE INDEX IF NOT EXISTS idx_conteudos_aula_sessao
     ON conteudos_aula (sessao_id);
+
+-- Anexo de material didatico de uma aula da grade: o slide, o PDF de
+-- exercicio, a imagem que o professor leva pra sala.
+--
+-- Tabela separada, e nao coluna BLOB em `aulas`, por causa da agenda: ela le'
+-- a grade inteira da semana a cada abertura da tela. Com o BLOB em `aulas`,
+-- todo SELECT da grade arrastaria ate' 10 MB por linha so' pra mostrar o NOME
+-- do arquivo. Separado, a grade faz JOIN barato pelos metadados e o binario
+-- so' sai do banco quando alguem baixa de fato.
+--
+-- SEM `expira_em`, ao contrario de `lousas` e `transcricoes`. Deliberado, e
+-- pela mesma logica ja' escrita em `conteudos_aula`: os 60 dias protegem dado
+-- captado por sensor (rosto, fala crua). Isto aqui e' material do PROPRIO
+-- professor, que ele mesmo anexou — apagar sozinho seria perder o trabalho
+-- dele. Ele remove quando quiser, pelo DELETE da rota.
+--
+-- `tamanho` e' guardado apesar de derivavel de length(conteudo): evita
+-- carregar o BLOB inteiro na memoria so' pra escrever "2,4 MB" na tela.
+CREATE TABLE IF NOT EXISTS aula_anexos (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    aula_id    INTEGER NOT NULL REFERENCES aulas(id) ON DELETE CASCADE,
+    nome       TEXT NOT NULL,
+    tipo       TEXT NOT NULL,
+    tamanho    INTEGER NOT NULL,
+    conteudo   BLOB NOT NULL,
+    enviado_em TEXT NOT NULL
+);
+
+-- Um anexo por aula, garantido pelo BANCO. Indice unico em vez de UNIQUE na
+-- coluna pelo mesmo motivo de idx_conteudos_aula_sessao: o CREATE TABLE ja'
+-- rodou nas maquinas que atualizaram, e o SQLite nao adiciona constraint
+-- depois. O indice e' criado igual nas duas situacoes.
+CREATE UNIQUE INDEX IF NOT EXISTS idx_aula_anexos_aula
+    ON aula_anexos (aula_id);
+
+-- Lembretes soltos do professor pra ele mesmo. Parte do "organizador" da tela
+-- Minhas Aulas.
+--
+-- De PROPOSITO sem prioridade, sem categoria e sem turma: qualquer uma dessas
+-- transforma o campo num formulario, e formulario ninguem preenche. A decisao
+-- e' do desenho da tela, nao limitacao tecnica.
+--
+-- `data` e' o unico NULL proposital: aqui NULL SIGNIFICA "sem prazo", que e'
+-- diferente de vazio. Compare com `aulas.plano`, onde ausente e vazio sao a
+-- mesma coisa e por isso o default e' ''.
+--
+-- Sem coluna de dono: o app e' monousuario. Um `professor_id` hoje seria
+-- coluna que nada preenche.
+CREATE TABLE IF NOT EXISTS lembretes (
+    id        INTEGER PRIMARY KEY AUTOINCREMENT,
+    texto     TEXT NOT NULL,
+    data      TEXT,
+    feito     INTEGER NOT NULL DEFAULT 0,
+    criado_em TEXT NOT NULL
+);
 """
 
 
@@ -376,6 +432,62 @@ def _migrar_coluna_anexos(conn):
     }
     if "anexos" not in colunas:
         conn.execute("ALTER TABLE conversa_mensagens ADD COLUMN anexos TEXT")
+
+
+def _migrar_coluna_plano_aula(conn):
+    """Adiciona aulas.plano num banco que ainda nao a tenha.
+
+    Mesma tecnica das outras migracoes: SQLite nao tem 'ADD COLUMN IF NOT
+    EXISTS', entao o PRAGMA e' consultado antes. Idempotente.
+
+    Default '' e nao NULL: aula sem plano tem plano vazio, e quem le nunca
+    precisa distinguir os dois casos. Mesmo criterio dos campos de
+    `conteudos_aula`.
+    """
+    colunas = {r["name"] for r in conn.execute("PRAGMA table_info(aulas)").fetchall()}
+    if "plano" not in colunas:
+        conn.execute("ALTER TABLE aulas ADD COLUMN plano TEXT NOT NULL DEFAULT ''")
+
+
+def _migrar_tabela_aula_anexos(conn):
+    """Cria aula_anexos e seu indice unico num banco que ainda nao os tenha.
+
+    O CREATE ... IF NOT EXISTS do SCHEMA ja' cobre banco novo; esta funcao
+    existe pra banco ANTIGO, que roda o SCHEMA inteiro na inicializacao mas
+    pode ter sido criado antes desta tabela existir. Idempotente nos dois
+    casos.
+    """
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS aula_anexos (
+            id         INTEGER PRIMARY KEY AUTOINCREMENT,
+            aula_id    INTEGER NOT NULL REFERENCES aulas(id) ON DELETE CASCADE,
+            nome       TEXT NOT NULL,
+            tipo       TEXT NOT NULL,
+            tamanho    INTEGER NOT NULL,
+            conteudo   BLOB NOT NULL,
+            enviado_em TEXT NOT NULL
+        )
+        """
+    )
+    conn.execute(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_aula_anexos_aula ON aula_anexos (aula_id)"
+    )
+
+
+def _migrar_tabela_lembretes(conn):
+    """Cria a tabela lembretes num banco que ainda nao a tenha. Idempotente."""
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS lembretes (
+            id        INTEGER PRIMARY KEY AUTOINCREMENT,
+            texto     TEXT NOT NULL,
+            data      TEXT,
+            feito     INTEGER NOT NULL DEFAULT 0,
+            criado_em TEXT NOT NULL
+        )
+        """
+    )
 
 
 # Normaliza 'H:MM' -> 'HH:MM' em SQL puro, pra migracao copiar horario antigo ja'
@@ -543,6 +655,9 @@ def inicializar_banco():
         _migrar_colunas_transcricao(conn)
         _migrar_coluna_gravacao_iniciada(conn)
         _migrar_coluna_anexos(conn)
+        _migrar_coluna_plano_aula(conn)
+        _migrar_tabela_aula_anexos(conn)
+        _migrar_tabela_lembretes(conn)
         # Por ULTIMO, e nao em qualquer ordem: _migrar_turma_aula recria a
         # tabela turmas (DROP + RENAME), e indice criado antes dela morreria
         # junto com a tabela velha, sem erro nenhum pra avisar.
