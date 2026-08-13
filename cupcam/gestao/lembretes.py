@@ -1,0 +1,111 @@
+"""Lembretes soltos do professor.
+
+Recado pra si mesmo, sem turma e sem obrigacao de prazo: "levar as provas
+impressas", "cobrar o trabalho da 12A". Vivem na tela Minhas Aulas.
+
+Sem prioridade, sem categoria e sem turma DE PROPOSITO — ver o comentario da
+tabela em banco.py. A ausencia e' o desenho, nao falta de implementacao.
+"""
+
+from datetime import datetime
+
+from cupcam.persistencia.banco import get_connection
+
+# Sentinela pra distinguir "nao mandou o campo" de "mandou None".
+# Sem isto, atualizar(id, feito=True) apagaria a data do lembrete, porque
+# data=None seria indistinguivel de data omitida.
+#
+# PUBLICA (sem underscore) de proposito: a camada web precisa dela pra montar
+# a chamada de PATCH. Importar um `_privado` de outro modulo seria quebra de
+# encapsulamento — se a rota depende do simbolo, ele faz parte da interface.
+NAO_INFORMADO = object()
+
+
+class TextoVazioError(ValueError):
+    """Texto em branco. Vira 422 na camada web."""
+
+
+class LembreteInexistenteError(ValueError):
+    """Lembrete nao encontrado. Vira 404 na camada web."""
+
+
+def listar():
+    """Todos os lembretes: abertos primeiro, mais recentes no topo.
+
+    `feito` sai como bool de verdade — o SQLite guarda 0/1, mas quem consome
+    (a API e a tela) espera booleano.
+    """
+    with get_connection() as conn:
+        linhas = conn.execute(
+            "SELECT id, texto, data, feito, criado_em FROM lembretes "
+            "ORDER BY feito ASC, criado_em DESC"
+        ).fetchall()
+    lembretes = []
+    for linha in linhas:
+        lembrete = dict(linha)
+        lembrete["feito"] = bool(lembrete["feito"])
+        lembretes.append(lembrete)
+    return lembretes
+
+
+def criar(texto, data=None):
+    """Cria um lembrete e devolve o id. Texto em branco e' recusado."""
+    texto_limpo = texto.strip()
+    if not texto_limpo:
+        raise TextoVazioError("escreva o lembrete antes de salvar.")
+
+    with get_connection() as conn:
+        cursor = conn.execute(
+            "INSERT INTO lembretes (texto, data, feito, criado_em) VALUES (?, ?, 0, ?)",
+            (texto_limpo, data, datetime.now().isoformat(timespec="seconds")),
+        )
+        return cursor.lastrowid
+
+
+def atualizar(lembrete_id, texto=None, data=NAO_INFORMADO, feito=None):
+    """Altera SO' os campos informados (semantica de PATCH, nao de PUT).
+
+    A diferenca importa: marcar como feito manda so' `feito=True` e nao pode
+    limpar texto nem data. Por isso `data` usa sentinela — passar None de
+    proposito APAGA a data, omitir mantem a que estava.
+    """
+    campos = []
+    valores = []
+
+    if texto is not None:
+        texto_limpo = texto.strip()
+        if not texto_limpo:
+            raise TextoVazioError("o lembrete nao pode ficar sem texto.")
+        campos.append("texto = ?")
+        valores.append(texto_limpo)
+
+    if data is not NAO_INFORMADO:
+        campos.append("data = ?")
+        valores.append(data)
+
+    if feito is not None:
+        campos.append("feito = ?")
+        valores.append(1 if feito else 0)
+
+    with get_connection() as conn:
+        existe = conn.execute(
+            "SELECT id FROM lembretes WHERE id = ?", (lembrete_id,)
+        ).fetchone()
+        if existe is None:
+            raise LembreteInexistenteError(f"lembrete {lembrete_id} nao existe.")
+
+        # Nada informado: a chamada e' um no-op legitimo, nao um erro.
+        if not campos:
+            return
+
+        valores.append(lembrete_id)
+        conn.execute(
+            f"UPDATE lembretes SET {', '.join(campos)} WHERE id = ?", valores
+        )
+
+
+def remover(lembrete_id):
+    """Apaga o lembrete. Devolve True se havia algo pra apagar."""
+    with get_connection() as conn:
+        cursor = conn.execute("DELETE FROM lembretes WHERE id = ?", (lembrete_id,))
+        return cursor.rowcount > 0
