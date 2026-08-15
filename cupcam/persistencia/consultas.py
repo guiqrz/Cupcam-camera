@@ -87,35 +87,62 @@ def listar_materias():
     return [dict(linha) for linha in linhas]
 
 
+# SELECT base da grade, compartilhado por listar_aulas_da_turma (uma turma) e
+# montar_semana_do_professor (todas). O WHERE e' colado por quem chama.
+#
+# Dois LEFT JOIN, os dois de proposito:
+# - materias: aula sem materia (materia_id NULL) CONTINUA na lista, so' sem
+#   nome/cor. Um INNER JOIN a esconderia da grade.
+# - aula_anexos: aula sem anexo continua na lista, com anexo_nome None.
+#
+# `an.conteudo` NUNCA entra aqui: e' o BLOB do arquivo, e a agenda so' precisa do
+# NOME pra escrever "ciclo-agua.pdf" na linha. Selecionar o binario carregaria
+# cada anexo da turma inteira em memoria pra desenhar uma legenda — o docstring
+# de buscar_anexo em gestao/planos.py ja avisa disso.
+_SELECT_DA_GRADE = """
+    SELECT a.id, a.turma_id, t.nome AS turma_nome, a.dia_semana,
+           a.hora_inicio, a.hora_fim, a.plano,
+           a.materia_id, m.nome AS materia_nome, m.cor AS materia_cor,
+           an.nome AS anexo_nome, an.tipo AS anexo_tipo, an.tamanho AS anexo_tamanho
+    FROM aulas a
+    JOIN turmas t ON t.id = a.turma_id
+    LEFT JOIN materias m ON m.id = a.materia_id
+    LEFT JOIN aula_anexos an ON an.aula_id = a.id
+"""
+
+
+def _montar_aula_da_grade(linha):
+    """Traduz uma linha de _SELECT_DA_GRADE no dict que o site consome."""
+    aula = dict(linha)
+    aula["dia_semana_nome"] = DIAS_SEMANA[aula["dia_semana"]]
+    # `tem_anexo` poupa o site de deduzir presenca a partir de um nome nulo — a
+    # agenda desenha "Sem anexo" quando e' False, e o nome quando e' True.
+    aula["tem_anexo"] = aula["anexo_nome"] is not None
+    return aula
+
+
 def listar_aulas_da_turma(turma_id):
     """Aulas da turma, ordenadas por dia e horario.
 
-    Devolve lista de dicts {id, turma_id, dia_semana, dia_semana_nome,
-    hora_inicio, hora_fim, materia_id, materia_nome, materia_cor}. O LEFT JOIN
-    em materias e' de proposito: aula sem materia atribuida (materia_id NULL)
-    continua na lista, so' com materia_nome/materia_cor None — um INNER JOIN a
-    esconderia. materia_cor tambem e' None quando a materia existe mas nao tem
-    cor definida: os dois casos aparecem sem grifo na grade. dia_semana_nome vem
-    traduzido por DIAS_SEMANA pro site nao precisar do mapa. Lista vazia se a
-    turma nao tem aula (nao e' erro).
+    Devolve lista de dicts {id, turma_id, turma_nome, dia_semana,
+    dia_semana_nome, hora_inicio, hora_fim, plano, materia_id, materia_nome,
+    materia_cor, anexo_nome, anexo_tipo, anexo_tamanho, tem_anexo}.
+
+    materia_cor e' None tanto quando a aula nao tem materia quanto quando a
+    materia existe sem cor definida: os dois casos aparecem sem grifo na grade.
+    dia_semana_nome vem traduzido por DIAS_SEMANA pro site nao precisar do mapa.
+    Lista vazia se a turma nao tem aula (nao e' erro).
+
+    plano e os campos de anexo entraram em 13/08/2026 pra agenda da tela Minhas
+    Aulas — a tela Coordenacao, que ja consumia esta funcao, simplesmente ignora
+    os campos novos. Nenhum campo antigo mudou de nome nem de significado.
     """
     with get_connection() as conn:
         linhas = conn.execute(
-            """
-            SELECT a.id, a.turma_id, a.dia_semana, a.hora_inicio, a.hora_fim,
-                   a.materia_id, m.nome AS materia_nome, m.cor AS materia_cor
-            FROM aulas a LEFT JOIN materias m ON m.id = a.materia_id
-            WHERE a.turma_id = ?
-            ORDER BY a.dia_semana, a.hora_inicio
-            """,
+            _SELECT_DA_GRADE + " WHERE a.turma_id = ? ORDER BY a.dia_semana, a.hora_inicio",
             (turma_id,),
         ).fetchall()
-    aulas = []
-    for linha in linhas:
-        aula = dict(linha)
-        aula["dia_semana_nome"] = DIAS_SEMANA[aula["dia_semana"]]
-        aulas.append(aula)
-    return aulas
+    return [_montar_aula_da_grade(linha) for linha in linhas]
 
 
 def listar_alunos_da_turma(turma_id):
@@ -441,6 +468,29 @@ def _buscar_sessao_com_turma(sessao_id):
         ).fetchone()
 
 
+def _titulo_do_conteudo(topicos_json):
+    """1o topico registrado da aula, que serve de TITULO nos cards do site.
+
+    None quando nao ha registro, quando a lista esta vazia ou quando o JSON
+    esta corrompido — em todos esses casos a aula nao tem titulo de verdade, e
+    o site precisa poder dizer "Aula sem registro" em vez de exibir um rotulo
+    inventado.
+
+    O `except` cobre JSON invalido em vez de derrubar a tela inteira: uma linha
+    ruim numa sessao antiga nao pode apagar a lista de aulas da turma.
+    """
+    if not topicos_json:
+        return None
+    try:
+        topicos = json.loads(topicos_json)
+    except (ValueError, TypeError):
+        return None
+    if not isinstance(topicos, list) or not topicos:
+        return None
+    primeiro = str(topicos[0]).strip()
+    return primeiro or None
+
+
 def _listar_sessoes_com_aula(turma_id):
     """Sessoes da turma (mais recente primeiro) ja com horario/materia da AULA.
 
@@ -450,16 +500,25 @@ def _listar_sessoes_com_aula(turma_id):
     com aula_id NULL (camera ligada na mao, ou aula excluida depois) e aula sem
     materia sao estados normais, e um INNER JOIN as sumiria da tela do professor
     em silencio.
+
+    `conteudos_aula` entra pelo mesmo motivo e com o mesmo cuidado: o site
+    precisa do TITULO da aula (o 1o topico registrado) pros cards, e sem o JOIN
+    aqui seria uma consulta por sessao. Aula sem registro vem com as colunas em
+    NULL — estado normal e dominante no banco real (11 das 18 sessoes da turma
+    2 nao tem linha em conteudos_aula).
     """
     with get_connection() as conn:
         return conn.execute(
             """
             SELECT s.id, s.iniciada_em, s.encerrada_em,
                    a.hora_inicio AS hora_inicio, a.hora_fim AS hora_fim,
-                   m.nome AS materia_nome
+                   m.nome AS materia_nome,
+                   ca.topicos_json AS topicos_json,
+                   ca.resumo AS conteudo_resumo
             FROM sessoes s
             LEFT JOIN aulas a ON a.id = s.aula_id
             LEFT JOIN materias m ON m.id = a.materia_id
+            LEFT JOIN conteudos_aula ca ON ca.sessao_id = s.id
             WHERE s.turma_id = ?
             ORDER BY s.iniciada_em DESC
             """,
@@ -585,6 +644,16 @@ def montar_aulas_da_turma(turma_id):
                 "engajamento_pct": engajamento_pct,
                 "status": _status_engajamento(engajamento_pct),
                 "resumo": recomendacao["recomendacoes"][0] if recomendacao else None,
+                # TITULO da aula = o 1o topico registrado em conteudos_aula.
+                # None quando a aula nao tem registro — o site escreve "Aula sem
+                # registro", como o prototipo. Nunca inventamos um titulo a
+                # partir da data: isso faria toda aula sem conteudo parecer
+                # registrada.
+                "titulo": _titulo_do_conteudo(sessao["topicos_json"]),
+                # O resumo do CONTEUDO (o que foi ensinado), diferente de
+                # `resumo` acima, que e' a 1a recomendacao da IA. O prototipo
+                # mostra este embaixo do titulo no card.
+                "conteudo_resumo": sessao["conteudo_resumo"] or None,
                 "em_andamento": sessao["encerrada_em"] is None,
             }
         )
@@ -592,6 +661,120 @@ def montar_aulas_da_turma(turma_id):
     return {
         "turma": {"id": turma["id"], "nome": turma["nome"]},
         "aulas": aulas,
+    }
+
+
+def montar_semana_do_professor(turma_id=None):
+    """Grade agrupada por dia da semana, pro bloco "Sua semana" da tela Minhas Aulas.
+
+    turma_id None = todas as turmas (estado "Todas as turmas"); com um id, so' a
+    daquela turma. Os dois estados da tela desenham o mesmo bloco.
+
+    Devolve lista de 7 dicts, SEMPRE os 7, domingo a sabado:
+    {dia_semana (0-6), dia_semana_nome, aulas: [...]}. Dia sem aula vem com lista
+    vazia em vez de sumir — a tela precisa desenhar a coluna "Sem aula", e um dia
+    ausente faria a grade encolher e as colunas desalinharem entre semanas.
+
+    NAO devolve data de calendario ("Seg 10"), so' o dia da semana. A tabela
+    `aulas` e' uma GRADE que se repete toda semana: ela guarda dia_semana 0-6, nao
+    data. Mapear dia -> data e' decisao de apresentacao (depende de qual semana a
+    tela esta mostrando, e a tela e' quem sabe disso); cravar aqui obrigaria esta
+    funcao a receber um parametro de semana so' pra formatar texto.
+    """
+    with get_connection() as conn:
+        if turma_id is None:
+            linhas = conn.execute(
+                _SELECT_DA_GRADE + " ORDER BY a.dia_semana, a.hora_inicio, t.nome"
+            ).fetchall()
+        else:
+            linhas = conn.execute(
+                _SELECT_DA_GRADE
+                + " WHERE a.turma_id = ? ORDER BY a.dia_semana, a.hora_inicio",
+                (turma_id,),
+            ).fetchall()
+
+    por_dia = {dia: [] for dia in range(7)}
+    for linha in linhas:
+        aula = _montar_aula_da_grade(linha)
+        por_dia[aula["dia_semana"]].append(aula)
+
+    return [
+        {"dia_semana": dia, "dia_semana_nome": DIAS_SEMANA[dia], "aulas": por_dia[dia]}
+        for dia in range(7)
+    ]
+
+
+# Rotulo das sessoes que rodaram sem aula da grade vinculada (camera ligada na
+# mao). NAO e' caso de borda: no banco real a maioria das sessoes e' assim, e
+# descartar essas horas faria o donut somar menos que o total de aulas exibido.
+MATERIA_NAO_INFORMADA = "sem materia"
+
+
+def montar_visao_geral():
+    """Estado "Todas as turmas" da tela Minhas Aulas — os numeros do topo.
+
+    Rota gorda: devolve tudo numa requisicao (numeros + semana + lembretes).
+
+    Duas armadilhas do banco real tratadas aqui, as duas com o mesmo principio —
+    o numero exibido nunca pode ser inventado nem silenciosamente incompleto:
+
+    1. HORAS EM SALA so' conta sessao ENCERRADA. Sessao orfa (encerrada_em NULL
+       porque o processo morreu) nao vira zero nem "ate' agora": ela SAI da conta.
+       Contar "ate' agora" faria uma sessao esquecida de tres dias atras somar 72
+       horas de aula. `sessoes_em_aberto` sai no retorno pra tela poder dizer que
+       o numero exclui algo, em vez de mentir por omissao.
+
+    2. AULAS POR MATERIA (o donut) conta sessao sem aula vinculada numa fatia
+       MATERIA_NAO_INFORMADA, nunca a descarta. Descartar faria as fatias somarem
+       menos que o total de aulas logo acima, no mesmo cartao.
+    """
+    with get_connection() as conn:
+        total_alunos = conn.execute("SELECT COUNT(*) AS n FROM alunos").fetchone()["n"]
+        total_turmas = conn.execute("SELECT COUNT(*) AS n FROM turmas").fetchone()["n"]
+
+        # LEFT JOIN ate' materias: a sessao pode nao ter aula, e a aula pode nao
+        # ter materia. Os dois caminhos caem em MATERIA_NAO_INFORMADA.
+        linhas = conn.execute(
+            """
+            SELECT s.iniciada_em, s.encerrada_em, m.nome AS materia_nome
+            FROM sessoes s
+            LEFT JOIN aulas a ON a.id = s.aula_id
+            LEFT JOIN materias m ON m.id = a.materia_id
+            """
+        ).fetchall()
+
+    por_materia = {}
+    segundos_totais = 0
+    sessoes_em_aberto = 0
+    for linha in linhas:
+        nome = linha["materia_nome"] or MATERIA_NAO_INFORMADA
+        por_materia[nome] = por_materia.get(nome, 0) + 1
+
+        if linha["encerrada_em"] is None:
+            sessoes_em_aberto += 1
+            continue
+        inicio = _para_datetime(linha["iniciada_em"])
+        fim = _para_datetime(linha["encerrada_em"])
+        duracao = (fim - inicio).total_seconds()
+        # Duracao negativa so' aparece com relogio alterado entre inicio e fim.
+        # Somar um numero negativo encolheria o total sem nenhum aviso.
+        if duracao > 0:
+            segundos_totais += duracao
+
+    aulas_por_materia = [
+        {"materia": nome, "total": total}
+        for nome, total in sorted(por_materia.items(), key=lambda par: -par[1])
+    ]
+
+    return {
+        "total_aulas": len(linhas),
+        "total_alunos": total_alunos,
+        "total_turmas": total_turmas,
+        "total_materias": len([n for n in por_materia if n != MATERIA_NAO_INFORMADA]),
+        "aulas_por_materia": aulas_por_materia,
+        "horas_em_sala": round(segundos_totais / 3600, 1),
+        "sessoes_em_aberto": sessoes_em_aberto,
+        "semana": montar_semana_do_professor(),
     }
 
 
@@ -796,10 +979,20 @@ def montar_relatorio_da_sessao(sessao_id):
 
 
 def montar_estatisticas_da_turma(turma_id):
-    """Tela "Inteligencia Artificial" (painel "Fontes de dados"): contagens.
+    """Numeros agregados de uma turma: aulas, alunos, periodo e frequencia.
 
-    So' os numeros agregados que o CUPCAM realmente tem — o chat de I.A. em si
-    e' de outro servico, fora deste repositorio.
+    So' os numeros que o CUPCAM realmente tem — o chat de I.A. em si e' de
+    outro servico, fora deste repositorio.
+
+    `frequencia_media_pct` e' presenca COLETIVA (presencas / registros de
+    chamada da turma), acompanhada das duas contagens cruas pro site poder
+    escrever "25 presencas em 58". Nao e' engajamento e nao carrega RA: e' o
+    mesmo dado da tela de Chamada, agregado. Vem `None` quando a turma nunca
+    teve chamada — 0.0 diria "todo mundo faltou".
+
+    `frequencia_por_aula` e' a mesma medida por sessao, em ordem cronologica,
+    pras barrinhas do card. Sessao sem nenhum registro de chamada nao entra na
+    lista: uma barra a zero leria como "ninguem veio" onde nada foi medido.
     """
     turma = _buscar_turma(turma_id)
     if turma is None:
@@ -814,6 +1007,48 @@ def montar_estatisticas_da_turma(turma_id):
         alunos = conn.execute(
             "SELECT COUNT(*) AS n FROM alunos WHERE turma_id = ?", (turma_id,)
         ).fetchone()
+        # Frequencia da TURMA: presencas sobre registros de chamada, somando
+        # todas as sessoes. E' presenca agregada, nao engajamento por aluno —
+        # o RA nao sai daqui, so' as duas contagens.
+        #
+        # JOIN por sessao (e nao por aluno_ra -> alunos.turma_id) de proposito:
+        # aluno que mudou de turma depois deixaria o historico dele migrar
+        # junto, mudando a frequencia de duas turmas de uma vez. A sessao diz
+        # em qual turma aquela chamada aconteceu, e isso nao muda.
+        presenca = conn.execute(
+            """
+            SELECT COUNT(*) AS registros,
+                   COALESCE(SUM(c.presente), 0) AS presencas
+            FROM chamada c
+            JOIN sessoes s ON s.id = c.sessao_id
+            WHERE s.turma_id = ?
+            """,
+            (turma_id,),
+        ).fetchone()
+        # Frequencia POR AULA, pras barrinhas do card: uma barra por sessao,
+        # da mais antiga a mais recente. Sessao sem chamada nenhuma fica de
+        # fora (o HAVING) — barra vazia leria como "ninguem veio".
+        por_aula = conn.execute(
+            """
+            SELECT s.id AS sessao_id,
+                   s.iniciada_em AS data,
+                   COUNT(c.id) AS registros,
+                   COALESCE(SUM(c.presente), 0) AS presencas
+            FROM sessoes s
+            JOIN chamada c ON c.sessao_id = s.id
+            WHERE s.turma_id = ?
+            GROUP BY s.id
+            HAVING COUNT(c.id) > 0
+            ORDER BY s.iniciada_em
+            """,
+            (turma_id,),
+        ).fetchall()
+
+    registros = presenca["registros"]
+    presencas = presenca["presencas"]
+    # None, e nao 0.0, quando nunca houve chamada: zero afirmaria "a turma
+    # inteira faltou", quando o fato e' que nada foi medido.
+    frequencia_pct = round(100.0 * presencas / registros, 1) if registros else None
 
     return {
         "turma": {"id": turma["id"], "nome": turma["nome"]},
@@ -821,6 +1056,19 @@ def montar_estatisticas_da_turma(turma_id):
         "alunos_analisados": alunos["n"],
         "primeira_sessao": aulas["primeira"],
         "ultima_sessao": aulas["ultima"],
+        "frequencia_media_pct": frequencia_pct,
+        "presencas_registradas": presencas,
+        "chamadas_registradas": registros,
+        "frequencia_por_aula": [
+            {
+                "sessao_id": linha["sessao_id"],
+                "data": linha["data"],
+                "frequencia_pct": round(
+                    100.0 * linha["presencas"] / linha["registros"], 1
+                ),
+            }
+            for linha in por_aula
+        ],
     }
 
 

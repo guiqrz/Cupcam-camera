@@ -491,6 +491,56 @@ def test_montar_aulas_da_turma_traz_horario_da_aula(banco_temporario):
     assert card["materia"] == "Biologia"
 
 
+def test_montar_aulas_da_turma_titulo_vem_do_primeiro_topico(banco_temporario):
+    """O card usa o 1o topico registrado como TITULO da aula.
+
+    E' o que o site mostra em destaque na lista e nos cards de Relatorios —
+    sem isso ele so' teria a data pra exibir no lugar do titulo.
+    """
+    turma_id = _criar_turma()
+    sessao_id = _criar_sessao(turma_id)
+    _registrar_conteudo(
+        sessao_id,
+        topicos=("tipos de herança", "dominância completa"),
+        resumo="A aula abordou os tipos de herança genética.",
+    )
+
+    card = consultas.montar_aulas_da_turma(turma_id)["aulas"][0]
+
+    assert card["titulo"] == "tipos de herança"
+    assert card["conteudo_resumo"] == "A aula abordou os tipos de herança genética."
+
+
+def test_montar_aulas_da_turma_sem_conteudo_vem_com_titulo_none(banco_temporario):
+    """Aula sem registro nao inventa titulo.
+
+    None deixa o site escrever "Aula sem registro"; derivar um rotulo da data
+    faria toda aula sem conteudo parecer registrada.
+    """
+    turma_id = _criar_turma()
+    _criar_sessao(turma_id)
+
+    card = consultas.montar_aulas_da_turma(turma_id)["aulas"][0]
+
+    assert card["titulo"] is None
+    assert card["conteudo_resumo"] is None
+
+
+def test_montar_aulas_da_turma_topicos_vazios_vem_com_titulo_none(banco_temporario):
+    """Registro com lista de topicos VAZIA tambem nao vira titulo.
+
+    Caso real e dominante no banco: a aula sem audio grava um registro com
+    `fonte='nenhuma'` e topicos `[]` — ela tem LINHA, mas nao tem titulo.
+    """
+    turma_id = _criar_turma()
+    sessao_id = _criar_sessao(turma_id)
+    _registrar_conteudo(sessao_id, topicos=(), resumo="", ate_onde="", fonte="nenhuma")
+
+    card = consultas.montar_aulas_da_turma(turma_id)["aulas"][0]
+
+    assert card["titulo"] is None
+
+
 def test_montar_aulas_da_turma_aula_sem_materia_vem_com_materia_none(banco_temporario):
     """Aula com materia_id NULL continua no card, so' sem materia — o LEFT JOIN
     em materias impede que ela desapareca."""
@@ -902,6 +952,62 @@ def test_montar_estatisticas_conta_aulas_e_alunos(banco_temporario):
     assert estatisticas["alunos_analisados"] == 2
     assert estatisticas["primeira_sessao"] == "2026-07-03 08:00:00"
     assert estatisticas["ultima_sessao"] == "2026-07-10 08:00:00"
+
+
+def test_montar_estatisticas_calcula_frequencia_media_da_turma(banco_temporario):
+    turma_id = _criar_turma()
+    _criar_aluno("RA1", "Ana", turma_id)
+    _criar_aluno("RA2", "Bruno", turma_id)
+    sessao_1 = _criar_sessao(turma_id, "2026-07-03 08:00:00", "2026-07-03 09:40:00")
+    sessao_2 = _criar_sessao(turma_id, "2026-07-10 08:00:00", "2026-07-10 09:40:00")
+
+    # 3 presencas em 4 registros de chamada = 75%.
+    _marcar_chamada(sessao_1, "RA1", presente=1)
+    _marcar_chamada(sessao_1, "RA2", presente=1)
+    _marcar_chamada(sessao_2, "RA1", presente=1)
+    _marcar_chamada(sessao_2, "RA2", presente=0)
+
+    estatisticas = consultas.montar_estatisticas_da_turma(turma_id)
+
+    assert estatisticas["frequencia_media_pct"] == 75.0
+    assert estatisticas["presencas_registradas"] == 3
+    assert estatisticas["chamadas_registradas"] == 4
+
+
+def test_montar_estatisticas_sem_chamada_devolve_frequencia_none(banco_temporario):
+    """Sem chamada nenhuma, a frequencia e' None — nunca 0.0.
+
+    0.0 afirmaria "a turma inteira faltou"; o fato e' que nada foi medido.
+    """
+    turma_id = _criar_turma()
+    _criar_aluno("RA1", "Ana", turma_id)
+    _criar_sessao(turma_id, "2026-07-03 08:00:00", "2026-07-03 09:40:00")
+
+    estatisticas = consultas.montar_estatisticas_da_turma(turma_id)
+
+    assert estatisticas["frequencia_media_pct"] is None
+    assert estatisticas["chamadas_registradas"] == 0
+
+
+def test_montar_estatisticas_frequencia_ignora_chamada_de_outra_turma(banco_temporario):
+    """A chamada e' contada pela SESSAO, nao pela turma atual do aluno.
+
+    Aluno que muda de turma leva o RA junto; se o vinculo fosse por
+    `alunos.turma_id`, o historico dele migraria e mudaria a frequencia de
+    duas turmas de uma vez. A sessao registra onde a chamada aconteceu.
+    """
+    turma_a = _criar_turma(nome="Turma A", sala_id="sala_a")
+    turma_b = _criar_turma(nome="Turma B", sala_id="sala_b")
+    _criar_aluno("RA1", "Ana", turma_a)
+    _criar_aluno("RA2", "Bruno", turma_b)
+
+    sessao_a = _criar_sessao(turma_a, "2026-07-03 08:00:00", "2026-07-03 09:40:00")
+    sessao_b = _criar_sessao(turma_b, "2026-07-03 10:00:00", "2026-07-03 11:40:00")
+    _marcar_chamada(sessao_a, "RA1", presente=1)
+    _marcar_chamada(sessao_b, "RA2", presente=0)
+
+    assert consultas.montar_estatisticas_da_turma(turma_a)["frequencia_media_pct"] == 100.0
+    assert consultas.montar_estatisticas_da_turma(turma_b)["frequencia_media_pct"] == 0.0
 
 
 # --- montar_visao_admin -------------------------------------------------------

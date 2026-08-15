@@ -9,7 +9,7 @@ tabela em banco.py. A ausencia e' o desenho, nao falta de implementacao.
 
 from datetime import datetime
 
-from cupcam.persistencia.banco import get_connection
+from cupcam.persistencia.banco import get_connection, inicializar_banco
 
 # Sentinela pra distinguir "nao mandou o campo" de "mandou None".
 # Sem isto, atualizar(id, feito=True) apagaria a data do lembrete, porque
@@ -34,7 +34,15 @@ def listar():
 
     `feito` sai como bool de verdade — o SQLite guarda 0/1, mas quem consome
     (a API e a tela) espera booleano.
+
+    Chama inicializar_banco() antes de ler, como toda funcao de gestao deste
+    projeto (turmas, aulas, alunos, materias fazem o mesmo). Nao e' zelo: a API
+    NAO roda migracao ao subir, entao num banco que existe desde antes desta
+    tabela o SELECT quebraria com "no such table" — foi exatamente o que
+    aconteceu no cupcam.db real em 13/08/2026. A leitura precisa disso tanto
+    quanto a escrita, e mais cedo: listar e' a PRIMEIRA coisa que a tela chama.
     """
+    inicializar_banco()
     with get_connection() as conn:
         linhas = conn.execute(
             "SELECT id, texto, data, feito, criado_em FROM lembretes "
@@ -50,6 +58,7 @@ def listar():
 
 def criar(texto, data=None):
     """Cria um lembrete e devolve o id. Texto em branco e' recusado."""
+    inicializar_banco()
     texto_limpo = texto.strip()
     if not texto_limpo:
         raise TextoVazioError("escreva o lembrete antes de salvar.")
@@ -69,6 +78,7 @@ def atualizar(lembrete_id, texto=None, data=NAO_INFORMADO, feito=None):
     limpar texto nem data. Por isso `data` usa sentinela — passar None de
     proposito APAGA a data, omitir mantem a que estava.
     """
+    inicializar_banco()
     campos = []
     valores = []
 
@@ -106,6 +116,7 @@ def atualizar(lembrete_id, texto=None, data=NAO_INFORMADO, feito=None):
 
 def remover(lembrete_id):
     """Apaga o lembrete. Devolve True se havia algo pra apagar."""
+    inicializar_banco()
     with get_connection() as conn:
         cursor = conn.execute("DELETE FROM lembretes WHERE id = ?", (lembrete_id,))
         return cursor.rowcount > 0

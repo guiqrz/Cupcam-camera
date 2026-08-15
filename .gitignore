@@ -4,6 +4,9 @@ __pycache__/
 cupcam.db*
 cupcam.log*
 reinicios_automaticos.log
+# Saida dos processos subidos a mao durante o desenvolvimento (uvicorn,
+# cupcam.main). E' log de execucao local, nao codigo.
+*_run.log
 
 # Estado ao vivo da captura e PID do processo da camera — dado de tempo de
 # execucao, escrito por cupcam.main / camera_control. Nunca commitar.

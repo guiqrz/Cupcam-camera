@@ -53,7 +53,9 @@ from cupcam.ia import lousa as lousa_ia
 from cupcam.ia import modelos as ia_modelos
 from cupcam.ia import preferencias as ia_preferencias
 from cupcam.gestao import aulas as gestao_aulas
+from cupcam.gestao import lembretes as gestao_lembretes
 from cupcam.gestao import materias as gestao_materias
+from cupcam.gestao import planos as gestao_planos
 from cupcam.gestao import turmas as gestao_turmas
 from cupcam.gestao.alunos import (
     HistoricoExistente,
@@ -82,13 +84,26 @@ TAMANHO_MAXIMO_FOTO_BYTES = 8 * 1024 * 1024  # 8 MB
 # insightface ja carregados.
 TAMANHO_MAXIMO_ANEXO_BYTES = 20 * 1024 * 1024  # 20 MB
 
+# Anexo da AULA (material didatico que o professor pendura na agenda: slide, PDF
+# de exercicio, foto do livro). Teto proprio, menor que o do Cup AI: aqui o
+# arquivo vai pra DENTRO do SQLite como BLOB, e banco inchado de anexo pesa em
+# toda leitura do arquivo, nao so' na requisicao que subiu o anexo.
+TAMANHO_MAXIMO_ANEXO_AULA_BYTES = 10 * 1024 * 1024  # 10 MB
+
 # Limite de tamanho do CORPO INTEIRO da requisicao (foto ou anexo + resto do
 # envelope multipart: boundaries, headers de cada campo, campos de texto).
 # Usado pelo LimitadorDeCorpo (middleware ASGI abaixo) pra cortar requisicoes
-# grandes ANTES do parser multipart ver um unico byte do corpo. O maior dos dois
-# uploads possiveis (foto de aluno ou anexo do Cup AI) e' quem manda aqui.
+# grandes ANTES do parser multipart ver um unico byte do corpo. O MAIOR dos
+# uploads possiveis manda aqui — o max() sobre a lista e' de proposito: quem
+# adicionar um upload novo com teto proprio so' precisa incluir a constante
+# aqui, e o middleware acompanha sozinho.
 LIMITE_CORPO_REQUISICAO_BYTES = (
-    max(TAMANHO_MAXIMO_FOTO_BYTES, TAMANHO_MAXIMO_ANEXO_BYTES) + 1024 * 1024
+    max(
+        TAMANHO_MAXIMO_FOTO_BYTES,
+        TAMANHO_MAXIMO_ANEXO_BYTES,
+        TAMANHO_MAXIMO_ANEXO_AULA_BYTES,
+    )
+    + 1024 * 1024
 )  # maior upload aceito + folga do envelope multipart
 
 # O parser multipart do Starlette derrama uploads acima do spool_max_size num
@@ -107,6 +122,43 @@ LIMITE_CORPO_REQUISICAO_BYTES = (
 MultiPartParser.spool_max_size = LIMITE_CORPO_REQUISICAO_BYTES + 1024 * 1024
 
 CONTENT_TYPES_FOTO_PERMITIDOS = {"image/jpeg", "image/png"}
+
+# Teto do nome de arquivo que vai pro header Content-Disposition. Nao e' sobre
+# seguranca (a sanitizacao cuida disso) — e' pra nome de arquivo nao ficar
+# absurdamente longo se o professor colar um titulo gigante ou anexar um arquivo
+# de nome quilometrico. Usado pela exportacao do Cup AI e pelo anexo da aula.
+TAMANHO_MAXIMO_NOME_ARQUIVO_CARACTERES = 60
+
+# So' o que e' seguro num nome de arquivo e num header. O resto vira hifen.
+# O ponto ENTRA na lista (ao contrario de _CARACTERES_DO_NOME la' embaixo, usado
+# na exportacao) porque aqui o nome ja' vem com a extensao do professor
+# ("ciclo-agua.pdf") — tirar o ponto entregaria um arquivo que o Windows nao
+# sabe abrir. O que a barra e o ".." fariam de mal e' tratado em _nome_do_anexo.
+_CARACTERES_DO_NOME_DE_ANEXO = re.compile(r"[^A-Za-z0-9 ._-]+")
+
+NOME_PADRAO_DO_ANEXO = "anexo"
+
+
+def _nome_do_anexo(nome):
+    """Nome de arquivo seguro pro header Content-Disposition do anexo da aula.
+
+    O nome vem do upload, ou seja, do cliente. Duas coisas precisam morrer aqui:
+
+    1. Aspas e CR/LF, que quebram o header — header injection e' bug de
+       seguranca real, mesmo motivo de _nome_do_arquivo na exportacao.
+    2. Barra, contrabarra e ".." — o nome NAO monta caminho nenhum neste projeto
+       (o anexo vive como BLOB no SQLite, nunca toca o disco), mas ele viaja pro
+       navegador e vira nome do arquivo baixado. "../../algo" no header e'
+       exatamente o que um cliente descuidado escreveria em disco.
+
+    Nome que sobra vazio depois da limpeza vira NOME_PADRAO_DO_ANEXO: baixar um
+    arquivo sem nome e' pior que baixar um chamado "anexo".
+    """
+    limpo = _CARACTERES_DO_NOME_DE_ANEXO.sub("-", nome or "")
+    # Depois da substituicao nao sobra barra, mas sobra ".." — e ele nao pode
+    # abrir o nome, senao o navegador sobe um nivel ao salvar.
+    limpo = limpo.replace("..", "-").strip(" .-")
+    return limpo[:TAMANHO_MAXIMO_NOME_ARQUIVO_CARACTERES] or NOME_PADRAO_DO_ANEXO
 
 
 class _CorpoGrandeDemais(Exception):
@@ -231,6 +283,38 @@ app.add_middleware(
 app.add_middleware(LimitadorDeCorpo, limite=LIMITE_CORPO_REQUISICAO_BYTES)
 
 
+_FORMATO_DATA_LEMBRETE = re.compile(r"\d{4}-\d{2}-\d{2}")
+
+
+def _validar_data_do_lembrete(valor):
+    """Valida a data do lembrete como AAAA-MM-DD. None passa (lembrete sem prazo).
+
+    O regex antes do strptime existe pelo mesmo motivo de _validar_hora em
+    gestao/aulas.py: o strptime aceita "2026-8-3" calado e devolveria uma data
+    valida, mas o banco guarda TEXTO e a tela compara data como string — um
+    lembrete gravado "2026-8-3" nunca casaria com o "2026-08-03" de hoje, e o
+    professor veria um lembrete vencido que nunca vence. Aqui o valor e' apenas
+    RECUSADO, nao normalizado: quem manda a data e' o campo <input type="date">
+    do navegador, que ja emite o formato certo.
+
+    String vazia vira None: o campo de data em branco no formulario chega como
+    "" e significa "sem prazo", nao "data invalida".
+    """
+    if valor is None:
+        return None
+    valor = valor.strip()
+    if not valor:
+        return None
+    if not _FORMATO_DATA_LEMBRETE.fullmatch(valor):
+        raise ValueError(f"data deve estar no formato AAAA-MM-DD, recebido: {valor!r}")
+    try:
+        datetime.datetime.strptime(valor, "%Y-%m-%d")
+    except ValueError:
+        # Passou pelo regex mas nao existe no calendario ("2026-13-01", "2026-02-30").
+        raise ValueError(f"data deve estar no formato AAAA-MM-DD, recebido: {valor!r}")
+    return valor
+
+
 class ConfirmacaoPresenca(BaseModel):
     """Corpo do POST de chamada: a decisao do professor (presente ou falta)."""
 
@@ -327,10 +411,100 @@ class TrocaDeModelo(BaseModel):
     modelo: str = Field(min_length=1, max_length=100)
 
 
+class PlanoDaAula(BaseModel):
+    """Corpo do PUT /admin/aulas/{id}/plano — o texto que o professor escreve
+    pra si mesmo na agenda ("comecar pelo experimento").
+
+    SEM min_length de proposito: texto vazio LIMPA o plano, e e' assim que a tela
+    apaga um plano — nao ha rota DELETE separada. max_length espelha o maxlength
+    do textarea no prototipo.
+    """
+
+    texto: str = Field(max_length=200)
+
+
+class NovoLembrete(BaseModel):
+    """Corpo do POST /lembretes — recado do professor pra si mesmo.
+
+    `data` opcional: lembrete sem prazo e' o caso comum ("levar as provas
+    impressas"), nao a excecao. Formato AAAA-MM-DD, validado abaixo.
+    """
+
+    texto: str = Field(min_length=1, max_length=500)
+    data: str | None = None
+
+    @field_validator("texto")
+    @classmethod
+    def nao_pode_ser_so_espaco(cls, valor):
+        if not valor.strip():
+            raise ValueError("escreva o lembrete antes de salvar.")
+        return valor
+
+    @field_validator("data")
+    @classmethod
+    def data_no_formato_iso(cls, valor):
+        return _validar_data_do_lembrete(valor)
+
+
+class LembreteEditado(BaseModel):
+    """Corpo do PATCH /lembretes/{id} — altera SO' os campos enviados.
+
+    Todos os campos sao opcionais de proposito: marcar como feito manda apenas
+    {"feito": true} e nao pode limpar texto nem data. Quem le este corpo precisa
+    distinguir "campo ausente" de "campo mandado como null" — o Pydantic entrega
+    None nos dois casos, entao a rota consulta `model_fields_set` e traduz a
+    ausencia pra sentinela NAO_INFORMADO de gestao/lembretes.py. Sem isso,
+    marcar um lembrete como feito apagaria a data dele.
+    """
+
+    texto: str | None = Field(default=None, max_length=500)
+    data: str | None = None
+    feito: bool | None = None
+
+    @field_validator("data")
+    @classmethod
+    def data_no_formato_iso(cls, valor):
+        return _validar_data_do_lembrete(valor)
+
+
 @app.get("/turmas")
 def turmas():
     """Todas as turmas — alimenta o dropdown 'Escolha uma turma' das telas."""
     return consultas.listar_turmas()
+
+
+@app.get("/visao-geral")
+def visao_geral():
+    """Tela 'Minhas Aulas', estado 'Todas as turmas' — numeros + semana + lembretes.
+
+    Rota gorda (ver o docstring do modulo): a tela pinta tres blocos e faz UMA
+    requisicao. Os lembretes vem da gestao, nao de consultas.py, porque
+    lembretes.listar() tambem MIGRA o banco antes de ler — a API nao roda
+    migracao ao subir.
+    """
+    # A ORDEM importa: listar() migra o banco (inicializar_banco) antes de ler, e
+    # montar_visao_geral le' aula_anexos e aulas.plano — que num banco criado
+    # antes de 13/08/2026 ainda nao existem. Invertendo as duas linhas, o GET
+    # quebra com "no such table: aula_anexos" no primeiro acesso de um banco
+    # antigo. consultas.py e' leitura pura e nao migra nada por conta propria.
+    lembretes = gestao_lembretes.listar()
+    dados = consultas.montar_visao_geral()
+    dados["lembretes"] = lembretes
+    return dados
+
+
+@app.get("/turmas/{turma_id}/semana")
+def semana_da_turma(turma_id: int):
+    """Grade da semana de UMA turma, pro mesmo bloco 'Sua semana' no estado turma.
+
+    Turma sem grade devolve os 7 dias com listas vazias (nao e' 404): a turma
+    pode existir antes de a grade ser montada, igual em /admin/turmas/{id}/aulas.
+
+    banco.inicializar_banco() antes de ler pelo mesmo motivo de /visao-geral: a
+    grade agora traz plano e anexo, que nao existem em banco antigo.
+    """
+    banco.inicializar_banco()
+    return consultas.montar_semana_do_professor(turma_id)
 
 
 @app.get("/turmas/{turma_id}/aulas")
@@ -717,7 +891,11 @@ def listar_aulas_rota(id_turma: int):
 
     Turma sem aula devolve lista vazia (nao e' 404): a turma pode existir sem
     grade montada ainda.
+
+    inicializar_banco() antes de ler: desde 13/08/2026 esta consulta traz plano e
+    anexo, que nao existem em banco criado antes disso. A API nao migra ao subir.
     """
+    banco.inicializar_banco()
     return consultas.listar_aulas_da_turma(id_turma)
 
 
@@ -778,6 +956,144 @@ def excluir_aula(id_aula: int):
     except ValueError as erro:
         raise HTTPException(status_code=404, detail=str(erro))
     return {"id": id_aula}
+
+
+# --- Plano e anexo da aula (preparacao, na agenda da tela Minhas Aulas) --------
+#
+# Os dois pertencem a AULA DA GRADE, nao a sessao gravada: sao preparacao,
+# existem antes de a camera ligar e valem em toda repeticao semanal daquela aula
+# (ver o docstring de gestao/planos.py).
+
+
+@app.put("/admin/aulas/{id_aula}/plano")
+def definir_plano_da_aula(id_aula: int, corpo: PlanoDaAula):
+    """Grava o plano da aula. Texto vazio LIMPA o plano. Aula inexistente -> 404."""
+    try:
+        gestao_planos.definir_plano(id_aula, corpo.texto)
+    except gestao_planos.AulaInexistenteError as erro:
+        raise HTTPException(status_code=404, detail=str(erro))
+    return {"id": id_aula}
+
+
+@app.put("/admin/aulas/{id_aula}/anexo")
+async def salvar_anexo_da_aula(id_aula: int, arquivo: UploadFile = File(...)):
+    """Guarda (ou SUBSTITUI) o anexo da aula. Aula inexistente -> 404; arquivo
+    grande demais -> 422.
+
+    PUT e nao POST porque o indice unico em aula_id permite UM anexo por aula:
+    enviar outro troca o que estava la', nao acumula. Substituicao e' o
+    comportamento certo aqui, nao efeito colateral (ver gestao/planos.py).
+
+    Sem lista de content-type permitido: o professor pendura o material que ele
+    tem — slide, PDF, planilha, foto do livro —, e adivinhar a lista fechada
+    barraria o formato legitimo do dia. O que protege aqui e' o TAMANHO. Nada
+    executa este arquivo: ele entra como BLOB e sai como download.
+    """
+    dados = await arquivo.read()
+    if len(dados) > TAMANHO_MAXIMO_ANEXO_AULA_BYTES:
+        raise HTTPException(
+            status_code=422, detail="o arquivo enviado excede o limite de 10 MB"
+        )
+    if not dados:
+        raise HTTPException(status_code=422, detail="o arquivo enviado esta vazio")
+
+    try:
+        gestao_planos.salvar_anexo(
+            id_aula, arquivo.filename, arquivo.content_type, dados
+        )
+    except gestao_planos.AulaInexistenteError as erro:
+        raise HTTPException(status_code=404, detail=str(erro))
+    return {"id": id_aula, "nome": arquivo.filename, "tamanho": len(dados)}
+
+
+@app.get("/admin/aulas/{id_aula}/anexo")
+def baixar_anexo_da_aula(id_aula: int):
+    """Devolve o arquivo anexado a aula, ou 404 se ela nao tem anexo.
+
+    Content-Disposition attachment (nao inline): o anexo e' arquivo qualquer
+    enviado pelo professor, e deixar o navegador RENDERIZAR um HTML/SVG vindo
+    de upload no dominio da API seria XSS de graca. Attachment manda baixar.
+    """
+    anexo = gestao_planos.buscar_anexo(id_aula)
+    if anexo is None:
+        raise HTTPException(status_code=404, detail="aula sem anexo.")
+    return Response(
+        content=anexo["conteudo"],
+        media_type=anexo["tipo"] or "application/octet-stream",
+        headers={
+            "Content-Disposition": f'attachment; filename="{_nome_do_anexo(anexo["nome"])}"'
+        },
+    )
+
+
+@app.delete("/admin/aulas/{id_aula}/anexo")
+def remover_anexo_da_aula(id_aula: int):
+    """Apaga o anexo da aula. Aula sem anexo -> 404."""
+    if not gestao_planos.remover_anexo(id_aula):
+        raise HTTPException(status_code=404, detail="aula sem anexo.")
+    return {"id": id_aula}
+
+
+# --- Rotas de lembretes --------------------------------------------------------
+#
+# Recados soltos do professor na tela Minhas Aulas. Sem turma, sem prioridade e
+# sem categoria de proposito — ver o comentario da tabela em banco.py.
+#
+# ATENCAO na ordem dos excepts destas rotas: TextoVazioError e
+# LembreteInexistenteError sao as duas subclasses de ValueError. Um `except
+# ValueError` generico antes do especifico transformaria o 404 em 422 — mesma
+# armadilha ja documentada em criar_aula acima.
+
+
+@app.get("/lembretes")
+def listar_lembretes():
+    """Todos os lembretes: abertos primeiro, mais recentes no topo."""
+    return gestao_lembretes.listar()
+
+
+@app.post("/lembretes", status_code=201)
+def criar_lembrete(corpo: NovoLembrete):
+    """Cria um lembrete. Texto em branco -> 422 (o model ja barra antes daqui)."""
+    try:
+        lembrete_id = gestao_lembretes.criar(corpo.texto, corpo.data)
+    except gestao_lembretes.TextoVazioError as erro:
+        raise HTTPException(status_code=422, detail=str(erro))
+    return {"id": lembrete_id}
+
+
+@app.patch("/lembretes/{lembrete_id}")
+def editar_lembrete(lembrete_id: int, corpo: LembreteEditado):
+    """Altera SO' os campos enviados. Lembrete inexistente -> 404; texto em
+    branco -> 422.
+
+    PATCH e nao PUT porque a acao dominante da tela e' marcar como feito, que
+    manda um campo so'. O `model_fields_set` distingue "nao mandou data" de
+    "mandou data: null": o primeiro mantem a data que estava, o segundo APAGA.
+    Sem essa distincao, marcar como feito limparia o prazo do lembrete — o
+    Pydantic entrega None nos dois casos.
+    """
+    data = (
+        corpo.data
+        if "data" in corpo.model_fields_set
+        else gestao_lembretes.NAO_INFORMADO
+    )
+    try:
+        gestao_lembretes.atualizar(
+            lembrete_id, texto=corpo.texto, data=data, feito=corpo.feito
+        )
+    except gestao_lembretes.LembreteInexistenteError as erro:
+        raise HTTPException(status_code=404, detail=str(erro))
+    except gestao_lembretes.TextoVazioError as erro:
+        raise HTTPException(status_code=422, detail=str(erro))
+    return {"id": lembrete_id}
+
+
+@app.delete("/lembretes/{lembrete_id}")
+def excluir_lembrete(lembrete_id: int):
+    """Apaga o lembrete. Lembrete inexistente -> 404."""
+    if not gestao_lembretes.remover(lembrete_id):
+        raise HTTPException(status_code=404, detail=f"lembrete {lembrete_id} nao existe.")
+    return {"id": lembrete_id}
 
 
 # --- Rotas /camera/* -----------------------------------------------------------
@@ -1367,11 +1683,6 @@ _FORMATOS_DE_EXPORTACAO = {
 
 # So' o que e' seguro num nome de arquivo e num header. O resto vira hifen.
 _CARACTERES_DO_NOME = re.compile(r"[^A-Za-z0-9 \-]+")
-
-# Teto do trecho sanitizado do titulo dentro do nome do arquivo. Nao e' sobre
-# seguranca (a sanitizacao acima ja' cuida disso) — e' so' pra nome de arquivo
-# nao ficar absurdamente longo se o professor colar um titulo gigante.
-TAMANHO_MAXIMO_NOME_ARQUIVO_CARACTERES = 60
 
 
 def _nome_do_arquivo(titulo, extensao, sufixo=""):

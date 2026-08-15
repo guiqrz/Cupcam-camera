@@ -11,11 +11,23 @@ semanal daquela aula.
 
 from datetime import datetime
 
-from cupcam.persistencia.banco import get_connection
+from cupcam.persistencia.banco import get_connection, inicializar_banco
 
 
 class AulaInexistenteError(ValueError):
     """Aula da grade nao encontrada. Vira 404 na camada web."""
+
+
+def _preparar_banco():
+    """Garante que a coluna `plano` e a tabela `aula_anexos` existem.
+
+    Toda funcao publica deste modulo chama isto antes de tocar o banco, igual
+    ao que turmas/aulas/alunos/materias ja fazem. A API NAO roda migracao ao
+    subir: num banco criado antes destas estruturas, a consulta quebraria com
+    "no such column: plano" — e o teste com fixture nao pega, porque a fixture
+    chama inicializar_banco() ela mesma. Ver o mesmo defeito em lembretes.py.
+    """
+    inicializar_banco()
 
 
 def _garantir_que_a_aula_existe(conn, aula_id):
@@ -30,6 +42,7 @@ def definir_plano(aula_id, texto):
     O texto e' aparado: espaco em volta e' ruido de digitacao. Aula sem plano
     guarda string vazia, nunca NULL — ver o comentario da coluna em banco.py.
     """
+    _preparar_banco()
     with get_connection() as conn:
         _garantir_que_a_aula_existe(conn, aula_id)
         conn.execute(
@@ -44,6 +57,7 @@ def salvar_anexo(aula_id, nome, tipo, conteudo):
     indice unico em aula_id permite um anexo por aula, e a tela mostra um so'.
     Enviar outro troca o que estava la'.
     """
+    _preparar_banco()
     with get_connection() as conn:
         _garantir_que_a_aula_existe(conn, aula_id)
         conn.execute("DELETE FROM aula_anexos WHERE aula_id = ?", (aula_id,))
@@ -61,6 +75,7 @@ def buscar_anexo(aula_id):
     Quem so' precisa do NOME (a agenda) nao deve chamar isto: use a consulta da
     agenda, que traz metadado sem carregar o BLOB.
     """
+    _preparar_banco()
     with get_connection() as conn:
         linha = conn.execute(
             "SELECT nome, tipo, tamanho, conteudo, enviado_em "
@@ -72,6 +87,7 @@ def buscar_anexo(aula_id):
 
 def remover_anexo(aula_id):
     """Apaga o anexo da aula. Devolve True se havia algo pra apagar."""
+    _preparar_banco()
     with get_connection() as conn:
         cursor = conn.execute("DELETE FROM aula_anexos WHERE aula_id = ?", (aula_id,))
         return cursor.rowcount > 0
