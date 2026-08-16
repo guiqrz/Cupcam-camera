@@ -1126,6 +1126,182 @@ def montar_visao_admin():
     }
 
 
+def montar_panorama_coordenacao():
+    """Tela "Coordenacao": estado de CADASTRO da escola, numa requisicao so'.
+
+    Substitui o antigo padrao de chamar montar_estatisticas_da_turma uma vez
+    por turma: com 30 turmas seriam 31 requisicoes por carregamento. Aqui sao
+    3 consultas agregadas, independente do tamanho da escola.
+
+    ⚠️ ESTA E' A TELA DA COORDENACAO — o CLAUDE.md tem regras duras pra ela, e
+    elas moldaram este retorno:
+
+    1. **Nunca vigiar aluno.** Nada aqui e' identificavel: sem RA, sem nome de
+       aluno. O que falta de cadastro vem como CONTAGEM ("5 alunos sem
+       reconhecimento"), nunca como lista de quem. A lista de alunos continua
+       em montar_visao_admin, que e' a tela de cadastro — la o RA e' o proprio
+       dado sendo editado, e o professor/coordenador esta cadastrando aquele
+       aluno de proposito.
+
+    2. **Nunca vigiar professor.** Cada turma tem um professor atras, entao
+       qualquer leitura de desempenho por turma e' leitura sobre ele. Por isso:
+       as turmas saem em ordem ALFABETICA (nunca por frequencia — ordenar seria
+       ranquear), e frequencia baixa NUNCA vira pendencia. As pendencias sao
+       todas de configuracao ("falta cadastrar") ou operacao ("camera ficou
+       ligada"), nunca de desempenho.
+
+    3. **Sem engajamento, transcricao ou conteudo de aula.** As tres sao
+       proibidas em tela de coordenacao pelo CLAUDE.md. `frequencia_media_pct`
+       e' presenca agregada da turma — o mesmo dado da tela de Chamada, que o
+       projeto ja trata como legitimo — e vem por decisao explicita do usuario
+       em 16/08/2026, sem cor semaforica e sem comparacao.
+
+    Ha teste travando cada um desses tres pontos em tests/test_consultas.py.
+    """
+    with get_connection() as conn:
+        # Uma linha por turma. Os LEFT JOIN sao subconsultas correlacionadas e
+        # nao JOINs diretos de proposito: juntar alunos + aulas + sessoes na
+        # mesma query multiplicaria as linhas entre si (2 alunos x 3 aulas = 6),
+        # inflando toda contagem. Cada subconsulta conta o seu, isolada.
+        linhas_turmas = conn.execute(
+            """
+            SELECT t.id AS id,
+                   t.nome AS nome,
+                   t.sala_id AS sala_id,
+                   (SELECT COUNT(*) FROM alunos a WHERE a.turma_id = t.id)
+                       AS total_alunos,
+                   (SELECT COUNT(*) FROM aulas au WHERE au.turma_id = t.id)
+                       AS aulas_na_grade,
+                   (SELECT COUNT(*) FROM sessoes s WHERE s.turma_id = t.id)
+                       AS sessoes_monitoradas,
+                   (SELECT COUNT(*) FROM chamada c
+                      JOIN sessoes s ON s.id = c.sessao_id
+                     WHERE s.turma_id = t.id) AS registros_chamada,
+                   (SELECT COALESCE(SUM(c.presente), 0) FROM chamada c
+                      JOIN sessoes s ON s.id = c.sessao_id
+                     WHERE s.turma_id = t.id) AS presencas,
+                   (SELECT MAX(s.iniciada_em) FROM sessoes s WHERE s.turma_id = t.id)
+                       AS ultima_sessao
+            FROM turmas t
+            ORDER BY t.nome
+            """
+        ).fetchall()
+
+        # Contagens da escola inteira. Uma consulta so' com subselects: sao
+        # todos COUNT sobre tabelas pequenas, e agrupar evita 6 idas ao banco.
+        totais = conn.execute(
+            """
+            SELECT (SELECT COUNT(*) FROM turmas) AS turmas,
+                   (SELECT COUNT(*) FROM alunos) AS alunos,
+                   (SELECT COUNT(*) FROM materias) AS materias,
+                   (SELECT COUNT(*) FROM aulas) AS aulas_na_grade,
+                   (SELECT COUNT(*) FROM sessoes) AS sessoes_monitoradas,
+                   (SELECT COUNT(*) FROM sessoes WHERE encerrada_em IS NULL)
+                       AS sessoes_em_aberto,
+                   (SELECT COUNT(*) FROM aulas WHERE materia_id IS NULL)
+                       AS aulas_sem_materia,
+                   (SELECT COUNT(*) FROM alunos a
+                     WHERE NOT EXISTS (SELECT 1 FROM faces_cadastradas f
+                                        WHERE f.aluno_ra = a.ra))
+                       AS alunos_sem_reconhecimento
+            """
+        ).fetchone()
+
+    turmas = []
+    for linha in linhas_turmas:
+        registros = linha["registros_chamada"]
+        turmas.append(
+            {
+                "id": linha["id"],
+                "nome": linha["nome"],
+                "sala_id": linha["sala_id"],
+                "total_alunos": linha["total_alunos"],
+                "aulas_na_grade": linha["aulas_na_grade"],
+                "sessoes_monitoradas": linha["sessoes_monitoradas"],
+                "ultima_sessao": linha["ultima_sessao"],
+                # None, e nao 0.0, quando nunca houve chamada — mesma regra de
+                # montar_estatisticas_da_turma: zero afirmaria "todo mundo
+                # faltou" onde nada foi medido.
+                "frequencia_media_pct": (
+                    round(100.0 * linha["presencas"] / registros, 1) if registros else None
+                ),
+            }
+        )
+
+    return {
+        "turmas": turmas,
+        "pendencias": _montar_pendencias_coordenacao(turmas, totais),
+        "totais": {
+            "turmas": totais["turmas"],
+            "alunos": totais["alunos"],
+            "materias": totais["materias"],
+            "aulas_na_grade": totais["aulas_na_grade"],
+            "sessoes_monitoradas": totais["sessoes_monitoradas"],
+            "sessoes_em_aberto": totais["sessoes_em_aberto"],
+        },
+    }
+
+
+def _montar_pendencias_coordenacao(turmas, totais):
+    """O que falta CONFIGURAR pro sistema funcionar — nunca um juizo de valor.
+
+    A distincao e' a razao de ser desta funcao: "21TC nao tem aluno cadastrado"
+    e' um fato sobre o sistema, que alguem resolve clicando; "21TC tem
+    frequencia baixa" seria uma avaliacao do professor daquela turma, que o
+    CLAUDE.md proibe. So' o primeiro tipo entra aqui.
+
+    As pendencias por turma vem com `turma_id` porque a tela oferece a acao que
+    resolve ("cadastrar alunos" abre o modal ja naquela turma). As agregadas
+    (materia, reconhecimento, sessao aberta) vem so' com `total`: nomear as
+    turmas nelas as transformaria numa lista de "turmas mal configuradas", que
+    e' de novo a leitura que estamos evitando.
+    """
+    pendencias = []
+
+    # Por turma, na mesma ordem alfabetica da lista — nunca reordenadas por
+    # gravidade, pelo mesmo motivo que a lista de turmas nao e' ordenada por
+    # frequencia.
+    for turma in turmas:
+        if turma["total_alunos"] == 0:
+            pendencias.append(
+                {
+                    "tipo": "turma_sem_aluno",
+                    "turma_id": turma["id"],
+                    "turma_nome": turma["nome"],
+                    # A camera roda e nao tem a quem reconhecer: a turma existe,
+                    # a sessao acontece, e a chamada sai vazia.
+                    "sessoes_monitoradas": turma["sessoes_monitoradas"],
+                }
+            )
+        if turma["aulas_na_grade"] == 0:
+            pendencias.append(
+                {
+                    "tipo": "turma_sem_grade",
+                    "turma_id": turma["id"],
+                    "turma_nome": turma["nome"],
+                }
+            )
+
+    # Agregadas: contagem, sem apontar turma nem aluno.
+    if totais["aulas_sem_materia"]:
+        pendencias.append(
+            {"tipo": "aulas_sem_materia", "total": totais["aulas_sem_materia"]}
+        )
+    if totais["alunos_sem_reconhecimento"]:
+        pendencias.append(
+            {
+                "tipo": "alunos_sem_reconhecimento",
+                "total": totais["alunos_sem_reconhecimento"],
+            }
+        )
+    if totais["sessoes_em_aberto"]:
+        pendencias.append(
+            {"tipo": "sessoes_em_aberto", "total": totais["sessoes_em_aberto"]}
+        )
+
+    return pendencias
+
+
 def aluno_existe(ra):
     """Diz se o RA esta cadastrado. Consulta barata pra rota decidir 404 antes de
     trabalho caro (gerar embedding custa ~0.3-0.5s de insightface)."""

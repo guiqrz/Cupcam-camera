@@ -599,6 +599,23 @@ def visao_admin():
     return consultas.montar_visao_admin()
 
 
+@app.get("/admin/panorama")
+def panorama_coordenacao():
+    """Tela 'Coordenacao': estado de cadastro da escola numa requisicao so'.
+
+    Complementa /admin/visao (que traz o cadastro editavel) com os numeros
+    agregados e a lista do que falta configurar. Sao rotas separadas de
+    proposito: /admin/visao carrega TODOS os alunos com RA e nome, porque a
+    tela edita esses registros; o panorama e' agregado e nao expoe aluno
+    nenhum.
+
+    O que esta rota nao devolve, por regra do CLAUDE.md: engajamento,
+    transcricao, conteudo de aula, e qualquer ordenacao por desempenho. Ver o
+    docstring de montar_panorama_coordenacao.
+    """
+    return consultas.montar_panorama_coordenacao()
+
+
 @app.post("/admin/turmas", status_code=201)
 def criar_turma(corpo: NovaTurma):
     """Cadastra uma turma nova pela tela Administracao (so' nome + sala).

@@ -306,6 +306,55 @@ def test_visao_admin_com_dados(cliente):
     assert corpo["alunos"][0]["ra"] == "RA1"
 
 
+# --- GET /admin/panorama ------------------------------------------------------
+
+def test_panorama_sem_chave_devolve_401(cliente):
+    resposta = cliente.get("/admin/panorama")
+    assert resposta.status_code == 401
+
+
+def test_panorama_banco_vazio(cliente):
+    resposta = cliente.get("/admin/panorama", headers=HEADERS)
+
+    assert resposta.status_code == 200
+    corpo = resposta.json()
+    assert corpo["turmas"] == []
+    assert corpo["pendencias"] == []
+    assert corpo["totais"]["turmas"] == 0
+
+
+def test_panorama_com_dados(cliente):
+    turma_id = _criar_turma()
+    _criar_aluno("RA1", "Ana", turma_id)
+
+    resposta = cliente.get("/admin/panorama", headers=HEADERS)
+
+    assert resposta.status_code == 200
+    corpo = resposta.json()
+    assert corpo["turmas"][0]["id"] == turma_id
+    assert corpo["turmas"][0]["total_alunos"] == 1
+    # Turma sem grade e aluno sem reconhecimento facial sao as pendencias
+    # esperadas deste cenario minimo.
+    tipos = {p["tipo"] for p in corpo["pendencias"]}
+    assert "turma_sem_grade" in tipos
+    assert "alunos_sem_reconhecimento" in tipos
+
+
+def test_panorama_nao_expoe_ra_de_aluno(cliente):
+    """A rota e' agregada: nenhum aluno identificavel sai por ela.
+
+    Quem carrega RA e nome e' /admin/visao, a rota de CADASTRO — la o dado e'
+    o proprio objeto da edicao. Ver o docstring de montar_panorama_coordenacao.
+    """
+    turma_id = _criar_turma()
+    _criar_aluno("303453", "Ana", turma_id)
+
+    resposta = cliente.get("/admin/panorama", headers=HEADERS)
+
+    assert "303453" not in resposta.text
+    assert "Ana" not in resposta.text
+
+
 # --- POST /admin/turmas --------------------------------------------------------
 
 def test_criar_turma_sem_chave_devolve_401(cliente):
