@@ -744,6 +744,25 @@ def iniciar_sessao(turma_id, aula_id=None):
         return sessao_id
 
 
+def ler_inicio_da_sessao(sessao_id):
+    """Quando a sessao comecou (`sessoes.iniciada_em`), ou None se ela nao existe.
+
+    Existe pro estado ao vivo da camera poder dizer ha quanto tempo a captura
+    esta no ar. O valor sai da PROPRIA linha da sessao, e nao de um relogio
+    paralelo no Python: o horario que a tela mostra tem que ser o mesmo que
+    ficou no registro da aula.
+
+    Funcao separada, e nao um segundo retorno de `iniciar_sessao`: aquela
+    assinatura e' usada em ~50 pontos (quase todos testes), e mudar o contrato
+    de todos eles por um campo a mais seria risco sem ganho.
+    """
+    with get_connection() as conn:
+        linha = conn.execute(
+            "SELECT iniciada_em FROM sessoes WHERE id = ?", (sessao_id,)
+        ).fetchone()
+        return linha["iniciada_em"] if linha is not None else None
+
+
 def encerrar_sessao(sessao_id):
     with get_connection() as conn:
         conn.execute(

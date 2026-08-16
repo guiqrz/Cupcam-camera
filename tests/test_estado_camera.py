@@ -143,3 +143,39 @@ def test_audio_ativo_e_falso_por_padrao():
     )
 
     assert estado["audio_ativo"] is False
+
+
+def test_estado_traz_o_inicio_da_sessao():
+    """A tela de Camera mostra ha quanto tempo a captura esta no ar, e essa conta
+    so' e' possivel com o inicio da sessao no estado."""
+    estado = montar_estado(
+        pid=1, turma={"id": 1, "nome": "1A"}, sessao_id=7,
+        presentes=0, total=0, resultado=_resultado(), fps=8.0, mqtt=False,
+        iniciada_em="2026-08-15 14:02:11",
+    )
+
+    assert estado["iniciada_em"] == "2026-08-15 14:02:11"
+
+
+def test_inicio_e_diferente_de_atualizado_em():
+    """`atualizado_em` e' o instante DESTE ciclo, reescrito a cada segundo;
+    `iniciada_em` e' quando a aula comecou. Confundir os dois faria a tela
+    mostrar "ha 0 min" a aula inteira."""
+    estado = montar_estado(
+        pid=1, turma={"id": 1, "nome": "1A"}, sessao_id=7,
+        presentes=0, total=0, resultado=_resultado(), fps=8.0, mqtt=False,
+        iniciada_em="2026-08-15 14:02:11",
+    )
+
+    assert estado["iniciada_em"] != estado["atualizado_em"]
+
+
+def test_sem_sessao_o_inicio_e_nulo():
+    """Sala sem aula no horario nao tem inicio pra mostrar. None e' a verdade —
+    um zero inventado viraria "ha 0 min" na tela."""
+    estado = montar_estado(
+        pid=1, turma=None, sessao_id=None, presentes=0, total=0,
+        resultado=_resultado(), fps=8.0, mqtt=False,
+    )
+
+    assert estado["iniciada_em"] is None

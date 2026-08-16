@@ -31,6 +31,7 @@ from cupcam.persistencia.banco import (
     encerrar_sessao,
     inicializar_banco,
     iniciar_sessao,
+    ler_inicio_da_sessao,
     marcar_presenca,
     registrar_engajamento,
     registrar_lousa,
@@ -383,6 +384,10 @@ def main():
     camera = None
     extrator = None
     sessao_id = None
+    # Quando a sessao comecou. Fica None junto de `sessao_id` (sala sem aula no
+    # horario): o estado ao vivo entao nao tem duracao pra mostrar, que e' a
+    # verdade, em vez de contar a partir de um zero inventado.
+    sessao_iniciada_em = None
     mqtt_bus = None
     painel = None
     # Fora do try junto das irmas: o finally le esta variavel, e uma falha na
@@ -465,6 +470,10 @@ def main():
             reconhecedor = Reconhecedor(turma_atual["id"])
             aula_id = aula_atual["aula_id"] if aula_atual is not None else None
             sessao_id = iniciar_sessao(turma_atual["id"], aula_id)
+            # Lido UMA vez, aqui: o valor nao muda enquanto a sessao vive, e
+            # consultar o banco a cada ciclo do estado ao vivo (1x por segundo)
+            # seria uma ida ao disco por nada.
+            sessao_iniciada_em = ler_inicio_da_sessao(sessao_id)
             # Abre o primeiro periodo de modo junto com a sessao, pra o
             # relatorio ter a linha do tempo completa desde o segundo zero.
             _registrar_modo_seguro(sessao_id, modo_atual)
@@ -750,6 +759,7 @@ def main():
                                 mqtt=mqtt_conectado,
                                 modo=modo_atual,
                                 audio_ativo=gravador_audio is not None,
+                                iniciada_em=sessao_iniciada_em,
                             ),
                         )
                     except Exception as erro:

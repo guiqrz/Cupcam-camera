@@ -1279,3 +1279,24 @@ def test_lembrete_aceita_data_nula(banco_temporario):
         linha = conn.execute("SELECT texto, data, feito FROM lembretes").fetchone()
     assert linha["data"] is None
     assert linha["feito"] == 0
+
+
+def test_ler_inicio_da_sessao_devolve_o_que_ficou_gravado(banco_temporario):
+    """O horario que a tela de Camera mostra tem que ser exatamente o da linha da
+    sessao — nao um relogio paralelo do lado do Python, que divergiria dela."""
+    turma_id = _criar_turma()
+    sessao_id = banco.iniciar_sessao(turma_id)
+
+    inicio = banco.ler_inicio_da_sessao(sessao_id)
+
+    with banco.get_connection() as conn:
+        gravado = conn.execute(
+            "SELECT iniciada_em FROM sessoes WHERE id = ?", (sessao_id,)
+        ).fetchone()["iniciada_em"]
+    assert inicio == gravado
+
+
+def test_ler_inicio_de_sessao_inexistente_devolve_none(banco_temporario):
+    """Estado ao vivo apontando pra uma sessao que sumiu nao pode estourar a
+    captura: devolve None e a tela simplesmente nao mostra duracao."""
+    assert banco.ler_inicio_da_sessao(999999) is None
