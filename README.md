@@ -532,15 +532,54 @@ Os dois caminhos acima assumem o site rodando **na mesma máquina** que o `cupca
 py -m uvicorn cupcam.web.api:app --port 8000
 ```
 
-**Expor pra internet no dia da apresentação** (o notebook não tem IP público — o túnel dá uma URL temporária):
+**Expor pra internet** (o notebook não tem IP público — o túnel dá a URL): **ngrok**, com domínio estático.
 
 ```bash
-cloudflared tunnel --url http://localhost:8000
+.\abrir_tunel.bat
 ```
 
-O site aponta o `fetch()` pra URL que o cloudflared imprimir. Fechou o túnel, acabou o acesso.
+O domínio está fixo dentro do `.bat`: `linoleum-armory-swampland.ngrok-free.dev`. Sem `--domain`, o ngrok sorteia uma URL nova a cada execução, e como a Vercel aponta pra um endereço só, isso obrigaria a reconfigurar e refazer o deploy toda vez.
 
-**Segurança 🔑:** toda requisição exige o header `X-API-Key` (a API serve nome + RA de alunos — sem chave, qualquer pessoa com a URL leria dado pessoal). No dia, definir um valor secreto na variável de ambiente `CUPCAM_API_KEY` **antes** de subir a API; o default em `config.py` é só pra desenvolvimento. Sem chave ou com chave errada → `401`.
+Ordem de subida — a API primeiro, o túnel depois, em terminais separados:
+
+```bash
+.\subir_api_exposta.bat      # terminal 1: a API, com as 3 variáveis
+.\abrir_tunel.bat            # terminal 2: o túnel, encaminhando pra porta 8000
+```
+
+O túnel só encaminha; ele não sobe a API sozinha. Fechou o túnel, acabou o acesso de fora — o app continua funcionando local.
+
+⚠️ **Por que ngrok e não Cloudflare:** o túnel *nomeado* da Cloudflare (o que tem URL fixa) **exige um domínio próprio registrado na conta**. Sem domínio, só resta o *quick tunnel*, cuja URL muda a cada reinício. O ngrok dá um domínio estático de graça, sem domínio próprio.
+
+**Cotas do plano grátis do ngrok:** 1 GB e 20.000 requisições/mês. O uso normal do app cabe com folga (estimativa de 20 aberturas/dia × 22 dias letivos × 5 requisições/tela ≈ 2.200 requisições e ~64 MB, ou 11% e 6% das cotas). **Download de áudio e PDF não entra nessa conta** — arquivos grandes consomem banda rápido. O ngrok também mostra uma página de aviso ao visitante antes de abrir o app na primeira visita.
+
+**Segurança 🔑:** toda requisição exige o header `X-API-Key` (a API serve nome + RA de alunos — sem chave, qualquer pessoa com a URL leria dado pessoal). Sem chave ou com chave errada → `401`.
+
+O default de `CUPCAM_API_KEY` está versionado no `config.py`: **quem clonar o repo sabe a senha.** Isso é inofensivo enquanto a API escuta em `127.0.0.1`, e vira uma API pública com senha conhecida no instante em que o túnel abre. Por isso a API **se recusa a subir** exposta com a chave de desenvolvimento — não é um aviso no log, é `Application startup failed`:
+
+```bash
+# 1. gere a chave (uma vez) e guarde num lugar seguro — nunca no repo
+python -c "import secrets; print(secrets.token_urlsafe(32))"
+
+# 2. antes de subir a API exposta (PowerShell)
+$env:CUPCAM_API_KEY = "<a-chave-gerada>"
+$env:CUPCAM_EXPOSTA = "1"
+$env:CUPCAM_ORIGENS_PERMITIDAS = "https://<seu-app>.vercel.app"
+py -m uvicorn cupcam.web.api:app --port 8000
+```
+
+A **mesma** chave vai no site (variável `CUPCAM_API_KEY` na Vercel), senão toda tela responde `401`.
+
+| Variável | Pra quê | Sem ela |
+|---|---|---|
+| `CUPCAM_API_KEY` | a senha da API | usa o default de desenvolvimento |
+| `CUPCAM_EXPOSTA` | declara que a API está exposta (`1`) | assume local, e a guarda não roda |
+| `CUPCAM_ORIGENS_PERMITIDAS` | domínios do CORS, separados por vírgula | `*` (certo pro dev local) |
+| `CUPCAM_PERMITIR_CHAVE_PADRAO` | escape pra expor um ambiente de teste de propósito (`1`) | a guarda barra a subida |
+
+⚠️ **`CUPCAM_EXPOSTA` é declarado à mão, e não detectado.** O túnel é um processo separado (`abrir_tunel.bat`): o uvicorn continua escutando em localhost e não tem como saber que existe um túnel publicando ele. Olhar o host de escuta acusaria "local" justamente no cenário perigoso. **Quem abre o túnel é quem sabe** — se esquecer de definir `CUPCAM_EXPOSTA=1`, a guarda não dispara e a API sobe com a chave de desenvolvimento aberta na internet. Usar o `subir_api_exposta.bat` resolve isso: ele define as três variáveis juntas.
+
+**Sobre o CORS:** ele *não* é o que protege esta API. O caminho real é `navegador → servidor Next (Vercel) → API (túnel)`; nenhum componente do site chama a API direto do navegador, e chamada servidor-a-servidor não passa por CORS — CORS é uma regra que o **navegador** aplica. Quem protege é a chave, que vale pra qualquer origem (inclusive `curl`, que ignora CORS). Restringir as origens é defesa em profundidade, não a fechadura.
 
 **Rotas** (desenho "rota gorda": uma por tela do site, tudo que a tela precisa numa requisição só):
 
