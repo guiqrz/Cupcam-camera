@@ -310,10 +310,16 @@ def agrupar_atencao_por_minuto(leituras, iniciada_em):
     # minuto -> lista de fracoes de atencao (0-1) daquele minuto
     por_minuto = {}
     for leitura in leituras:
+        percentuais = json.loads(leitura["percentuais_json"])
+        # Leitura vazia = ninguem detectado naquele instante. Nao entra na media
+        # do minuto: puxaria o ponto do grafico pra baixo como se a turma
+        # estivesse desatenta. Minuto so' com leituras vazias fica de fora do
+        # grafico — e' vao sem dado, nao minuto de atencao zero.
+        if not percentuais:
+            continue
         delta = _para_datetime(leitura["registrado_em"]) - inicio
         minuto = int(delta.total_seconds() // 60)
-        atencao = json.loads(leitura["percentuais_json"]).get("atento", 0.0)
-        por_minuto.setdefault(minuto, []).append(atencao)
+        por_minuto.setdefault(minuto, []).append(percentuais.get("atento", 0.0))
 
     pontos = []
     for minuto in sorted(por_minuto):
@@ -856,12 +862,33 @@ def montar_relatorio_da_sessao(sessao_id):
     pontos = agrupar_atencao_por_minuto(leituras, sessao["iniciada_em"])
     pico, queda = pico_e_queda_de_atencao(pontos)
 
+    # So' entram as leituras em que alguem foi detectado. Leitura vazia ({}) e'
+    # sala sem ninguem — no divisor ela derruba o engajamento como se a turma
+    # estivesse desatenta (ver analytics/insights.py:_leituras_com_gente).
+    leituras_com_gente = [
+        l for l in leituras if json.loads(l["percentuais_json"])
+    ]
     engajamento_medio_pct = None
-    if leituras:
-        soma_atencao = sum(
-            json.loads(l["percentuais_json"]).get("atento", 0.0) for l in leituras
-        )
-        engajamento_medio_pct = round(100.0 * soma_atencao / len(leituras))
+    incerteza_pct = None
+    if leituras_com_gente:
+        percentuais = [json.loads(l["percentuais_json"]) for l in leituras_com_gente]
+        soma_atencao = sum(p.get("atento", 0.0) for p in percentuais)
+        engajamento_medio_pct = round(100.0 * soma_atencao / len(percentuais))
+        # Quanto do tempo observado o modelo viu alguem e NAO soube classificar
+        # (confianca abaixo de LIMIAR_CONFIANCA_CLASSIFICADOR, ou pose que nao
+        # deu pra ler). Nao entra no engajamento — entra ao lado dele, pra o
+        # professor saber o quanto o numero se sustenta.
+        soma_incerta = sum(p.get("indeterminado", 0.0) for p in percentuais)
+        incerteza_pct = round(100.0 * soma_incerta / len(percentuais))
+
+    # Cobertura = fracao do tempo em que havia alguem na sala pra medir. Sala
+    # vazia nao e' desatencao (ver analytics/insights.py:_leituras_com_gente):
+    # e' ausencia de medicao, e 45% medido em 20% da aula nao vale o mesmo que
+    # 45% medido na aula inteira. None quando nao houve leitura alguma —
+    # cobertura desconhecida e' diferente de cobertura zero.
+    cobertura_pct = (
+        round(100.0 * len(leituras_com_gente) / len(leituras)) if leituras else None
+    )
 
     insights = buscar_insights_da_sessao(sessao_id)
 
@@ -955,6 +982,13 @@ def montar_relatorio_da_sessao(sessao_id):
             "em_andamento": sessao["encerrada_em"] is None,
         },
         "engajamento_medio_pct": engajamento_medio_pct,
+        # Confiabilidade do numero acima, pra tela mostrar ao lado dele.
+        "leitura": {
+            "cobertura_pct": cobertura_pct,
+            "incerteza_pct": incerteza_pct,
+            "leituras_uteis": len(leituras_com_gente),
+            "leituras_totais": len(leituras),
+        },
         "variacao_vs_historico_pct": variacao_pct,
         "pico_atencao": pico,
         "queda_atencao": queda,

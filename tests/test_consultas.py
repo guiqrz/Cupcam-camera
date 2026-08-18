@@ -1827,3 +1827,49 @@ def test_pendencias_nao_mencionam_frequencia_nem_desempenho(banco_temporario):
 
     assert panorama["turmas"][0]["frequencia_media_pct"] == 0.0
     assert panorama["pendencias"] == []
+
+
+# --- confiabilidade da leitura -----------------------------------------------
+
+def test_relatorio_expoe_cobertura_e_leitura_incerta(banco_temporario):
+    """O professor precisa saber o quanto do numero e' medicao de verdade.
+
+    Duas coisas diferentes limitam a leitura, e a tela mostra as duas:
+      - leitura vazia ({}) = ninguem detectado -> reduz a COBERTURA
+      - rotulo "indeterminado" = viu alguem, nao soube classificar -> incerteza
+
+    Sem isso, 45% de engajamento medido em 20% da aula parece igual a 45%
+    medido na aula inteira.
+    """
+    turma_id = _criar_turma()
+    sessao_id = _criar_sessao(turma_id)
+    # 3 leituras com gente, 1 sem ninguem -> cobertura 75%
+    _gravar_engajamento("sala_32A", "2026-07-10 08:00:10", {"atento": 0.6, "indeterminado": 0.4})
+    _gravar_engajamento("sala_32A", "2026-07-10 08:00:40", {"atento": 0.5, "indeterminado": 0.5})
+    _gravar_engajamento("sala_32A", "2026-07-10 08:01:10", {"atento": 0.7, "desatento": 0.3})
+    _gravar_engajamento("sala_32A", "2026-07-10 08:01:40", {})
+
+    relatorio = consultas.montar_relatorio_da_sessao(sessao_id)
+
+    # engajamento = media de atento SO' entre as leituras com gente:
+    # (0.6 + 0.5 + 0.7) / 3 = 0.6 -> 60
+    assert relatorio["engajamento_medio_pct"] == 60
+    # 3 de 4 leituras tinham alguem na sala
+    assert relatorio["leitura"]["cobertura_pct"] == 75
+    # indeterminado medio entre as leituras com gente: (0.4+0.5+0.0)/3 = 0.3 -> 30
+    assert relatorio["leitura"]["incerteza_pct"] == 30
+    assert relatorio["leitura"]["leituras_uteis"] == 3
+    assert relatorio["leitura"]["leituras_totais"] == 4
+
+
+def test_relatorio_sem_leitura_nenhuma_nao_afirma_cobertura(banco_temporario):
+    """Sessao sem nenhuma leitura: cobertura e' desconhecida, nao 0%."""
+    turma_id = _criar_turma()
+    sessao_id = _criar_sessao(turma_id)
+
+    relatorio = consultas.montar_relatorio_da_sessao(sessao_id)
+
+    assert relatorio["engajamento_medio_pct"] is None
+    assert relatorio["leitura"]["cobertura_pct"] is None
+    assert relatorio["leitura"]["incerteza_pct"] is None
+    assert relatorio["leitura"]["leituras_totais"] == 0
