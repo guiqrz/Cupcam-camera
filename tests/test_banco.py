@@ -1181,3 +1181,122 @@ def test_listar_conteudos_da_turma_materia_none_quando_sessao_sem_aula(banco_tem
     conteudos = banco.listar_conteudos_da_turma(turma_id)
 
     assert conteudos[0]["materia"] is None
+
+
+# --- plano de aula, anexos, lembretes (task 1 de redesign) -------------------
+
+
+def test_migracao_cria_coluna_plano_em_aulas(banco_temporario):
+    """Banco antigo sem `plano` ganha a coluna, com default vazio."""
+    with banco.get_connection() as conn:
+        colunas = {l["name"] for l in conn.execute("PRAGMA table_info(aulas)").fetchall()}
+    assert "plano" in colunas
+
+
+def test_plano_nasce_vazio_e_nao_nulo(banco_temporario):
+    """Aula criada sem plano tem string vazia — nunca NULL."""
+    with banco.get_connection() as conn:
+        cursor = conn.execute(
+            "INSERT INTO turmas (nome, sala_id) VALUES ('12A', 'sala_1')"
+        )
+        turma_id = cursor.lastrowid
+        cursor = conn.execute(
+            "INSERT INTO aulas (turma_id, dia_semana, hora_inicio, hora_fim) "
+            "VALUES (?, 1, '08:00', '09:00')",
+            (turma_id,),
+        )
+        aula_id = cursor.lastrowid
+        linha = conn.execute(
+            "SELECT plano FROM aulas WHERE id = ?", (aula_id,)
+        ).fetchone()
+    assert linha["plano"] == ""
+
+
+def test_aula_anexos_aceita_um_anexo_por_aula(banco_temporario):
+    """O indice unico impede o segundo anexo na mesma aula."""
+    import sqlite3
+
+    with banco.get_connection() as conn:
+        cursor = conn.execute(
+            "INSERT INTO turmas (nome, sala_id) VALUES ('12A', 'sala_1')"
+        )
+        turma_id = cursor.lastrowid
+        cursor = conn.execute(
+            "INSERT INTO aulas (turma_id, dia_semana, hora_inicio, hora_fim) "
+            "VALUES (?, 1, '08:00', '09:00')",
+            (turma_id,),
+        )
+        aula_id = cursor.lastrowid
+        conn.execute(
+            "INSERT INTO aula_anexos (aula_id, nome, tipo, tamanho, conteudo, enviado_em) "
+            "VALUES (?, 'a.pdf', 'application/pdf', 3, ?, '2026-08-12T10:00:00')",
+            (aula_id, b"abc"),
+        )
+
+    with pytest.raises(sqlite3.IntegrityError):
+        with banco.get_connection() as conn:
+            conn.execute(
+                "INSERT INTO aula_anexos (aula_id, nome, tipo, tamanho, conteudo, enviado_em) "
+                "VALUES (?, 'b.pdf', 'application/pdf', 3, ?, '2026-08-12T11:00:00')",
+                (aula_id, b"def"),
+            )
+
+
+def test_apagar_aula_apaga_o_anexo_junto(banco_temporario):
+    """ON DELETE CASCADE: anexo nao sobrevive a aula que o carregava."""
+    with banco.get_connection() as conn:
+        cursor = conn.execute(
+            "INSERT INTO turmas (nome, sala_id) VALUES ('12A', 'sala_1')"
+        )
+        turma_id = cursor.lastrowid
+        cursor = conn.execute(
+            "INSERT INTO aulas (turma_id, dia_semana, hora_inicio, hora_fim) "
+            "VALUES (?, 1, '08:00', '09:00')",
+            (turma_id,),
+        )
+        aula_id = cursor.lastrowid
+        conn.execute(
+            "INSERT INTO aula_anexos (aula_id, nome, tipo, tamanho, conteudo, enviado_em) "
+            "VALUES (?, 'a.pdf', 'application/pdf', 3, ?, '2026-08-12T10:00:00')",
+            (aula_id, b"abc"),
+        )
+
+    with banco.get_connection() as conn:
+        conn.execute("DELETE FROM aulas WHERE id = ?", (aula_id,))
+        restantes = conn.execute(
+            "SELECT COUNT(*) AS n FROM aula_anexos WHERE aula_id = ?", (aula_id,)
+        ).fetchone()
+    assert restantes["n"] == 0
+
+
+def test_lembrete_aceita_data_nula(banco_temporario):
+    """Data e' opcional: NULL significa lembrete sem prazo."""
+    with banco.get_connection() as conn:
+        conn.execute(
+            "INSERT INTO lembretes (texto, data, feito, criado_em) "
+            "VALUES ('Levar as provas', NULL, 0, '2026-08-12T10:00:00')"
+        )
+        linha = conn.execute("SELECT texto, data, feito FROM lembretes").fetchone()
+    assert linha["data"] is None
+    assert linha["feito"] == 0
+
+
+def test_ler_inicio_da_sessao_devolve_o_que_ficou_gravado(banco_temporario):
+    """O horario que a tela de Camera mostra tem que ser exatamente o da linha da
+    sessao — nao um relogio paralelo do lado do Python, que divergiria dela."""
+    turma_id = _criar_turma()
+    sessao_id = banco.iniciar_sessao(turma_id)
+
+    inicio = banco.ler_inicio_da_sessao(sessao_id)
+
+    with banco.get_connection() as conn:
+        gravado = conn.execute(
+            "SELECT iniciada_em FROM sessoes WHERE id = ?", (sessao_id,)
+        ).fetchone()["iniciada_em"]
+    assert inicio == gravado
+
+
+def test_ler_inicio_de_sessao_inexistente_devolve_none(banco_temporario):
+    """Estado ao vivo apontando pra uma sessao que sumiu nao pode estourar a
+    captura: devolve None e a tela simplesmente nao mostra duracao."""
+    assert banco.ler_inicio_da_sessao(999999) is None

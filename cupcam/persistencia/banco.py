@@ -31,7 +31,8 @@ CREATE TABLE IF NOT EXISTS aulas (
     dia_semana  INTEGER NOT NULL,
     hora_inicio TEXT NOT NULL,
     hora_fim    TEXT NOT NULL,
-    materia_id  INTEGER REFERENCES materias(id)
+    materia_id  INTEGER REFERENCES materias(id),
+    plano       TEXT NOT NULL DEFAULT ''
 );
 
 CREATE TABLE IF NOT EXISTS alunos (
@@ -259,6 +260,106 @@ CREATE TABLE IF NOT EXISTS conteudos_aula (
 -- indice e' criado do mesmo jeito nas duas situacoes.
 CREATE UNIQUE INDEX IF NOT EXISTS idx_conteudos_aula_sessao
     ON conteudos_aula (sessao_id);
+
+-- Anexo de material didatico de uma aula da grade: o slide, o PDF de
+-- exercicio, a imagem que o professor leva pra sala.
+--
+-- Tabela separada, e nao coluna BLOB em `aulas`, por causa da agenda: ela le'
+-- a grade inteira da semana a cada abertura da tela. Com o BLOB em `aulas`,
+-- todo SELECT da grade arrastaria ate' 10 MB por linha so' pra mostrar o NOME
+-- do arquivo. Separado, a grade faz JOIN barato pelos metadados e o binario
+-- so' sai do banco quando alguem baixa de fato.
+--
+-- SEM `expira_em`, ao contrario de `lousas` e `transcricoes`. Deliberado, e
+-- pela mesma logica ja' escrita em `conteudos_aula`: os 60 dias protegem dado
+-- captado por sensor (rosto, fala crua). Isto aqui e' material do PROPRIO
+-- professor, que ele mesmo anexou — apagar sozinho seria perder o trabalho
+-- dele. Ele remove quando quiser, pelo DELETE da rota.
+--
+-- `tamanho` e' guardado apesar de derivavel de length(conteudo): evita
+-- carregar o BLOB inteiro na memoria so' pra escrever "2,4 MB" na tela.
+CREATE TABLE IF NOT EXISTS aula_anexos (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    aula_id    INTEGER NOT NULL REFERENCES aulas(id) ON DELETE CASCADE,
+    nome       TEXT NOT NULL,
+    tipo       TEXT NOT NULL,
+    tamanho    INTEGER NOT NULL,
+    conteudo   BLOB NOT NULL,
+    enviado_em TEXT NOT NULL
+);
+
+-- Um anexo por aula, garantido pelo BANCO. Indice unico em vez de UNIQUE na
+-- coluna pelo mesmo motivo de idx_conteudos_aula_sessao: o CREATE TABLE ja'
+-- rodou nas maquinas que atualizaram, e o SQLite nao adiciona constraint
+-- depois. O indice e' criado igual nas duas situacoes.
+CREATE UNIQUE INDEX IF NOT EXISTS idx_aula_anexos_aula
+    ON aula_anexos (aula_id);
+
+-- Lembretes soltos do professor pra ele mesmo. Parte do "organizador" da tela
+-- Minhas Aulas.
+--
+-- De PROPOSITO sem prioridade, sem categoria e sem turma: qualquer uma dessas
+-- transforma o campo num formulario, e formulario ninguem preenche. A decisao
+-- e' do desenho da tela, nao limitacao tecnica.
+--
+-- `data` e' o unico NULL proposital: aqui NULL SIGNIFICA "sem prazo", que e'
+-- diferente de vazio. Compare com `aulas.plano`, onde ausente e vazio sao a
+-- mesma coisa e por isso o default e' ''.
+--
+-- Sem coluna de dono: o app e' monousuario. Um `professor_id` hoje seria
+-- coluna que nada preenche.
+CREATE TABLE IF NOT EXISTS lembretes (
+    id        INTEGER PRIMARY KEY AUTOINCREMENT,
+    texto     TEXT NOT NULL,
+    data      TEXT,
+    feito     INTEGER NOT NULL DEFAULT 0,
+    criado_em TEXT NOT NULL
+);
+
+-- Toda leitura de engajamento filtra por sala e faixa de tempo (ver
+-- listar_engajamento_do_periodo e a reconciliacao de sessoes orfas), entao o
+-- indice segue exatamente esse par.
+--
+-- HONESTIDADE SOBRE O GANHO: medido em 18/08/2026 com as 2651 linhas reais, o
+-- ganho e' de 0,3 ms — o plano melhora de verdade (SCAN vira SEARCH e some o
+-- "USE TEMP B-TREE FOR ORDER BY"), mas full scan em 2651 linhas ja' custava
+-- 2 ms. Isto NAO e' a otimizacao que deixa o app rapido; e' preparo pra unica
+-- tabela do banco que cresce sem teto: uma leitura por frame, aula apos aula.
+CREATE INDEX IF NOT EXISTS idx_engajamento_sala_tempo
+    ON engajamento (sala_id, registrado_em);
+
+-- Cache do paragrafo "onde parei nesta turma" que o Gemini escreve.
+--
+-- POR QUE EXISTE: a rota /turmas/{id}/continuidade foi MEDIDA em 1625 ms, e a
+-- parte de banco dela custa 9,4 ms. Os outros 99,4% sao a chamada ao Gemini,
+-- que acontecia a CADA abertura da tela. Como a tela busca tudo em paralelo,
+-- ela inteira ficava refem dessa chamada.
+--
+-- A INVALIDACAO E' POR CONTEUDO, NAO POR TEMPO. `chave_conteudo` e' o hash das
+-- aulas que entraram no prompt: mudou o material, muda o hash, e o paragrafo e'
+-- regerado. Cache por relogio (um TTL de 1h) erraria nos dois sentidos —
+-- mostraria texto velho depois de uma aula nova, e pagaria chamada repetida
+-- quando nada mudou. Aqui o texto so' e' refeito quando o material muda mesmo.
+--
+-- `modelo` fica junto porque a tela mostra qual modelo escreveu, e porque
+-- trocar de modelo nas Configuracoes deve invalidar o texto: ele entra na
+-- chave (ver _chave_da_continuidade em cupcam/ia/continuidade.py).
+--
+-- Uma linha por turma: PRIMARY KEY na propria turma_id, sem id autoincrement.
+-- Nao ha historico a guardar — o paragrafo antigo nao serve pra nada depois de
+-- o material mudar.
+--
+-- Sem `expira_em`, ao contrario de `lousas` e `transcricoes`: os 60 dias de la'
+-- protegem dado captado por sensor (rosto, fala crua). Isto e' texto derivado
+-- de conteudo pedagogico que o proprio professor registrou, e some sozinho
+-- quando o material muda.
+CREATE TABLE IF NOT EXISTS continuidade_cache (
+    turma_id       INTEGER PRIMARY KEY REFERENCES turmas(id) ON DELETE CASCADE,
+    paragrafo      TEXT NOT NULL,
+    modelo         TEXT,
+    chave_conteudo TEXT NOT NULL,
+    gerado_em      TEXT NOT NULL
+);
 """
 
 
@@ -376,6 +477,62 @@ def _migrar_coluna_anexos(conn):
     }
     if "anexos" not in colunas:
         conn.execute("ALTER TABLE conversa_mensagens ADD COLUMN anexos TEXT")
+
+
+def _migrar_coluna_plano_aula(conn):
+    """Adiciona aulas.plano num banco que ainda nao a tenha.
+
+    Mesma tecnica das outras migracoes: SQLite nao tem 'ADD COLUMN IF NOT
+    EXISTS', entao o PRAGMA e' consultado antes. Idempotente.
+
+    Default '' e nao NULL: aula sem plano tem plano vazio, e quem le nunca
+    precisa distinguir os dois casos. Mesmo criterio dos campos de
+    `conteudos_aula`.
+    """
+    colunas = {r["name"] for r in conn.execute("PRAGMA table_info(aulas)").fetchall()}
+    if "plano" not in colunas:
+        conn.execute("ALTER TABLE aulas ADD COLUMN plano TEXT NOT NULL DEFAULT ''")
+
+
+def _migrar_tabela_aula_anexos(conn):
+    """Cria aula_anexos e seu indice unico num banco que ainda nao os tenha.
+
+    O CREATE ... IF NOT EXISTS do SCHEMA ja' cobre banco novo; esta funcao
+    existe pra banco ANTIGO, que roda o SCHEMA inteiro na inicializacao mas
+    pode ter sido criado antes desta tabela existir. Idempotente nos dois
+    casos.
+    """
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS aula_anexos (
+            id         INTEGER PRIMARY KEY AUTOINCREMENT,
+            aula_id    INTEGER NOT NULL REFERENCES aulas(id) ON DELETE CASCADE,
+            nome       TEXT NOT NULL,
+            tipo       TEXT NOT NULL,
+            tamanho    INTEGER NOT NULL,
+            conteudo   BLOB NOT NULL,
+            enviado_em TEXT NOT NULL
+        )
+        """
+    )
+    conn.execute(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_aula_anexos_aula ON aula_anexos (aula_id)"
+    )
+
+
+def _migrar_tabela_lembretes(conn):
+    """Cria a tabela lembretes num banco que ainda nao a tenha. Idempotente."""
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS lembretes (
+            id        INTEGER PRIMARY KEY AUTOINCREMENT,
+            texto     TEXT NOT NULL,
+            data      TEXT,
+            feito     INTEGER NOT NULL DEFAULT 0,
+            criado_em TEXT NOT NULL
+        )
+        """
+    )
 
 
 # Normaliza 'H:MM' -> 'HH:MM' em SQL puro, pra migracao copiar horario antigo ja'
@@ -543,6 +700,9 @@ def inicializar_banco():
         _migrar_colunas_transcricao(conn)
         _migrar_coluna_gravacao_iniciada(conn)
         _migrar_coluna_anexos(conn)
+        _migrar_coluna_plano_aula(conn)
+        _migrar_tabela_aula_anexos(conn)
+        _migrar_tabela_lembretes(conn)
         # Por ULTIMO, e nao em qualquer ordem: _migrar_turma_aula recria a
         # tabela turmas (DROP + RENAME), e indice criado antes dela morreria
         # junto com a tabela velha, sem erro nenhum pra avisar.
@@ -627,6 +787,25 @@ def iniciar_sessao(turma_id, aula_id=None):
         )
 
         return sessao_id
+
+
+def ler_inicio_da_sessao(sessao_id):
+    """Quando a sessao comecou (`sessoes.iniciada_em`), ou None se ela nao existe.
+
+    Existe pro estado ao vivo da camera poder dizer ha quanto tempo a captura
+    esta no ar. O valor sai da PROPRIA linha da sessao, e nao de um relogio
+    paralelo no Python: o horario que a tela mostra tem que ser o mesmo que
+    ficou no registro da aula.
+
+    Funcao separada, e nao um segundo retorno de `iniciar_sessao`: aquela
+    assinatura e' usada em ~50 pontos (quase todos testes), e mudar o contrato
+    de todos eles por um campo a mais seria risco sem ganho.
+    """
+    with get_connection() as conn:
+        linha = conn.execute(
+            "SELECT iniciada_em FROM sessoes WHERE id = ?", (sessao_id,)
+        ).fetchone()
+        return linha["iniciada_em"] if linha is not None else None
 
 
 def encerrar_sessao(sessao_id):
@@ -1488,3 +1667,58 @@ def listar_sessoes_da_turma_com_conteudo(turma_id, limite=20):
         ).fetchall()
 
     return [_linha_de_conteudo(linha) for linha in linhas]
+
+
+def ler_continuidade_em_cache(turma_id, chave_conteudo):
+    """Paragrafo de continuidade ja gerado pra esta turma, se ainda vale.
+
+    Devolve {"paragrafo", "modelo", "gerado_em"} quando o cache existe E a
+    chave bate; None quando nao ha linha ou quando o material mudou desde a
+    geracao. None significa "chame o modelo", e e' a resposta certa nos dois
+    casos.
+
+    A comparacao da chave acontece no WHERE, e nao em Python depois do SELECT,
+    porque a unica pergunta que interessa e' "existe cache VALIDO?" — trazer a
+    linha velha pra descobrir que ela nao serve so' gastaria uma volta a mais.
+    """
+    with get_connection() as conn:
+        linha = conn.execute(
+            "SELECT paragrafo, modelo, gerado_em FROM continuidade_cache "
+            "WHERE turma_id = ? AND chave_conteudo = ?",
+            (turma_id, chave_conteudo),
+        ).fetchone()
+
+    if linha is None:
+        return None
+
+    return {
+        "paragrafo": linha["paragrafo"],
+        "modelo": linha["modelo"],
+        "gerado_em": linha["gerado_em"],
+    }
+
+
+def gravar_continuidade_em_cache(turma_id, paragrafo, modelo, chave_conteudo):
+    """Guarda o paragrafo recem-gerado. Uma linha por turma, sempre.
+
+    UPSERT em vez de DELETE+INSERT: a linha antiga da turma nao tem valor
+    nenhum depois que o material mudou, e o upsert resolve numa ida so' sem
+    janela em que a turma fica sem cache.
+
+    gerado_em usa datetime('now', 'localtime') como todas as outras funcoes de
+    escrita deste modulo.
+    """
+    with get_connection() as conn:
+        conn.execute(
+            """
+            INSERT INTO continuidade_cache
+                (turma_id, paragrafo, modelo, chave_conteudo, gerado_em)
+            VALUES (?, ?, ?, ?, datetime('now', 'localtime'))
+            ON CONFLICT(turma_id) DO UPDATE SET
+                paragrafo      = excluded.paragrafo,
+                modelo         = excluded.modelo,
+                chave_conteudo = excluded.chave_conteudo,
+                gerado_em      = excluded.gerado_em
+            """,
+            (turma_id, paragrafo, modelo, chave_conteudo),
+        )

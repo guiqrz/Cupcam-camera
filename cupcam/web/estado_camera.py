@@ -15,7 +15,20 @@ from cupcam.config import LIMIAR_ALERTA_ATENCAO
 _FORMATO_TIMESTAMP = "%Y-%m-%dT%H:%M:%S"
 
 
-def montar_estado(*, pid, turma, sessao_id, presentes, total, resultado, fps, mqtt, modo=modos.PADRAO, audio_ativo=False):
+def montar_estado(
+    *,
+    pid,
+    turma,
+    sessao_id,
+    presentes,
+    total,
+    resultado,
+    fps,
+    mqtt,
+    modo=modos.PADRAO,
+    audio_ativo=False,
+    iniciada_em=None,
+):
     """Dict do estado ao vivo. Campos anonimos exceto a chamada N/M (presenca).
 
     turma/sessao_id sao None quando a sala nao tem aula agendada no horario.
@@ -26,6 +39,17 @@ def montar_estado(*, pid, turma, sessao_id, presentes, total, resultado, fps, mq
     medindo": nos modos Descanso e Prova nao ha classificacao de pose, entao
     pct_desatento fica em 0.0 por ausencia de dado, nao porque a turma esta
     atenta. Sem essa flag o app mostraria "0% disperso" como se fosse otimo.
+
+    `iniciada_em` e' QUANDO A SESSAO COMECOU, e nao se confunde com
+    `atualizado_em` (que e' o instante deste ciclo, reescrito a cada segundo).
+    A tela de Camera mostra ha quanto tempo a captura esta no ar, e essa conta
+    so' e' possivel com o inicio — sem ele a unica alternativa seria o app
+    cronometrar do momento em que ABRIU a tela, o que mentiria toda vez que o
+    professor entrasse com a aula ja em andamento.
+
+    Vem de `sessoes.iniciada_em`, que ja existia no banco: e' o mesmo timestamp
+    do registro da aula, nao um relogio paralelo que poderia divergir dele.
+    None quando nao ha sessao (sala sem aula no horario).
     """
     percentuais = resultado.get("percentuais", {})
     pct_desatento = round(
@@ -37,6 +61,7 @@ def montar_estado(*, pid, turma, sessao_id, presentes, total, resultado, fps, mq
         "pid": pid,
         "turma": turma,
         "sessao_id": sessao_id,
+        "iniciada_em": iniciada_em,
         "chamada": {"presentes": presentes, "total": total},
         "pct_desatento": pct_desatento,
         "media_pessoas": round(resultado.get("media_pessoas_por_frame", 0.0), 2),

@@ -20,6 +20,7 @@ import cupcam.persistencia.banco as banco
 import cupcam.web.api as api
 from cupcam import modos
 from cupcam.exportacao.fonte import FonteIndisponivelError
+from cupcam.gestao import lembretes as gestao_lembretes
 from cupcam.web.api import LimitadorDeCorpo
 
 CHAVE_TESTE = "chave-de-teste"
@@ -303,6 +304,55 @@ def test_visao_admin_com_dados(cliente):
     assert corpo["turmas"][0]["id"] == turma_id
     assert corpo["turmas"][0]["total_alunos"] == 1
     assert corpo["alunos"][0]["ra"] == "RA1"
+
+
+# --- GET /admin/panorama ------------------------------------------------------
+
+def test_panorama_sem_chave_devolve_401(cliente):
+    resposta = cliente.get("/admin/panorama")
+    assert resposta.status_code == 401
+
+
+def test_panorama_banco_vazio(cliente):
+    resposta = cliente.get("/admin/panorama", headers=HEADERS)
+
+    assert resposta.status_code == 200
+    corpo = resposta.json()
+    assert corpo["turmas"] == []
+    assert corpo["pendencias"] == []
+    assert corpo["totais"]["turmas"] == 0
+
+
+def test_panorama_com_dados(cliente):
+    turma_id = _criar_turma()
+    _criar_aluno("RA1", "Ana", turma_id)
+
+    resposta = cliente.get("/admin/panorama", headers=HEADERS)
+
+    assert resposta.status_code == 200
+    corpo = resposta.json()
+    assert corpo["turmas"][0]["id"] == turma_id
+    assert corpo["turmas"][0]["total_alunos"] == 1
+    # Turma sem grade e aluno sem reconhecimento facial sao as pendencias
+    # esperadas deste cenario minimo.
+    tipos = {p["tipo"] for p in corpo["pendencias"]}
+    assert "turma_sem_grade" in tipos
+    assert "alunos_sem_reconhecimento" in tipos
+
+
+def test_panorama_nao_expoe_ra_de_aluno(cliente):
+    """A rota e' agregada: nenhum aluno identificavel sai por ela.
+
+    Quem carrega RA e nome e' /admin/visao, a rota de CADASTRO — la o dado e'
+    o proprio objeto da edicao. Ver o docstring de montar_panorama_coordenacao.
+    """
+    turma_id = _criar_turma()
+    _criar_aluno("303453", "Ana", turma_id)
+
+    resposta = cliente.get("/admin/panorama", headers=HEADERS)
+
+    assert "303453" not in resposta.text
+    assert "Ana" not in resposta.text
 
 
 # --- POST /admin/turmas --------------------------------------------------------
@@ -2651,6 +2701,131 @@ def test_continuidade_exige_chave_de_api(cliente):
     assert resposta.status_code == 401
 
 
+# --- Cache do paragrafo de continuidade --------------------------------------
+#
+# A rota foi MEDIDA em 1625 ms, dos quais 9,4 ms sao banco: o Gemini era 99,4%
+# do tempo, pago a cada abertura da tela. Estes testes contam CHAMADAS ao
+# modelo, e nao tempo. Cronometro em teste da flaky; a pergunta real e' "o
+# modelo foi chamado de novo?", e a contagem responde isso sem ambiguidade.
+
+
+@pytest.fixture
+def ia_contada(monkeypatch):
+    """Duble que conta quantas vezes o modelo foi chamado de verdade."""
+    chamadas = {"n": 0}
+
+    def instalar(paragrafo="Você parou na anáfase.", modelo="gemini-teste"):
+        def gerar(conteudos, turma=None, materia=None, enviar=None):
+            chamadas["n"] += 1
+            return {"paragrafo": paragrafo, "modelo": modelo,
+                    "aulas_consideradas": len(conteudos)}
+        monkeypatch.setattr(api.ia_continuidade, "gerar_continuidade", gerar)
+        return chamadas
+
+    return instalar
+
+
+def test_continuidade_so_chama_o_modelo_uma_vez_para_o_mesmo_material(
+    cliente, ia_contada
+):
+    """O ganho da otimizacao: a segunda visita nao paga a chamada de 1,6 s."""
+    chamadas = ia_contada()
+    turma_id = _criar_turma()
+    sessao_id = _criar_sessao(turma_id)
+    _conteudo_da_sessao(sessao_id)
+
+    primeira = cliente.get(f"/turmas/{turma_id}/continuidade", headers=HEADERS)
+    segunda = cliente.get(f"/turmas/{turma_id}/continuidade", headers=HEADERS)
+    terceira = cliente.get(f"/turmas/{turma_id}/continuidade", headers=HEADERS)
+
+    assert chamadas["n"] == 1, "o modelo foi chamado de novo com o mesmo material"
+    # O cache serve o MESMO texto, e nao um vazio: servir None rapido seria
+    # pior que servir o paragrafo devagar.
+    for resposta in (primeira, segunda, terceira):
+        assert resposta.status_code == 200
+        assert resposta.json()["paragrafo"] == "Você parou na anáfase."
+        assert resposta.json()["modelo"] == "gemini-teste"
+
+
+def test_continuidade_regera_quando_entra_aula_nova(cliente, ia_contada):
+    """A invalidacao por conteudo: material novo tem que render texto novo.
+
+    E' o teste que separa este cache de um cache por tempo — com TTL, a aula
+    nova ficaria invisivel ate' o relogio virar.
+    """
+    chamadas = ia_contada()
+    turma_id = _criar_turma()
+    primeira_sessao = _criar_sessao(turma_id)
+    _conteudo_da_sessao(primeira_sessao)
+
+    cliente.get(f"/turmas/{turma_id}/continuidade", headers=HEADERS)
+    assert chamadas["n"] == 1
+
+    segunda_sessao = _criar_sessao(turma_id)
+    _conteudo_da_sessao(segunda_sessao, ate_onde="Agora parou na telófase.")
+
+    resposta = cliente.get(f"/turmas/{turma_id}/continuidade", headers=HEADERS)
+
+    assert chamadas["n"] == 2, "aula nova nao invalidou o cache"
+    assert resposta.status_code == 200
+    assert resposta.json()["ultima_aula"]["ate_onde"] == "Agora parou na telófase."
+
+
+def test_continuidade_nao_guarda_o_cache_de_uma_turma_para_outra(
+    cliente, ia_contada
+):
+    """Cache por turma. Vazar o paragrafo de uma turma pra outra mostraria ao
+    professor o conteudo da turma errada — pior que a lentidao que o cache
+    resolve."""
+    chamadas = ia_contada()
+    turma_a = _criar_turma(nome="8A")
+    turma_b = _criar_turma(nome="9B")
+    _conteudo_da_sessao(_criar_sessao(turma_a))
+    _conteudo_da_sessao(_criar_sessao(turma_b))
+
+    cliente.get(f"/turmas/{turma_a}/continuidade", headers=HEADERS)
+    cliente.get(f"/turmas/{turma_b}/continuidade", headers=HEADERS)
+
+    assert chamadas["n"] == 2, "a turma B reusou o cache da turma A"
+
+
+def test_continuidade_nao_guarda_cache_quando_a_ia_falha(cliente, ia_falsa):
+    """Erro nao vira cache: uma queda de rede de um minuto nao pode congelar a
+    tela em 'sem paragrafo' ate' o professor registrar uma aula nova."""
+    ia_falsa(erro="falha ao resumir onde a turma parou: sem rede")
+    turma_id = _criar_turma()
+    _conteudo_da_sessao(_criar_sessao(turma_id))
+
+    primeira = cliente.get(f"/turmas/{turma_id}/continuidade", headers=HEADERS)
+    assert primeira.json()["paragrafo"] is None
+
+    # A rede volta.
+    ia_falsa(paragrafo="Você parou na anáfase.")
+    segunda = cliente.get(f"/turmas/{turma_id}/continuidade", headers=HEADERS)
+
+    assert segunda.json()["paragrafo"] == "Você parou na anáfase."
+    assert segunda.json()["erro_ia"] is None
+
+
+def test_continuidade_regera_quando_o_professor_troca_de_modelo(
+    cliente, ia_contada, monkeypatch
+):
+    """Modelo diferente le o mesmo material e escreve outro paragrafo — e a tela
+    mostra qual modelo escreveu. Servir o texto do modelo antigo mentiria."""
+    chamadas = ia_contada()
+    turma_id = _criar_turma()
+    _conteudo_da_sessao(_criar_sessao(turma_id))
+
+    monkeypatch.setattr(api.ia_preferencias, "ler_modelo", lambda: "modelo-antigo")
+    cliente.get(f"/turmas/{turma_id}/continuidade", headers=HEADERS)
+    assert chamadas["n"] == 1
+
+    monkeypatch.setattr(api.ia_preferencias, "ler_modelo", lambda: "modelo-novo")
+    cliente.get(f"/turmas/{turma_id}/continuidade", headers=HEADERS)
+
+    assert chamadas["n"] == 2, "trocar de modelo nao invalidou o cache"
+
+
 # --- GET /sessoes/{id}/diario (feature I) ------------------------------------
 
 def test_diario_de_sessao_inexistente_da_404(cliente):
@@ -2826,3 +3001,633 @@ def test_exportar_pdf_sem_fonte_devolve_erro_de_servidor(cliente, monkeypatch):
         headers=HEADERS,
     )
     assert resposta.status_code == 500
+
+
+# --- Lembretes ---------------------------------------------------------------
+#
+# A gestao (cupcam/gestao/lembretes.py) ja tem os seus testes em
+# tests/test_lembretes.py; aqui o que se prova e' a CAMADA WEB — status code,
+# traducao de excecao e, principalmente, a semantica de PATCH parcial.
+
+def _criar_lembrete(texto="Levar as provas impressas", data=None):
+    """Cria pela gestao, nao por SQL cru: `criado_em` e' preenchido por ela."""
+    return gestao_lembretes.criar(texto, data)
+
+
+def test_listar_lembretes_vazio(cliente):
+    resposta = cliente.get("/lembretes", headers=HEADERS)
+
+    assert resposta.status_code == 200
+    assert resposta.json() == []
+
+
+def test_listar_lembretes_abertos_primeiro(cliente):
+    feito_id = _criar_lembrete("Ja fiz este")
+    gestao_lembretes.atualizar(feito_id, feito=True)
+    aberto_id = _criar_lembrete("Ainda falta este")
+
+    resposta = cliente.get("/lembretes", headers=HEADERS)
+
+    assert resposta.status_code == 200
+    lembretes = resposta.json()
+    assert [linha["id"] for linha in lembretes] == [aberto_id, feito_id]
+    # `feito` sai como bool de verdade, nao como o 0/1 que o SQLite guarda.
+    assert lembretes[0]["feito"] is False
+    assert lembretes[1]["feito"] is True
+
+
+def test_criar_lembrete(cliente):
+    resposta = cliente.post(
+        "/lembretes", json={"texto": "Cobrar o trabalho da 12A"}, headers=HEADERS
+    )
+
+    assert resposta.status_code == 201
+    lembrete_id = resposta.json()["id"]
+
+    lembretes = cliente.get("/lembretes", headers=HEADERS).json()
+    assert len(lembretes) == 1
+    assert lembretes[0]["id"] == lembrete_id
+    assert lembretes[0]["texto"] == "Cobrar o trabalho da 12A"
+    assert lembretes[0]["data"] is None
+    assert lembretes[0]["feito"] is False
+
+
+def test_criar_lembrete_com_data(cliente):
+    resposta = cliente.post(
+        "/lembretes",
+        json={"texto": "Entregar as notas", "data": "2026-08-20"},
+        headers=HEADERS,
+    )
+
+    assert resposta.status_code == 201
+    assert cliente.get("/lembretes", headers=HEADERS).json()[0]["data"] == "2026-08-20"
+
+
+def test_criar_lembrete_com_texto_vazio_devolve_422(cliente):
+    resposta = cliente.post("/lembretes", json={"texto": ""}, headers=HEADERS)
+    assert resposta.status_code == 422
+
+
+def test_criar_lembrete_com_texto_so_de_espaco_devolve_422(cliente):
+    """min_length=1 sozinho deixaria "   " passar — o field_validator e' que barra."""
+    resposta = cliente.post("/lembretes", json={"texto": "     "}, headers=HEADERS)
+    assert resposta.status_code == 422
+
+
+def test_criar_lembrete_com_data_malformada_devolve_422(cliente):
+    """20/08/2026 e' o formato que um humano digita, e nao e' o que o banco
+    guarda. Aceitar significaria comparar "20/08/2026" com "2026-08-20" na tela.
+    """
+    resposta = cliente.post(
+        "/lembretes", json={"texto": "Prova", "data": "20/08/2026"}, headers=HEADERS
+    )
+    assert resposta.status_code == 422
+
+
+def test_criar_lembrete_com_data_de_um_digito_devolve_422(cliente):
+    """O strptime aceita 2026-8-3 calado; o regex e' que pega. Gravado assim, o
+    lembrete nunca casaria com o "2026-08-03" de hoje na comparacao por texto.
+    """
+    resposta = cliente.post(
+        "/lembretes", json={"texto": "Prova", "data": "2026-8-3"}, headers=HEADERS
+    )
+    assert resposta.status_code == 422
+
+
+def test_criar_lembrete_com_data_inexistente_no_calendario_devolve_422(cliente):
+    """Passa pelo regex (4-2-2 digitos) mas 30 de fevereiro nao existe."""
+    resposta = cliente.post(
+        "/lembretes", json={"texto": "Prova", "data": "2026-02-30"}, headers=HEADERS
+    )
+    assert resposta.status_code == 422
+
+
+def test_criar_lembrete_com_data_vazia_vira_sem_prazo(cliente):
+    """Campo de data em branco chega como string vazia — e' "sem prazo", nao erro."""
+    resposta = cliente.post(
+        "/lembretes", json={"texto": "Sem prazo", "data": ""}, headers=HEADERS
+    )
+
+    assert resposta.status_code == 201
+    assert cliente.get("/lembretes", headers=HEADERS).json()[0]["data"] is None
+
+
+def test_marcar_lembrete_como_feito(cliente):
+    lembrete_id = _criar_lembrete()
+
+    resposta = cliente.patch(
+        f"/lembretes/{lembrete_id}", json={"feito": True}, headers=HEADERS
+    )
+
+    assert resposta.status_code == 200
+    assert cliente.get("/lembretes", headers=HEADERS).json()[0]["feito"] is True
+
+
+def test_marcar_como_feito_nao_apaga_a_data(cliente):
+    """O teste que justifica a sentinela NAO_INFORMADO.
+
+    O corpo do PATCH nao traz `data`, e o Pydantic entrega None por ausencia —
+    indistinguivel de um None mandado de proposito. Sem consultar
+    `model_fields_set`, a rota passaria data=None pra gestao e APAGARIA o prazo
+    do lembrete so' porque o professor marcou a caixinha.
+    """
+    lembrete_id = _criar_lembrete("Entregar as notas", data="2026-08-20")
+
+    cliente.patch(f"/lembretes/{lembrete_id}", json={"feito": True}, headers=HEADERS)
+
+    lembrete = cliente.get("/lembretes", headers=HEADERS).json()[0]
+    assert lembrete["feito"] is True
+    assert lembrete["data"] == "2026-08-20"
+
+
+def test_mandar_data_null_de_proposito_apaga_a_data(cliente):
+    """O outro lado da sentinela: quem manda data null quer limpar o prazo.
+
+    Junto com o teste acima, este trava os DOIS comportamentos — sem os dois,
+    uma "simplificacao" que ignore model_fields_set passaria em metade da suite.
+    """
+    lembrete_id = _criar_lembrete("Entregar as notas", data="2026-08-20")
+
+    cliente.patch(f"/lembretes/{lembrete_id}", json={"data": None}, headers=HEADERS)
+
+    assert cliente.get("/lembretes", headers=HEADERS).json()[0]["data"] is None
+
+
+def test_editar_texto_do_lembrete(cliente):
+    lembrete_id = _criar_lembrete("Texto velho")
+
+    resposta = cliente.patch(
+        f"/lembretes/{lembrete_id}", json={"texto": "Texto novo"}, headers=HEADERS
+    )
+
+    assert resposta.status_code == 200
+    assert cliente.get("/lembretes", headers=HEADERS).json()[0]["texto"] == "Texto novo"
+
+
+def test_editar_lembrete_com_texto_em_branco_devolve_422(cliente):
+    lembrete_id = _criar_lembrete()
+
+    resposta = cliente.patch(
+        f"/lembretes/{lembrete_id}", json={"texto": "   "}, headers=HEADERS
+    )
+
+    assert resposta.status_code == 422
+
+
+def test_editar_lembrete_inexistente_devolve_404(cliente):
+    """404 e nao 422: LembreteInexistenteError e' subclasse de ValueError, entao
+    um except ValueError generico antes do especifico quebraria este teste.
+    """
+    resposta = cliente.patch("/lembretes/999", json={"feito": True}, headers=HEADERS)
+    assert resposta.status_code == 404
+
+
+def test_patch_sem_campo_nenhum_e_no_op(cliente):
+    """Corpo vazio nao altera nada e nao e' erro — a gestao trata como no-op."""
+    lembrete_id = _criar_lembrete("Intacto", data="2026-08-20")
+
+    resposta = cliente.patch(f"/lembretes/{lembrete_id}", json={}, headers=HEADERS)
+
+    assert resposta.status_code == 200
+    lembrete = cliente.get("/lembretes", headers=HEADERS).json()[0]
+    assert lembrete["texto"] == "Intacto"
+    assert lembrete["data"] == "2026-08-20"
+    assert lembrete["feito"] is False
+
+
+def test_excluir_lembrete(cliente):
+    lembrete_id = _criar_lembrete()
+
+    resposta = cliente.delete(f"/lembretes/{lembrete_id}", headers=HEADERS)
+
+    assert resposta.status_code == 200
+    assert cliente.get("/lembretes", headers=HEADERS).json() == []
+
+
+def test_excluir_lembrete_inexistente_devolve_404(cliente):
+    resposta = cliente.delete("/lembretes/999", headers=HEADERS)
+    assert resposta.status_code == 404
+
+
+def test_lembretes_exigem_chave_de_api(cliente):
+    """A trava global vale pras rotas novas tambem — lembrete e' dado do professor."""
+    assert cliente.get("/lembretes").status_code == 401
+    assert cliente.post("/lembretes", json={"texto": "x"}).status_code == 401
+    assert cliente.patch("/lembretes/1", json={"feito": True}).status_code == 401
+    assert cliente.delete("/lembretes/1").status_code == 401
+
+
+# --- Plano da aula -----------------------------------------------------------
+
+def test_definir_plano_da_aula(cliente):
+    turma_id = _criar_turma()
+    aula_id = _criar_aula(turma_id)
+
+    resposta = cliente.put(
+        f"/admin/aulas/{aula_id}/plano",
+        json={"texto": "Comecar pelo experimento"},
+        headers=HEADERS,
+    )
+
+    assert resposta.status_code == 200
+    with banco.get_connection() as conn:
+        linha = conn.execute("SELECT plano FROM aulas WHERE id = ?", (aula_id,)).fetchone()
+    assert linha["plano"] == "Comecar pelo experimento"
+
+
+def test_plano_vazio_limpa_o_plano(cliente):
+    """Nao ha DELETE de plano: mandar texto vazio e' como a tela apaga."""
+    turma_id = _criar_turma()
+    aula_id = _criar_aula(turma_id)
+    cliente.put(f"/admin/aulas/{aula_id}/plano", json={"texto": "Algo"}, headers=HEADERS)
+
+    resposta = cliente.put(
+        f"/admin/aulas/{aula_id}/plano", json={"texto": ""}, headers=HEADERS
+    )
+
+    assert resposta.status_code == 200
+    with banco.get_connection() as conn:
+        linha = conn.execute("SELECT plano FROM aulas WHERE id = ?", (aula_id,)).fetchone()
+    # String vazia, nunca NULL — ver o comentario da coluna em banco.py.
+    assert linha["plano"] == ""
+
+
+def test_definir_plano_de_aula_inexistente_devolve_404(cliente):
+    resposta = cliente.put("/admin/aulas/999/plano", json={"texto": "x"}, headers=HEADERS)
+    assert resposta.status_code == 404
+
+
+def test_plano_grande_demais_devolve_422(cliente):
+    turma_id = _criar_turma()
+    aula_id = _criar_aula(turma_id)
+
+    resposta = cliente.put(
+        f"/admin/aulas/{aula_id}/plano", json={"texto": "x" * 201}, headers=HEADERS
+    )
+
+    assert resposta.status_code == 422
+
+
+# --- Anexo da aula -----------------------------------------------------------
+
+def test_salvar_e_baixar_anexo(cliente):
+    turma_id = _criar_turma()
+    aula_id = _criar_aula(turma_id)
+
+    resposta = cliente.put(
+        f"/admin/aulas/{aula_id}/anexo",
+        files={"arquivo": ("ciclo-agua.pdf", b"conteudo do pdf", "application/pdf")},
+        headers=HEADERS,
+    )
+
+    assert resposta.status_code == 200
+    assert resposta.json()["nome"] == "ciclo-agua.pdf"
+    assert resposta.json()["tamanho"] == len(b"conteudo do pdf")
+
+    baixado = cliente.get(f"/admin/aulas/{aula_id}/anexo", headers=HEADERS)
+    assert baixado.status_code == 200
+    assert baixado.content == b"conteudo do pdf"
+    assert baixado.headers["content-type"] == "application/pdf"
+
+
+def test_anexo_baixa_como_attachment_nunca_inline(cliente):
+    """Renderizar HTML/SVG vindo de upload no dominio da API seria XSS de graca."""
+    turma_id = _criar_turma()
+    aula_id = _criar_aula(turma_id)
+    cliente.put(
+        f"/admin/aulas/{aula_id}/anexo",
+        files={"arquivo": ("pagina.html", b"<script>alert(1)</script>", "text/html")},
+        headers=HEADERS,
+    )
+
+    baixado = cliente.get(f"/admin/aulas/{aula_id}/anexo", headers=HEADERS)
+
+    assert baixado.headers["content-disposition"].startswith("attachment;")
+
+
+def test_nome_de_anexo_com_quebra_de_linha_nao_injeta_header(cliente):
+    """CR/LF no nome do arquivo quebraria o header — header injection e' bug real.
+
+    O TestClient recusaria o upload com \\r\\n no filename, entao o nome sujo e'
+    gravado direto pela gestao; o que se testa aqui e' a SAIDA da rota.
+    """
+    from cupcam.gestao import planos
+
+    turma_id = _criar_turma()
+    aula_id = _criar_aula(turma_id)
+    planos.salvar_anexo(
+        aula_id, 'a"b\r\nX-Injetado: sim.pdf', "application/pdf", b"dados"
+    )
+
+    baixado = cliente.get(f"/admin/aulas/{aula_id}/anexo", headers=HEADERS)
+
+    assert baixado.status_code == 200
+    assert "x-injetado" not in {k.lower() for k in baixado.headers}
+    disposicao = baixado.headers["content-disposition"]
+    assert "\r" not in disposicao and "\n" not in disposicao and '"b' not in disposicao
+
+
+def test_nome_de_anexo_com_travessia_de_caminho_e_neutralizado(cliente):
+    """O nome vira o arquivo salvo na maquina de quem baixa — "../.." nao pode
+    sobreviver ate' la'."""
+    from cupcam.gestao import planos
+
+    turma_id = _criar_turma()
+    aula_id = _criar_aula(turma_id)
+    planos.salvar_anexo(aula_id, "../../etc/passwd", "application/pdf", b"dados")
+
+    baixado = cliente.get(f"/admin/aulas/{aula_id}/anexo", headers=HEADERS)
+
+    disposicao = baixado.headers["content-disposition"]
+    assert ".." not in disposicao
+    assert "/" not in disposicao.split("filename=")[1]
+
+
+def test_anexo_substitui_o_anterior(cliente):
+    """Indice unico em aula_id: um anexo por aula. PUT e nao POST por isso."""
+    turma_id = _criar_turma()
+    aula_id = _criar_aula(turma_id)
+    cliente.put(
+        f"/admin/aulas/{aula_id}/anexo",
+        files={"arquivo": ("velho.pdf", b"velho", "application/pdf")},
+        headers=HEADERS,
+    )
+
+    cliente.put(
+        f"/admin/aulas/{aula_id}/anexo",
+        files={"arquivo": ("novo.pdf", b"novo", "application/pdf")},
+        headers=HEADERS,
+    )
+
+    baixado = cliente.get(f"/admin/aulas/{aula_id}/anexo", headers=HEADERS)
+    assert baixado.content == b"novo"
+    with banco.get_connection() as conn:
+        total = conn.execute(
+            "SELECT COUNT(*) AS n FROM aula_anexos WHERE aula_id = ?", (aula_id,)
+        ).fetchone()["n"]
+    assert total == 1
+
+
+def test_salvar_anexo_em_aula_inexistente_devolve_404(cliente):
+    resposta = cliente.put(
+        "/admin/aulas/999/anexo",
+        files={"arquivo": ("x.pdf", b"dados", "application/pdf")},
+        headers=HEADERS,
+    )
+    assert resposta.status_code == 404
+
+
+def test_anexo_vazio_devolve_422(cliente):
+    turma_id = _criar_turma()
+    aula_id = _criar_aula(turma_id)
+
+    resposta = cliente.put(
+        f"/admin/aulas/{aula_id}/anexo",
+        files={"arquivo": ("vazio.pdf", b"", "application/pdf")},
+        headers=HEADERS,
+    )
+
+    assert resposta.status_code == 422
+
+
+def test_anexo_grande_demais_devolve_422(cliente):
+    turma_id = _criar_turma()
+    aula_id = _criar_aula(turma_id)
+    grande = b"x" * (api.TAMANHO_MAXIMO_ANEXO_AULA_BYTES + 1)
+
+    resposta = cliente.put(
+        f"/admin/aulas/{aula_id}/anexo",
+        files={"arquivo": ("grande.pdf", grande, "application/pdf")},
+        headers=HEADERS,
+    )
+
+    assert resposta.status_code == 422
+
+
+def test_baixar_anexo_de_aula_sem_anexo_devolve_404(cliente):
+    turma_id = _criar_turma()
+    aula_id = _criar_aula(turma_id)
+
+    resposta = cliente.get(f"/admin/aulas/{aula_id}/anexo", headers=HEADERS)
+
+    assert resposta.status_code == 404
+
+
+def test_remover_anexo(cliente):
+    turma_id = _criar_turma()
+    aula_id = _criar_aula(turma_id)
+    cliente.put(
+        f"/admin/aulas/{aula_id}/anexo",
+        files={"arquivo": ("x.pdf", b"dados", "application/pdf")},
+        headers=HEADERS,
+    )
+
+    resposta = cliente.delete(f"/admin/aulas/{aula_id}/anexo", headers=HEADERS)
+
+    assert resposta.status_code == 200
+    assert cliente.get(f"/admin/aulas/{aula_id}/anexo", headers=HEADERS).status_code == 404
+
+
+def test_remover_anexo_inexistente_devolve_404(cliente):
+    turma_id = _criar_turma()
+    aula_id = _criar_aula(turma_id)
+
+    resposta = cliente.delete(f"/admin/aulas/{aula_id}/anexo", headers=HEADERS)
+
+    assert resposta.status_code == 404
+
+
+def test_apagar_a_aula_leva_o_anexo_junto(cliente):
+    """ON DELETE CASCADE na FK: anexo orfao ficaria invisivel e ocupando banco."""
+    turma_id = _criar_turma()
+    aula_id = _criar_aula(turma_id)
+    cliente.put(
+        f"/admin/aulas/{aula_id}/anexo",
+        files={"arquivo": ("x.pdf", b"dados", "application/pdf")},
+        headers=HEADERS,
+    )
+
+    cliente.delete(f"/admin/aulas/{aula_id}", headers=HEADERS)
+
+    with banco.get_connection() as conn:
+        total = conn.execute("SELECT COUNT(*) AS n FROM aula_anexos").fetchone()["n"]
+    assert total == 0
+
+
+def test_plano_e_anexo_exigem_chave_de_api(cliente):
+    assert cliente.put("/admin/aulas/1/plano", json={"texto": "x"}).status_code == 401
+    assert cliente.get("/admin/aulas/1/anexo").status_code == 401
+    assert cliente.delete("/admin/aulas/1/anexo").status_code == 401
+
+
+# --- Visao geral e semana do professor ---------------------------------------
+
+def test_grade_traz_plano_e_anexo(cliente):
+    """listar_aulas_da_turma ganhou plano/anexo em 13/08 — a tela Coordenacao,
+    que ja consumia esta rota, continua funcionando ignorando os campos novos."""
+    from cupcam.gestao import planos
+
+    turma_id = _criar_turma()
+    aula_id = _criar_aula(turma_id)
+    planos.definir_plano(aula_id, "Comecar pelo experimento")
+    planos.salvar_anexo(aula_id, "ciclo-agua.pdf", "application/pdf", b"dados")
+
+    resposta = cliente.get(f"/admin/turmas/{turma_id}/aulas", headers=HEADERS)
+
+    assert resposta.status_code == 200
+    aula = resposta.json()[0]
+    assert aula["plano"] == "Comecar pelo experimento"
+    assert aula["anexo_nome"] == "ciclo-agua.pdf"
+    assert aula["anexo_tamanho"] == len(b"dados")
+    assert aula["tem_anexo"] is True
+    # Campos antigos intactos: a Coordenacao depende deles.
+    assert aula["id"] == aula_id
+    assert aula["dia_semana_nome"] == "segunda"
+
+
+def test_grade_nunca_devolve_o_blob_do_anexo(cliente):
+    """A agenda so' precisa do NOME. Trazer o binario carregaria cada anexo da
+    turma em memoria pra desenhar uma legenda."""
+    from cupcam.gestao import planos
+
+    turma_id = _criar_turma()
+    aula_id = _criar_aula(turma_id)
+    planos.salvar_anexo(aula_id, "x.pdf", "application/pdf", b"BINARIO SECRETO")
+
+    resposta = cliente.get(f"/admin/turmas/{turma_id}/aulas", headers=HEADERS)
+
+    assert "conteudo" not in resposta.json()[0]
+    # No corpo cru, nao so' no campo: o BLOB nao pode vazar por nome nenhum.
+    assert "BINARIO SECRETO" not in resposta.text
+
+
+def test_aula_sem_plano_nem_anexo_continua_na_grade(cliente):
+    """LEFT JOIN, nao INNER: aula sem anexo nao pode sumir da agenda."""
+    turma_id = _criar_turma()
+    _criar_aula(turma_id)
+
+    aula = cliente.get(f"/admin/turmas/{turma_id}/aulas", headers=HEADERS).json()[0]
+
+    assert aula["plano"] == ""
+    assert aula["anexo_nome"] is None
+    assert aula["tem_anexo"] is False
+
+
+def test_semana_devolve_sempre_os_sete_dias(cliente):
+    """Dia sem aula vem com lista vazia em vez de sumir: um dia ausente faria a
+    grade encolher e as colunas desalinharem entre semanas."""
+    turma_id = _criar_turma()
+    _criar_aula(turma_id, dia_semana=1)
+
+    resposta = cliente.get(f"/turmas/{turma_id}/semana", headers=HEADERS)
+
+    assert resposta.status_code == 200
+    semana = resposta.json()
+    assert len(semana) == 7
+    assert [dia["dia_semana"] for dia in semana] == [0, 1, 2, 3, 4, 5, 6]
+    assert len(semana[1]["aulas"]) == 1
+    assert semana[0]["aulas"] == []
+    assert semana[1]["dia_semana_nome"] == "segunda"
+
+
+def test_semana_de_turma_sem_grade_nao_e_404(cliente):
+    turma_id = _criar_turma()
+
+    resposta = cliente.get(f"/turmas/{turma_id}/semana", headers=HEADERS)
+
+    assert resposta.status_code == 200
+    assert all(dia["aulas"] == [] for dia in resposta.json())
+
+
+def test_semana_da_turma_nao_traz_aula_de_outra(cliente):
+    turma_a = _criar_turma("12A", "sala_A")
+    turma_b = _criar_turma("8B", "sala_B")
+    _criar_aula(turma_a, dia_semana=1)
+    _criar_aula(turma_b, dia_semana=1)
+
+    semana = cliente.get(f"/turmas/{turma_a}/semana", headers=HEADERS).json()
+
+    assert len(semana[1]["aulas"]) == 1
+    assert semana[1]["aulas"][0]["turma_nome"] == "12A"
+
+
+def test_visao_geral_junta_todas_as_turmas(cliente):
+    turma_a = _criar_turma("12A", "sala_A")
+    turma_b = _criar_turma("8B", "sala_B")
+    _criar_aula(turma_a, dia_semana=1)
+    _criar_aula(turma_b, dia_semana=1, hora_inicio="10:00", hora_fim="11:00")
+
+    resposta = cliente.get("/visao-geral", headers=HEADERS)
+
+    assert resposta.status_code == 200
+    dados = resposta.json()
+    assert dados["total_turmas"] == 2
+    assert len(dados["semana"][1]["aulas"]) == 2
+
+
+def test_horas_em_sala_ignora_sessao_orfa(cliente):
+    """A armadilha numero 1: sessao com encerrada_em NULL (o processo morreu) nao
+    pode virar "ate' agora" — uma sessao esquecida de tres dias atras somaria 72h.
+    """
+    turma_id = _criar_turma()
+    _criar_sessao(turma_id, "2026-07-10 08:00:00", "2026-07-10 10:00:00")  # 2h
+    _criar_sessao(turma_id, "2026-07-01 08:00:00", None)  # orfa
+
+    dados = cliente.get("/visao-geral", headers=HEADERS).json()
+
+    assert dados["horas_em_sala"] == 2.0
+    # A tela precisa poder dizer que o numero exclui algo, em vez de mentir por omissao.
+    assert dados["sessoes_em_aberto"] == 1
+    # A orfa continua contando como AULA — ela aconteceu.
+    assert dados["total_aulas"] == 2
+
+
+def test_donut_conta_sessao_sem_materia_em_vez_de_descartar(cliente):
+    """A armadilha numero 2: sessao sem aula vinculada (camera na mao) e' o caso
+    DOMINANTE no banco real. Descartar faria as fatias somarem menos que o total
+    de aulas exibido logo acima, no mesmo cartao."""
+    turma_id = _criar_turma()
+    materia_id = _criar_materia("Biologia")
+    aula_id = _criar_aula(turma_id, materia_id=materia_id)
+    with banco.get_connection() as conn:
+        conn.execute(
+            "INSERT INTO sessoes (turma_id, aula_id, iniciada_em, encerrada_em) "
+            "VALUES (?, ?, '2026-07-10 08:00:00', '2026-07-10 09:00:00')",
+            (turma_id, aula_id),
+        )
+    _criar_sessao(turma_id)  # sem aula_id: camera ligada na mao
+
+    dados = cliente.get("/visao-geral", headers=HEADERS).json()
+
+    por_materia = {linha["materia"]: linha["total"] for linha in dados["aulas_por_materia"]}
+    assert por_materia == {"Biologia": 1, "sem materia": 1}
+    # O que o cartao promete: as fatias somam o total exibido.
+    assert sum(por_materia.values()) == dados["total_aulas"]
+    # "sem materia" nao e' materia: nao infla a contagem de materias.
+    assert dados["total_materias"] == 1
+
+
+def test_visao_geral_inclui_os_lembretes(cliente):
+    """Rota gorda: a tela pinta tres blocos e faz UMA requisicao."""
+    _criar_lembrete("Levar as provas")
+
+    dados = cliente.get("/visao-geral", headers=HEADERS).json()
+
+    assert len(dados["lembretes"]) == 1
+    assert dados["lembretes"][0]["texto"] == "Levar as provas"
+
+
+def test_visao_geral_com_banco_vazio(cliente):
+    """Escola recem-instalada: zero de tudo, sem explodir."""
+    dados = cliente.get("/visao-geral", headers=HEADERS).json()
+
+    assert dados["total_aulas"] == 0
+    assert dados["total_alunos"] == 0
+    assert dados["horas_em_sala"] == 0
+    assert dados["aulas_por_materia"] == []
+    assert len(dados["semana"]) == 7
+
+
+def test_visao_geral_e_semana_exigem_chave_de_api(cliente):
+    assert cliente.get("/visao-geral").status_code == 401
+    assert cliente.get("/turmas/1/semana").status_code == 401

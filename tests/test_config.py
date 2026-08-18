@@ -1,3 +1,4 @@
+import pytest
 from cupcam import config
 
 
@@ -22,3 +23,45 @@ def test_manter_audio_desligado_por_padrao():
     WAV e' apagado (mesmo principio da foto original do aluno), entao o default
     nunca pode ser acumular audio de sala com menores em disco."""
     assert config.MANTER_AUDIO is False
+
+
+# --- Guarda da chave de API (Fase 3.1: antes de expor pela internet) ---------
+#
+# O default de CUPCAM_API_KEY esta versionado no config.py: quem clonar o repo
+# sabe a senha. Inofensivo enquanto a API escuta em 127.0.0.1, e uma API publica
+# com senha conhecida no instante em que o tunel abre. A API serve nome e RA de
+# alunos, entao a guarda recusa SUBIR em vez de so' avisar.
+
+def test_local_com_chave_de_desenvolvimento_pode_subir():
+    """Rodar local com o default e' o fluxo normal — clonar e rodar sem
+    configurar nada nao pode dar erro."""
+    config.exigir_chave_de_producao(exposta_na_internet=False)
+
+
+def test_exposto_com_chave_de_desenvolvimento_recusa_subir(monkeypatch):
+    """O caso que a guarda existe pra impedir."""
+    monkeypatch.setattr(config, "API_KEY", config.CHAVE_DE_DESENVOLVIMENTO)
+    monkeypatch.delenv("CUPCAM_PERMITIR_CHAVE_PADRAO", raising=False)
+
+    with pytest.raises(RuntimeError) as erro:
+        config.exigir_chave_de_producao(exposta_na_internet=True)
+
+    # A mensagem precisa ENSINAR a sair da situacao, nao so' reclamar: quem
+    # tropeca nela esta com o tunel aberto e o site fora do ar.
+    assert "CUPCAM_API_KEY" in str(erro.value)
+
+
+def test_exposto_com_chave_secreta_pode_subir(monkeypatch):
+    """Chave de verdade definida: e' exatamente o estado que queremos."""
+    monkeypatch.setattr(config, "API_KEY", "uma-chave-secreta-de-verdade")
+
+    config.exigir_chave_de_producao(exposta_na_internet=True)
+
+
+def test_escape_explicito_permite_expor_com_a_chave_padrao(monkeypatch):
+    """A saida deliberada pra quem quer expor um ambiente de teste. Existe pra
+    guarda nunca virar um bloqueio que obrigue a comentar codigo."""
+    monkeypatch.setattr(config, "API_KEY", config.CHAVE_DE_DESENVOLVIMENTO)
+    monkeypatch.setenv("CUPCAM_PERMITIR_CHAVE_PADRAO", "1")
+
+    config.exigir_chave_de_producao(exposta_na_internet=True)

@@ -25,6 +25,8 @@ Passar essas linhas vazias adiante seria pedir continuidade a partir de nada. Po
 isso o filtro de `_aulas_uteis` roda ANTES de qualquer chamada ao modelo.
 """
 
+import hashlib
+import json
 import logging
 import os
 
@@ -89,6 +91,45 @@ def aulas_uteis(conteudos, limite=LIMITE_DE_AULAS):
     ele apontar uma aula do comeco como o ponto de parada.
     """
     return [aula for aula in (conteudos or []) if _tem_conteudo(aula)][:limite]
+
+
+def chave_da_continuidade(aulas, turma=None, materia=None, modelo=None):
+    """Impressao digital do que vai virar prompt. Muda isto, o cache cai.
+
+    A regra e' simples: entra na chave TUDO que o modelo enxerga, e so' isso.
+
+    - Campo de fora que entrasse aqui (o `editado_em` de uma aula, por exemplo)
+      invalidaria o cache sem o texto ter motivo pra mudar — chamada paga ao
+      Gemini pra reescrever o mesmo paragrafo.
+    - Campo do prompt que ficasse de fora e' pior: o material mudaria e a tela
+      continuaria mostrando o paragrafo velho, que e' justamente o erro que um
+      cache por tempo cometeria.
+
+    `modelo` entra porque a tela mostra quem escreveu o texto e porque trocar o
+    modelo nas Configuracoes precisa render um paragrafo novo — o mesmo material
+    lido por outro modelo da outra resposta.
+
+    sha256 e nao o hash embutido do Python: `hash()` de str muda a cada processo
+    (PYTHONHASHSEED), o que faria o cache do banco ser descartado a cada reinicio
+    da API. sort_keys deixa a serializacao estavel entre versoes do dicionario.
+    """
+    material = [
+        {
+            "sessao_id": aula.get("sessao_id"),
+            "topicos": aula.get("topicos") or [],
+            "resumo": aula.get("resumo") or "",
+            "ate_onde": aula.get("ate_onde") or "",
+            "fonte": aula.get("fonte") or "",
+        }
+        for aula in aulas
+    ]
+
+    bruto = json.dumps(
+        {"turma": turma, "materia": materia, "modelo": modelo, "aulas": material},
+        sort_keys=True,
+        ensure_ascii=False,
+    )
+    return hashlib.sha256(bruto.encode("utf-8")).hexdigest()
 
 
 def _texto_valido(bruto):

@@ -491,6 +491,56 @@ def test_montar_aulas_da_turma_traz_horario_da_aula(banco_temporario):
     assert card["materia"] == "Biologia"
 
 
+def test_montar_aulas_da_turma_titulo_vem_do_primeiro_topico(banco_temporario):
+    """O card usa o 1o topico registrado como TITULO da aula.
+
+    E' o que o site mostra em destaque na lista e nos cards de Relatorios —
+    sem isso ele so' teria a data pra exibir no lugar do titulo.
+    """
+    turma_id = _criar_turma()
+    sessao_id = _criar_sessao(turma_id)
+    _registrar_conteudo(
+        sessao_id,
+        topicos=("tipos de herança", "dominância completa"),
+        resumo="A aula abordou os tipos de herança genética.",
+    )
+
+    card = consultas.montar_aulas_da_turma(turma_id)["aulas"][0]
+
+    assert card["titulo"] == "tipos de herança"
+    assert card["conteudo_resumo"] == "A aula abordou os tipos de herança genética."
+
+
+def test_montar_aulas_da_turma_sem_conteudo_vem_com_titulo_none(banco_temporario):
+    """Aula sem registro nao inventa titulo.
+
+    None deixa o site escrever "Aula sem registro"; derivar um rotulo da data
+    faria toda aula sem conteudo parecer registrada.
+    """
+    turma_id = _criar_turma()
+    _criar_sessao(turma_id)
+
+    card = consultas.montar_aulas_da_turma(turma_id)["aulas"][0]
+
+    assert card["titulo"] is None
+    assert card["conteudo_resumo"] is None
+
+
+def test_montar_aulas_da_turma_topicos_vazios_vem_com_titulo_none(banco_temporario):
+    """Registro com lista de topicos VAZIA tambem nao vira titulo.
+
+    Caso real e dominante no banco: a aula sem audio grava um registro com
+    `fonte='nenhuma'` e topicos `[]` — ela tem LINHA, mas nao tem titulo.
+    """
+    turma_id = _criar_turma()
+    sessao_id = _criar_sessao(turma_id)
+    _registrar_conteudo(sessao_id, topicos=(), resumo="", ate_onde="", fonte="nenhuma")
+
+    card = consultas.montar_aulas_da_turma(turma_id)["aulas"][0]
+
+    assert card["titulo"] is None
+
+
 def test_montar_aulas_da_turma_aula_sem_materia_vem_com_materia_none(banco_temporario):
     """Aula com materia_id NULL continua no card, so' sem materia — o LEFT JOIN
     em materias impede que ela desapareca."""
@@ -902,6 +952,62 @@ def test_montar_estatisticas_conta_aulas_e_alunos(banco_temporario):
     assert estatisticas["alunos_analisados"] == 2
     assert estatisticas["primeira_sessao"] == "2026-07-03 08:00:00"
     assert estatisticas["ultima_sessao"] == "2026-07-10 08:00:00"
+
+
+def test_montar_estatisticas_calcula_frequencia_media_da_turma(banco_temporario):
+    turma_id = _criar_turma()
+    _criar_aluno("RA1", "Ana", turma_id)
+    _criar_aluno("RA2", "Bruno", turma_id)
+    sessao_1 = _criar_sessao(turma_id, "2026-07-03 08:00:00", "2026-07-03 09:40:00")
+    sessao_2 = _criar_sessao(turma_id, "2026-07-10 08:00:00", "2026-07-10 09:40:00")
+
+    # 3 presencas em 4 registros de chamada = 75%.
+    _marcar_chamada(sessao_1, "RA1", presente=1)
+    _marcar_chamada(sessao_1, "RA2", presente=1)
+    _marcar_chamada(sessao_2, "RA1", presente=1)
+    _marcar_chamada(sessao_2, "RA2", presente=0)
+
+    estatisticas = consultas.montar_estatisticas_da_turma(turma_id)
+
+    assert estatisticas["frequencia_media_pct"] == 75.0
+    assert estatisticas["presencas_registradas"] == 3
+    assert estatisticas["chamadas_registradas"] == 4
+
+
+def test_montar_estatisticas_sem_chamada_devolve_frequencia_none(banco_temporario):
+    """Sem chamada nenhuma, a frequencia e' None — nunca 0.0.
+
+    0.0 afirmaria "a turma inteira faltou"; o fato e' que nada foi medido.
+    """
+    turma_id = _criar_turma()
+    _criar_aluno("RA1", "Ana", turma_id)
+    _criar_sessao(turma_id, "2026-07-03 08:00:00", "2026-07-03 09:40:00")
+
+    estatisticas = consultas.montar_estatisticas_da_turma(turma_id)
+
+    assert estatisticas["frequencia_media_pct"] is None
+    assert estatisticas["chamadas_registradas"] == 0
+
+
+def test_montar_estatisticas_frequencia_ignora_chamada_de_outra_turma(banco_temporario):
+    """A chamada e' contada pela SESSAO, nao pela turma atual do aluno.
+
+    Aluno que muda de turma leva o RA junto; se o vinculo fosse por
+    `alunos.turma_id`, o historico dele migraria e mudaria a frequencia de
+    duas turmas de uma vez. A sessao registra onde a chamada aconteceu.
+    """
+    turma_a = _criar_turma(nome="Turma A", sala_id="sala_a")
+    turma_b = _criar_turma(nome="Turma B", sala_id="sala_b")
+    _criar_aluno("RA1", "Ana", turma_a)
+    _criar_aluno("RA2", "Bruno", turma_b)
+
+    sessao_a = _criar_sessao(turma_a, "2026-07-03 08:00:00", "2026-07-03 09:40:00")
+    sessao_b = _criar_sessao(turma_b, "2026-07-03 10:00:00", "2026-07-03 11:40:00")
+    _marcar_chamada(sessao_a, "RA1", presente=1)
+    _marcar_chamada(sessao_b, "RA2", presente=0)
+
+    assert consultas.montar_estatisticas_da_turma(turma_a)["frequencia_media_pct"] == 100.0
+    assert consultas.montar_estatisticas_da_turma(turma_b)["frequencia_media_pct"] == 0.0
 
 
 # --- montar_visao_admin -------------------------------------------------------
@@ -1451,3 +1557,319 @@ def test_diario_de_turma_sem_aluno_nao_divide_por_zero(banco_temporario):
     assert resultado["chamada"]["total"] == 0
     assert resultado["chamada"]["presenca_pct"] is None
     assert "Nenhum aluno cadastrado nesta turma." in resultado["texto"]
+
+
+# --- montar_panorama_coordenacao ---------------------------------------------
+#
+# A tela de Coordenacao. O que estes testes travam NAO e' so' formato: e' a
+# regra do CLAUDE.md de que coordenacao nunca vigia aluno nem professor.
+# Por isso ha teste explicito de que engajamento, transcricao e conteudo de
+# aula NAO saem daqui, e de que nada vem ordenado por desempenho.
+
+def test_montar_panorama_banco_vazio_devolve_listas_vazias_e_totais_zero(banco_temporario):
+    panorama = consultas.montar_panorama_coordenacao()
+
+    assert panorama["turmas"] == []
+    assert panorama["pendencias"] == []
+    assert panorama["totais"] == {
+        "turmas": 0,
+        "alunos": 0,
+        "materias": 0,
+        "aulas_na_grade": 0,
+        "sessoes_monitoradas": 0,
+        "sessoes_em_aberto": 0,
+    }
+
+
+def test_montar_panorama_turma_traz_cadastro_e_frequencia(banco_temporario):
+    turma_id = _criar_turma(nome="12A", sala_id="sala_12A")
+    _criar_aula(turma_id)
+    _criar_aluno("1", "Ana", turma_id)
+    _criar_aluno("2", "Bruno", turma_id)
+    sessao_id = _criar_sessao(turma_id)
+    _marcar_chamada(sessao_id, "1", presente=1)
+    _marcar_chamada(sessao_id, "2", presente=0)
+
+    panorama = consultas.montar_panorama_coordenacao()
+
+    assert len(panorama["turmas"]) == 1
+    turma = panorama["turmas"][0]
+    assert turma["id"] == turma_id
+    assert turma["nome"] == "12A"
+    assert turma["sala_id"] == "sala_12A"
+    assert turma["total_alunos"] == 2
+    assert turma["aulas_na_grade"] == 1
+    assert turma["sessoes_monitoradas"] == 1
+    # 1 presenca em 2 registros
+    assert turma["frequencia_media_pct"] == 50.0
+
+
+def test_montar_panorama_turma_sem_chamada_tem_frequencia_none_e_nao_zero(banco_temporario):
+    """None e' "nada foi medido"; 0.0 afirmaria "a turma inteira faltou"."""
+    turma_id = _criar_turma()
+    _criar_sessao(turma_id)
+
+    panorama = consultas.montar_panorama_coordenacao()
+
+    assert panorama["turmas"][0]["frequencia_media_pct"] is None
+
+
+def test_montar_panorama_turmas_ordenadas_por_nome_e_nao_por_desempenho(banco_temporario):
+    """A ordem e' ALFABETICA, sempre.
+
+    Ordenar por frequencia transformaria a lista num ranking de turmas — e
+    como cada turma tem um professor atras, num ranking de professores. O
+    CLAUDE.md proibe. Este teste existe pra que ninguem "melhore" a ordenacao
+    depois sem perceber o que esta fazendo.
+    """
+    turma_a = _criar_turma(nome="Alfa", sala_id="sala_a")
+    turma_z = _criar_turma(nome="Zulu", sala_id="sala_z")
+    _criar_aluno("1", "Ana", turma_a)
+    _criar_aluno("2", "Bruno", turma_z)
+    # Alfa fica com frequencia BAIXA e Zulu com ALTA: num ranking, Zulu viria
+    # primeiro. Na ordem alfabetica, Alfa vem — e e' isso que exigimos.
+    sessao_a = _criar_sessao(turma_a)
+    _marcar_chamada(sessao_a, "1", presente=0)
+    sessao_z = _criar_sessao(turma_z)
+    _marcar_chamada(sessao_z, "2", presente=1)
+
+    panorama = consultas.montar_panorama_coordenacao()
+
+    assert [t["nome"] for t in panorama["turmas"]] == ["Alfa", "Zulu"]
+
+
+def test_montar_panorama_nao_expoe_engajamento_nem_conteudo_de_aula(banco_temporario):
+    """Coordenacao nunca ve engajamento, transcricao ou conteudo de aula.
+
+    Sao as tres travas do CLAUDE.md pra esta tela. O teste varre o retorno
+    inteiro atras dos nomes proibidos em vez de checar campo por campo, pra
+    pegar tambem um campo novo que alguem adicione no futuro.
+    """
+    turma_id = _criar_turma()
+    _criar_aluno("1", "Ana", turma_id)
+    sessao_id = _criar_sessao(turma_id)
+    _marcar_chamada(sessao_id, "1", presente=1)
+    with banco.get_connection() as conn:
+        conn.execute(
+            "INSERT INTO engajamento (sala_id, registrado_em, media_pessoas_por_frame, percentuais_json) "
+            "VALUES (?, ?, ?, ?)",
+            ("sala_32A", "2026-07-10 08:10:00", 2.0, json.dumps({"atento": 80})),
+        )
+
+    panorama = consultas.montar_panorama_coordenacao()
+
+    texto = json.dumps(panorama, ensure_ascii=False).lower()
+    for proibido in ("engajamento", "atento", "desatento", "transcricao", "topicos", "resumo"):
+        assert proibido not in texto, f"'{proibido}' vazou pro panorama da coordenacao"
+
+
+def test_montar_panorama_nao_expoe_ra_de_aluno(banco_temporario):
+    """O panorama e' agregado: nenhum aluno identificado sai daqui.
+
+    A lista de alunos continua vindo por montar_visao_admin (cadastro), que e'
+    outra coisa — la o RA e' o proprio dado que a tela edita.
+    """
+    turma_id = _criar_turma()
+    _criar_aluno("303453", "Ana", turma_id)
+
+    panorama = consultas.montar_panorama_coordenacao()
+
+    assert "303453" not in json.dumps(panorama, ensure_ascii=False)
+
+
+def test_montar_panorama_totais_da_escola(banco_temporario):
+    turma_a = _criar_turma(nome="Alfa", sala_id="sala_a")
+    turma_b = _criar_turma(nome="Beta", sala_id="sala_b")
+    materia_id = _criar_materia("Biologia")
+    _criar_aula(turma_a, materia_id=materia_id)
+    _criar_aula(turma_b)
+    _criar_aluno("1", "Ana", turma_a)
+    _criar_sessao(turma_a)
+    # Sessao ainda aberta: encerrada_em NULL.
+    _criar_sessao(turma_b, encerrada_em=None)
+
+    panorama = consultas.montar_panorama_coordenacao()
+
+    assert panorama["totais"] == {
+        "turmas": 2,
+        "alunos": 1,
+        "materias": 1,
+        "aulas_na_grade": 2,
+        "sessoes_monitoradas": 2,
+        "sessoes_em_aberto": 1,
+    }
+
+
+# --- pendencias do panorama --------------------------------------------------
+#
+# Pendencia e' sempre "falta CONFIGURAR isto", nunca "esta turma vai mal".
+# A diferenca importa: a primeira e' um fato sobre o sistema, a segunda seria
+# um juizo sobre o professor daquela turma — que o CLAUDE.md proibe.
+
+def _tipos(panorama):
+    return [p["tipo"] for p in panorama["pendencias"]]
+
+
+def test_pendencia_turma_sem_aluno(banco_temporario):
+    turma_id = _criar_turma(nome="21TC")
+
+    panorama = consultas.montar_panorama_coordenacao()
+
+    pendencia = next(p for p in panorama["pendencias"] if p["tipo"] == "turma_sem_aluno")
+    assert pendencia["turma_id"] == turma_id
+    assert pendencia["turma_nome"] == "21TC"
+
+
+def test_pendencia_turma_sem_grade(banco_temporario):
+    """Turma sem aula cadastrada: a camera nunca vai saber que turma e' aquela."""
+    turma_id = _criar_turma(nome="21TC")
+
+    panorama = consultas.montar_panorama_coordenacao()
+
+    pendencia = next(p for p in panorama["pendencias"] if p["tipo"] == "turma_sem_grade")
+    assert pendencia["turma_id"] == turma_id
+
+
+def test_turma_completa_nao_gera_pendencia(banco_temporario):
+    turma_id = _criar_turma()
+    _criar_aula(turma_id, materia_id=_criar_materia("Biologia"))
+    _criar_aluno("1", "Ana", turma_id)
+    with banco.get_connection() as conn:
+        conn.execute(
+            "INSERT INTO faces_cadastradas (aluno_ra, embedding) VALUES (?, ?)", ("1", b"x")
+        )
+
+    panorama = consultas.montar_panorama_coordenacao()
+
+    assert panorama["pendencias"] == []
+
+
+def test_pendencia_aulas_sem_materia_conta_e_nao_lista_turma(banco_temporario):
+    """Aula sem materia e' pendencia AGREGADA: um contador, nao uma lista de turmas.
+
+    Listar por turma aqui viraria "estas turmas estao mal configuradas", que e'
+    a leitura que queremos evitar. O numero total responde "falta vincular
+    materia" sem apontar ninguem.
+    """
+    turma_id = _criar_turma()
+    _criar_aluno("1", "Ana", turma_id)
+    _criar_aula(turma_id, dia_semana=1, materia_id=None)
+    _criar_aula(turma_id, dia_semana=2, materia_id=None)
+
+    panorama = consultas.montar_panorama_coordenacao()
+
+    pendencia = next(p for p in panorama["pendencias"] if p["tipo"] == "aulas_sem_materia")
+    assert pendencia["total"] == 2
+    assert "turma_id" not in pendencia
+
+
+def test_pendencia_alunos_sem_reconhecimento_e_agregada(banco_temporario):
+    """Contador, nunca a lista de quem falta.
+
+    Nomear os alunos aqui seria expor individuo numa tela de gestao — e a
+    coordenacao nao precisa saber QUEM: precisa saber que faltam N cadastros.
+    """
+    turma_id = _criar_turma()
+    _criar_aula(turma_id)
+    _criar_aluno("1", "Ana", turma_id)
+    _criar_aluno("2", "Bruno", turma_id)
+    with banco.get_connection() as conn:
+        conn.execute(
+            "INSERT INTO faces_cadastradas (aluno_ra, embedding) VALUES (?, ?)", ("1", b"x")
+        )
+
+    panorama = consultas.montar_panorama_coordenacao()
+
+    pendencia = next(
+        p for p in panorama["pendencias"] if p["tipo"] == "alunos_sem_reconhecimento"
+    )
+    assert pendencia["total"] == 1
+    texto = json.dumps(pendencia, ensure_ascii=False)
+    assert "Bruno" not in texto and "2" not in texto.replace('"total": 1', "")
+
+
+def test_pendencia_sessao_em_aberto(banco_temporario):
+    """Camera ligada e nunca encerrada — o unico alerta OPERACIONAL da tela."""
+    turma_id = _criar_turma(nome="12A")
+    _criar_aula(turma_id)
+    _criar_aluno("1", "Ana", turma_id)
+    with banco.get_connection() as conn:
+        conn.execute(
+            "INSERT INTO faces_cadastradas (aluno_ra, embedding) VALUES (?, ?)", ("1", b"x")
+        )
+    _criar_sessao(turma_id, encerrada_em=None)
+
+    panorama = consultas.montar_panorama_coordenacao()
+
+    pendencia = next(p for p in panorama["pendencias"] if p["tipo"] == "sessoes_em_aberto")
+    assert pendencia["total"] == 1
+
+
+def test_pendencias_nao_mencionam_frequencia_nem_desempenho(banco_temporario):
+    """A trava central desta tela.
+
+    Frequencia BAIXA nunca pode virar pendencia: seria "esta turma vai mal",
+    ou seja, um juizo sobre o professor. Aqui a turma tem 0% de presenca e
+    mesmo assim NAO aparece nenhuma pendencia sobre isso — as unicas pendencias
+    possiveis sao de cadastro/operacao.
+    """
+    turma_id = _criar_turma()
+    _criar_aula(turma_id, materia_id=_criar_materia("Biologia"))
+    _criar_aluno("1", "Ana", turma_id)
+    with banco.get_connection() as conn:
+        conn.execute(
+            "INSERT INTO faces_cadastradas (aluno_ra, embedding) VALUES (?, ?)", ("1", b"x")
+        )
+    sessao_id = _criar_sessao(turma_id)
+    _marcar_chamada(sessao_id, "1", presente=0)  # 0% de presenca
+
+    panorama = consultas.montar_panorama_coordenacao()
+
+    assert panorama["turmas"][0]["frequencia_media_pct"] == 0.0
+    assert panorama["pendencias"] == []
+
+
+# --- confiabilidade da leitura -----------------------------------------------
+
+def test_relatorio_expoe_cobertura_e_leitura_incerta(banco_temporario):
+    """O professor precisa saber o quanto do numero e' medicao de verdade.
+
+    Duas coisas diferentes limitam a leitura, e a tela mostra as duas:
+      - leitura vazia ({}) = ninguem detectado -> reduz a COBERTURA
+      - rotulo "indeterminado" = viu alguem, nao soube classificar -> incerteza
+
+    Sem isso, 45% de engajamento medido em 20% da aula parece igual a 45%
+    medido na aula inteira.
+    """
+    turma_id = _criar_turma()
+    sessao_id = _criar_sessao(turma_id)
+    # 3 leituras com gente, 1 sem ninguem -> cobertura 75%
+    _gravar_engajamento("sala_32A", "2026-07-10 08:00:10", {"atento": 0.6, "indeterminado": 0.4})
+    _gravar_engajamento("sala_32A", "2026-07-10 08:00:40", {"atento": 0.5, "indeterminado": 0.5})
+    _gravar_engajamento("sala_32A", "2026-07-10 08:01:10", {"atento": 0.7, "desatento": 0.3})
+    _gravar_engajamento("sala_32A", "2026-07-10 08:01:40", {})
+
+    relatorio = consultas.montar_relatorio_da_sessao(sessao_id)
+
+    # engajamento = media de atento SO' entre as leituras com gente:
+    # (0.6 + 0.5 + 0.7) / 3 = 0.6 -> 60
+    assert relatorio["engajamento_medio_pct"] == 60
+    # 3 de 4 leituras tinham alguem na sala
+    assert relatorio["leitura"]["cobertura_pct"] == 75
+    # indeterminado medio entre as leituras com gente: (0.4+0.5+0.0)/3 = 0.3 -> 30
+    assert relatorio["leitura"]["incerteza_pct"] == 30
+    assert relatorio["leitura"]["leituras_uteis"] == 3
+    assert relatorio["leitura"]["leituras_totais"] == 4
+
+
+def test_relatorio_sem_leitura_nenhuma_nao_afirma_cobertura(banco_temporario):
+    """Sessao sem nenhuma leitura: cobertura e' desconhecida, nao 0%."""
+    turma_id = _criar_turma()
+    sessao_id = _criar_sessao(turma_id)
+
+    relatorio = consultas.montar_relatorio_da_sessao(sessao_id)
+
+    assert relatorio["engajamento_medio_pct"] is None
+    assert relatorio["leitura"]["cobertura_pct"] is None
+    assert relatorio["leitura"]["incerteza_pct"] is None
+    assert relatorio["leitura"]["leituras_totais"] == 0

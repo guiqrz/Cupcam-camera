@@ -428,3 +428,118 @@ def test_banco_novo_ja_nasce_com_o_unique(monkeypatch, tmp_path):
         conn.execute("INSERT INTO turmas (nome, sala_id) VALUES ('8A', 'sala-1')")
         with pytest.raises(sqlite3.IntegrityError):
             conn.execute("INSERT INTO turmas (nome, sala_id) VALUES ('8A', 'sala-2')")
+
+
+# --- Banco antigo SEM inicializar_banco() previo -----------------------------
+#
+# Estes testes nao usam a fixture banco_temporario de proposito. A fixture chama
+# inicializar_banco() ela mesma, e e' exatamente isso que escondeu o defeito
+# abaixo: a suite inteira passava verde (1241 testes) enquanto a API real
+# devolvia 500 no primeiro GET /lembretes, com "no such table: lembretes".
+#
+# Causa: a API NAO roda migracao ao subir. Quem migra sao as funcoes de gestao,
+# que chamam inicializar_banco() antes de tocar o banco — turmas, aulas, alunos e
+# materias sempre fizeram isso; lembretes.py e planos.py nasceram sem, em
+# 13/08/2026. Testar contra um banco JA migrado nunca pegaria isso.
+
+
+def _banco_sem_as_tabelas_novas(tmp_path, monkeypatch):
+    """Banco com o schema de ANTES de plano/anexo/lembretes existirem.
+
+    Nao chama inicializar_banco(): o ponto do teste e' que a propria funcao de
+    gestao tem que migrar o banco quando for usada.
+    """
+    caminho = tmp_path / "cupcam_antigo.db"
+    conn = sqlite3.connect(caminho)
+    conn.executescript(
+        """
+        CREATE TABLE turmas (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            nome TEXT NOT NULL,
+            sala_id TEXT NOT NULL
+        );
+        CREATE TABLE materias (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            nome TEXT NOT NULL,
+            cor TEXT
+        );
+        CREATE TABLE aulas (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            turma_id INTEGER NOT NULL REFERENCES turmas(id),
+            dia_semana INTEGER NOT NULL,
+            hora_inicio TEXT NOT NULL,
+            hora_fim TEXT NOT NULL,
+            materia_id INTEGER REFERENCES materias(id)
+        );
+        """
+    )
+    conn.execute("INSERT INTO turmas (id, nome, sala_id) VALUES (1, '32TB', 'sala_32A')")
+    conn.execute(
+        "INSERT INTO aulas (id, turma_id, dia_semana, hora_inicio, hora_fim) "
+        "VALUES (1, 1, 3, '09:00', '09:45')"
+    )
+    conn.commit()
+    conn.close()
+
+    monkeypatch.setattr(banco, "DB_PATH", str(caminho))
+    return caminho
+
+
+def test_listar_lembretes_migra_banco_antigo(tmp_path, monkeypatch):
+    """A leitura tambem precisa migrar — e' a PRIMEIRA coisa que a tela chama.
+
+    Sem inicializar_banco() em listar(), este teste morre com
+    sqlite3.OperationalError: no such table: lembretes — o 500 real de 13/08.
+    """
+    from cupcam.gestao import lembretes
+
+    _banco_sem_as_tabelas_novas(tmp_path, monkeypatch)
+
+    assert lembretes.listar() == []
+
+
+def test_criar_lembrete_migra_banco_antigo(tmp_path, monkeypatch):
+    from cupcam.gestao import lembretes
+
+    _banco_sem_as_tabelas_novas(tmp_path, monkeypatch)
+
+    lembrete_id = lembretes.criar("Levar as provas", data="2026-08-20")
+
+    assert lembrete_id is not None
+    assert lembretes.listar()[0]["texto"] == "Levar as provas"
+
+
+def test_definir_plano_migra_banco_antigo(tmp_path, monkeypatch):
+    """A coluna `plano` nao existe no banco antigo: sem migracao, o UPDATE
+    quebraria com "no such column: plano"."""
+    from cupcam.gestao import planos
+
+    _banco_sem_as_tabelas_novas(tmp_path, monkeypatch)
+
+    planos.definir_plano(1, "Comecar pelo experimento")
+
+    with banco.get_connection() as conn:
+        linha = conn.execute("SELECT plano FROM aulas WHERE id = 1").fetchone()
+    assert linha["plano"] == "Comecar pelo experimento"
+
+
+def test_salvar_anexo_migra_banco_antigo(tmp_path, monkeypatch):
+    """A tabela aula_anexos inteira nao existe no banco antigo."""
+    from cupcam.gestao import planos
+
+    _banco_sem_as_tabelas_novas(tmp_path, monkeypatch)
+
+    planos.salvar_anexo(1, "ciclo-agua.pdf", "application/pdf", b"conteudo do pdf")
+
+    anexo = planos.buscar_anexo(1)
+    assert anexo["nome"] == "ciclo-agua.pdf"
+    assert anexo["tamanho"] == len(b"conteudo do pdf")
+
+
+def test_buscar_anexo_em_banco_antigo_devolve_none(tmp_path, monkeypatch):
+    """Leitura em banco sem a tabela nao pode explodir: e' "nao ha anexo", nao erro."""
+    from cupcam.gestao import planos
+
+    _banco_sem_as_tabelas_novas(tmp_path, monkeypatch)
+
+    assert planos.buscar_anexo(1) is None

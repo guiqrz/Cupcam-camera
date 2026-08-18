@@ -384,3 +384,50 @@ def test_nenhum_insight_coletivo_carrega_ra(banco_temporario, monkeypatch):
     texto_presenca = json.dumps(gravados["presenca_padrao"], ensure_ascii=False)
     for ra in ras:
         assert ra in texto_presenca
+
+
+# --- leituras vazias nao entram no divisor -----------------------------------
+
+def test_resumo_ignora_leituras_sem_ninguem_detectado(banco_temporario):
+    """Leitura vazia ({}) e' sala sem ninguem, nao turma desatenta.
+
+    O agregador grava {} quando nenhuma pose foi detectada na janela inteira
+    (analytics/aggregator.py:_calcular_percentuais com total_amostras == 0).
+    Essas leituras nao podem entrar no divisor da media: contribuiriam 0.0 no
+    numerador e 1 no denominador, derrubando o engajamento como se a turma
+    estivesse desatenta. No banco real eram 43,9% das leituras.
+    """
+    turma_id = _criar_turma()
+    sessao_id = _criar_sessao(turma_id, _minuto("08", 0), _minuto("09", 0))
+
+    # 2 leituras com gente (atento 0.8 e 0.6) e 2 sem ninguem.
+    _inserir_leitura("sala_32A", _minuto("08", 0), {"atento": 0.8, "desatento": 0.2})
+    _inserir_leitura("sala_32A", _minuto("08", 1), {}, media_pessoas=0.0)
+    _inserir_leitura("sala_32A", _minuto("08", 2), {"atento": 0.6, "desatento": 0.4})
+    _inserir_leitura("sala_32A", _minuto("08", 3), {}, media_pessoas=0.0)
+
+    insights.gerar_insights_da_sessao(sessao_id)
+    resumo = _ler_insights(sessao_id)["resumo_sessao"]
+
+    # media sobre as 2 leituras COM gente: (0.8 + 0.6) / 2 = 0.7
+    # (com o divisor errado daria (0.8 + 0.6) / 4 = 0.35)
+    assert resumo["percentuais_medios"]["atento"] == pytest.approx(0.7)
+    assert resumo["desatencao_media"] == pytest.approx(0.3)
+    # total_leituras passa a contar so' as que tinham gente
+    assert resumo["total_leituras"] == 2
+
+
+def test_resumo_sem_nenhuma_leitura_com_gente_nao_divide_por_zero(banco_temporario):
+    """Aula inteira com a sala vazia: nao ha' engajamento a reportar."""
+    turma_id = _criar_turma()
+    sessao_id = _criar_sessao(turma_id, _minuto("08", 0), _minuto("09", 0))
+
+    _inserir_leitura("sala_32A", _minuto("08", 0), {}, media_pessoas=0.0)
+    _inserir_leitura("sala_32A", _minuto("08", 1), {}, media_pessoas=0.0)
+
+    insights.gerar_insights_da_sessao(sessao_id)
+    insights_gerados = _ler_insights(sessao_id)
+
+    # Sem leitura util, resumo_sessao nao e' gravado — o site mostra "sem dados"
+    # em vez de "0% de engajamento", que seria uma afirmacao falsa sobre a turma.
+    assert "resumo_sessao" not in insights_gerados

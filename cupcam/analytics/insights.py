@@ -156,6 +156,26 @@ def _percentuais_da_leitura(leitura):
     return json.loads(leitura["percentuais_json"])
 
 
+def _leituras_com_gente(leituras):
+    """Filtra as leituras em que alguem foi detectado na sala.
+
+    O agregador grava percentuais {} quando a janela inteira nao teve nenhuma
+    pose (ver analytics/aggregator.py:_calcular_percentuais, total_amostras
+    == 0) — sala vazia, camera tampada, turma que ainda nao chegou. Essas
+    leituras NAO podem entrar no divisor das medias: contribuem 0.0 no
+    numerador e 1 no denominador, derrubando o engajamento como se a turma
+    estivesse desatenta.
+
+    Nao e' um filtro cosmetico: no banco real eram 43,9% das leituras, e por
+    causa delas o engajamento medio saia 25,7% quando a media real entre quem
+    estava na sala era 45,8%.
+
+    Leitura com gente sempre soma 1.0 entre as classes, entao depois deste
+    filtro as medias sao percentuais honestos do periodo observado.
+    """
+    return [leitura for leitura in leituras if _percentuais_da_leitura(leitura)]
+
+
 # --- Busca de dados no banco -------------------------------------------------
 # get_connection() le banco.DB_PATH no momento da chamada, entao o monkeypatch de
 # DB_PATH nos testes (fixture banco_temporario) funciona sem esforco aqui.
@@ -230,6 +250,10 @@ def _gerar_resumo_sessao(sessao, leituras):
       - total_leituras: quantas leituras de engajamento entraram na conta
     """
     iniciada_em = sessao["iniciada_em"]
+
+    # Defensivo: quem chama ja' filtra, mas a funcao nao pode depender disso —
+    # leitura vazia no divisor e' o bug que subestimava o engajamento.
+    leituras = _leituras_com_gente(leituras)
     total = len(leituras)
 
     # Soma por classe pra tirar a media de cada uma no fim.
@@ -463,9 +487,13 @@ def gerar_insights_da_sessao(sessao_id):
     _gravar("presenca_padrao", _gerar_presenca_padrao(sessao))
 
     # Sem leitura de engajamento nao ha o que dizer sobre comportamento coletivo.
-    if leituras:
-        resumo = _gerar_resumo_sessao(sessao, leituras)
-        queda = _gerar_queda_atencao(sessao, leituras)
+    # So' contam as leituras em que alguem foi detectado: uma aula inteira de
+    # sala vazia nao vira "0% de engajamento" (afirmacao falsa sobre a turma),
+    # vira ausencia de resumo — e o site mostra "sem dados".
+    leituras_uteis = _leituras_com_gente(leituras)
+    if leituras_uteis:
+        resumo = _gerar_resumo_sessao(sessao, leituras_uteis)
+        queda = _gerar_queda_atencao(sessao, leituras_uteis)
         _gravar("resumo_sessao", resumo)
         _gravar("queda_atencao", queda)
         _gravar("recomendacao", _gerar_recomendacao(resumo, queda))
