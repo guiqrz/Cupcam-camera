@@ -2701,6 +2701,131 @@ def test_continuidade_exige_chave_de_api(cliente):
     assert resposta.status_code == 401
 
 
+# --- Cache do paragrafo de continuidade --------------------------------------
+#
+# A rota foi MEDIDA em 1625 ms, dos quais 9,4 ms sao banco: o Gemini era 99,4%
+# do tempo, pago a cada abertura da tela. Estes testes contam CHAMADAS ao
+# modelo, e nao tempo. Cronometro em teste da flaky; a pergunta real e' "o
+# modelo foi chamado de novo?", e a contagem responde isso sem ambiguidade.
+
+
+@pytest.fixture
+def ia_contada(monkeypatch):
+    """Duble que conta quantas vezes o modelo foi chamado de verdade."""
+    chamadas = {"n": 0}
+
+    def instalar(paragrafo="Você parou na anáfase.", modelo="gemini-teste"):
+        def gerar(conteudos, turma=None, materia=None, enviar=None):
+            chamadas["n"] += 1
+            return {"paragrafo": paragrafo, "modelo": modelo,
+                    "aulas_consideradas": len(conteudos)}
+        monkeypatch.setattr(api.ia_continuidade, "gerar_continuidade", gerar)
+        return chamadas
+
+    return instalar
+
+
+def test_continuidade_so_chama_o_modelo_uma_vez_para_o_mesmo_material(
+    cliente, ia_contada
+):
+    """O ganho da otimizacao: a segunda visita nao paga a chamada de 1,6 s."""
+    chamadas = ia_contada()
+    turma_id = _criar_turma()
+    sessao_id = _criar_sessao(turma_id)
+    _conteudo_da_sessao(sessao_id)
+
+    primeira = cliente.get(f"/turmas/{turma_id}/continuidade", headers=HEADERS)
+    segunda = cliente.get(f"/turmas/{turma_id}/continuidade", headers=HEADERS)
+    terceira = cliente.get(f"/turmas/{turma_id}/continuidade", headers=HEADERS)
+
+    assert chamadas["n"] == 1, "o modelo foi chamado de novo com o mesmo material"
+    # O cache serve o MESMO texto, e nao um vazio: servir None rapido seria
+    # pior que servir o paragrafo devagar.
+    for resposta in (primeira, segunda, terceira):
+        assert resposta.status_code == 200
+        assert resposta.json()["paragrafo"] == "Você parou na anáfase."
+        assert resposta.json()["modelo"] == "gemini-teste"
+
+
+def test_continuidade_regera_quando_entra_aula_nova(cliente, ia_contada):
+    """A invalidacao por conteudo: material novo tem que render texto novo.
+
+    E' o teste que separa este cache de um cache por tempo — com TTL, a aula
+    nova ficaria invisivel ate' o relogio virar.
+    """
+    chamadas = ia_contada()
+    turma_id = _criar_turma()
+    primeira_sessao = _criar_sessao(turma_id)
+    _conteudo_da_sessao(primeira_sessao)
+
+    cliente.get(f"/turmas/{turma_id}/continuidade", headers=HEADERS)
+    assert chamadas["n"] == 1
+
+    segunda_sessao = _criar_sessao(turma_id)
+    _conteudo_da_sessao(segunda_sessao, ate_onde="Agora parou na telófase.")
+
+    resposta = cliente.get(f"/turmas/{turma_id}/continuidade", headers=HEADERS)
+
+    assert chamadas["n"] == 2, "aula nova nao invalidou o cache"
+    assert resposta.status_code == 200
+    assert resposta.json()["ultima_aula"]["ate_onde"] == "Agora parou na telófase."
+
+
+def test_continuidade_nao_guarda_o_cache_de_uma_turma_para_outra(
+    cliente, ia_contada
+):
+    """Cache por turma. Vazar o paragrafo de uma turma pra outra mostraria ao
+    professor o conteudo da turma errada — pior que a lentidao que o cache
+    resolve."""
+    chamadas = ia_contada()
+    turma_a = _criar_turma(nome="8A")
+    turma_b = _criar_turma(nome="9B")
+    _conteudo_da_sessao(_criar_sessao(turma_a))
+    _conteudo_da_sessao(_criar_sessao(turma_b))
+
+    cliente.get(f"/turmas/{turma_a}/continuidade", headers=HEADERS)
+    cliente.get(f"/turmas/{turma_b}/continuidade", headers=HEADERS)
+
+    assert chamadas["n"] == 2, "a turma B reusou o cache da turma A"
+
+
+def test_continuidade_nao_guarda_cache_quando_a_ia_falha(cliente, ia_falsa):
+    """Erro nao vira cache: uma queda de rede de um minuto nao pode congelar a
+    tela em 'sem paragrafo' ate' o professor registrar uma aula nova."""
+    ia_falsa(erro="falha ao resumir onde a turma parou: sem rede")
+    turma_id = _criar_turma()
+    _conteudo_da_sessao(_criar_sessao(turma_id))
+
+    primeira = cliente.get(f"/turmas/{turma_id}/continuidade", headers=HEADERS)
+    assert primeira.json()["paragrafo"] is None
+
+    # A rede volta.
+    ia_falsa(paragrafo="Você parou na anáfase.")
+    segunda = cliente.get(f"/turmas/{turma_id}/continuidade", headers=HEADERS)
+
+    assert segunda.json()["paragrafo"] == "Você parou na anáfase."
+    assert segunda.json()["erro_ia"] is None
+
+
+def test_continuidade_regera_quando_o_professor_troca_de_modelo(
+    cliente, ia_contada, monkeypatch
+):
+    """Modelo diferente le o mesmo material e escreve outro paragrafo — e a tela
+    mostra qual modelo escreveu. Servir o texto do modelo antigo mentiria."""
+    chamadas = ia_contada()
+    turma_id = _criar_turma()
+    _conteudo_da_sessao(_criar_sessao(turma_id))
+
+    monkeypatch.setattr(api.ia_preferencias, "ler_modelo", lambda: "modelo-antigo")
+    cliente.get(f"/turmas/{turma_id}/continuidade", headers=HEADERS)
+    assert chamadas["n"] == 1
+
+    monkeypatch.setattr(api.ia_preferencias, "ler_modelo", lambda: "modelo-novo")
+    cliente.get(f"/turmas/{turma_id}/continuidade", headers=HEADERS)
+
+    assert chamadas["n"] == 2, "trocar de modelo nao invalidou o cache"
+
+
 # --- GET /sessoes/{id}/diario (feature I) ------------------------------------
 
 def test_diario_de_sessao_inexistente_da_404(cliente):

@@ -565,12 +565,36 @@ def continuidade_da_turma(turma_id: int):
     resultado["modelo"] = None
     resultado["erro_ia"] = None
 
+    # CACHE. A rota inteira foi medida em 1625 ms e a parte de banco custa 9,4:
+    # o Gemini era 99,4% do tempo, pago a cada abertura da tela. Como a pagina
+    # busca tudo em paralelo, ela toda esperava por esta chamada.
+    #
+    # A chave e' o conteudo que vira prompt, entao o paragrafo so' e' refeito
+    # quando o material muda de verdade — nao a cada N minutos.
+    aulas_do_prompt = ia_continuidade.aulas_uteis(resultado["aulas"])
+    chave = ia_continuidade.chave_da_continuidade(
+        aulas_do_prompt,
+        turma=resultado["turma"]["nome"],
+        modelo=ia_preferencias.ler_modelo(),
+    )
+
+    em_cache = banco.ler_continuidade_em_cache(turma_id, chave)
+    if em_cache is not None:
+        resultado["paragrafo"] = em_cache["paragrafo"]
+        resultado["modelo"] = em_cache["modelo"]
+        return resultado
+
     try:
         costurado = ia_continuidade.gerar_continuidade(
             resultado["aulas"], turma=resultado["turma"]["nome"]
         )
         resultado["paragrafo"] = costurado["paragrafo"]
         resultado["modelo"] = costurado["modelo"]
+        # So' o sucesso e' gravado. Erro em cache viraria uma falha temporaria
+        # de rede congelada na tela ate' o professor registrar uma aula nova.
+        banco.gravar_continuidade_em_cache(
+            turma_id, costurado["paragrafo"], costurado["modelo"], chave
+        )
     except ia_continuidade.ErroDeContinuidade as erro:
         resultado["erro_ia"] = str(erro)
 

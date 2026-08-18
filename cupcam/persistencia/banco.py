@@ -315,6 +315,51 @@ CREATE TABLE IF NOT EXISTS lembretes (
     feito     INTEGER NOT NULL DEFAULT 0,
     criado_em TEXT NOT NULL
 );
+
+-- Toda leitura de engajamento filtra por sala e faixa de tempo (ver
+-- listar_engajamento_do_periodo e a reconciliacao de sessoes orfas), entao o
+-- indice segue exatamente esse par.
+--
+-- HONESTIDADE SOBRE O GANHO: medido em 18/08/2026 com as 2651 linhas reais, o
+-- ganho e' de 0,3 ms — o plano melhora de verdade (SCAN vira SEARCH e some o
+-- "USE TEMP B-TREE FOR ORDER BY"), mas full scan em 2651 linhas ja' custava
+-- 2 ms. Isto NAO e' a otimizacao que deixa o app rapido; e' preparo pra unica
+-- tabela do banco que cresce sem teto: uma leitura por frame, aula apos aula.
+CREATE INDEX IF NOT EXISTS idx_engajamento_sala_tempo
+    ON engajamento (sala_id, registrado_em);
+
+-- Cache do paragrafo "onde parei nesta turma" que o Gemini escreve.
+--
+-- POR QUE EXISTE: a rota /turmas/{id}/continuidade foi MEDIDA em 1625 ms, e a
+-- parte de banco dela custa 9,4 ms. Os outros 99,4% sao a chamada ao Gemini,
+-- que acontecia a CADA abertura da tela. Como a tela busca tudo em paralelo,
+-- ela inteira ficava refem dessa chamada.
+--
+-- A INVALIDACAO E' POR CONTEUDO, NAO POR TEMPO. `chave_conteudo` e' o hash das
+-- aulas que entraram no prompt: mudou o material, muda o hash, e o paragrafo e'
+-- regerado. Cache por relogio (um TTL de 1h) erraria nos dois sentidos —
+-- mostraria texto velho depois de uma aula nova, e pagaria chamada repetida
+-- quando nada mudou. Aqui o texto so' e' refeito quando o material muda mesmo.
+--
+-- `modelo` fica junto porque a tela mostra qual modelo escreveu, e porque
+-- trocar de modelo nas Configuracoes deve invalidar o texto: ele entra na
+-- chave (ver _chave_da_continuidade em cupcam/ia/continuidade.py).
+--
+-- Uma linha por turma: PRIMARY KEY na propria turma_id, sem id autoincrement.
+-- Nao ha historico a guardar — o paragrafo antigo nao serve pra nada depois de
+-- o material mudar.
+--
+-- Sem `expira_em`, ao contrario de `lousas` e `transcricoes`: os 60 dias de la'
+-- protegem dado captado por sensor (rosto, fala crua). Isto e' texto derivado
+-- de conteudo pedagogico que o proprio professor registrou, e some sozinho
+-- quando o material muda.
+CREATE TABLE IF NOT EXISTS continuidade_cache (
+    turma_id       INTEGER PRIMARY KEY REFERENCES turmas(id) ON DELETE CASCADE,
+    paragrafo      TEXT NOT NULL,
+    modelo         TEXT,
+    chave_conteudo TEXT NOT NULL,
+    gerado_em      TEXT NOT NULL
+);
 """
 
 
@@ -1622,3 +1667,58 @@ def listar_sessoes_da_turma_com_conteudo(turma_id, limite=20):
         ).fetchall()
 
     return [_linha_de_conteudo(linha) for linha in linhas]
+
+
+def ler_continuidade_em_cache(turma_id, chave_conteudo):
+    """Paragrafo de continuidade ja gerado pra esta turma, se ainda vale.
+
+    Devolve {"paragrafo", "modelo", "gerado_em"} quando o cache existe E a
+    chave bate; None quando nao ha linha ou quando o material mudou desde a
+    geracao. None significa "chame o modelo", e e' a resposta certa nos dois
+    casos.
+
+    A comparacao da chave acontece no WHERE, e nao em Python depois do SELECT,
+    porque a unica pergunta que interessa e' "existe cache VALIDO?" — trazer a
+    linha velha pra descobrir que ela nao serve so' gastaria uma volta a mais.
+    """
+    with get_connection() as conn:
+        linha = conn.execute(
+            "SELECT paragrafo, modelo, gerado_em FROM continuidade_cache "
+            "WHERE turma_id = ? AND chave_conteudo = ?",
+            (turma_id, chave_conteudo),
+        ).fetchone()
+
+    if linha is None:
+        return None
+
+    return {
+        "paragrafo": linha["paragrafo"],
+        "modelo": linha["modelo"],
+        "gerado_em": linha["gerado_em"],
+    }
+
+
+def gravar_continuidade_em_cache(turma_id, paragrafo, modelo, chave_conteudo):
+    """Guarda o paragrafo recem-gerado. Uma linha por turma, sempre.
+
+    UPSERT em vez de DELETE+INSERT: a linha antiga da turma nao tem valor
+    nenhum depois que o material mudou, e o upsert resolve numa ida so' sem
+    janela em que a turma fica sem cache.
+
+    gerado_em usa datetime('now', 'localtime') como todas as outras funcoes de
+    escrita deste modulo.
+    """
+    with get_connection() as conn:
+        conn.execute(
+            """
+            INSERT INTO continuidade_cache
+                (turma_id, paragrafo, modelo, chave_conteudo, gerado_em)
+            VALUES (?, ?, ?, ?, datetime('now', 'localtime'))
+            ON CONFLICT(turma_id) DO UPDATE SET
+                paragrafo      = excluded.paragrafo,
+                modelo         = excluded.modelo,
+                chave_conteudo = excluded.chave_conteudo,
+                gerado_em      = excluded.gerado_em
+            """,
+            (turma_id, paragrafo, modelo, chave_conteudo),
+        )
