@@ -127,9 +127,57 @@ INTERVALO_VERIFICACAO_ENTRADA_SEGUNDOS = 10
 # Chave exigida em toda requisicao (header X-API-Key). O tunel (cloudflared)
 # expoe a API na internet publica, e ela serve nome + RA de alunos — sem chave,
 # qualquer pessoa com a URL leria dado pessoal. O valor real NUNCA vai pro git:
-# no dia da apresentacao, definir a variavel de ambiente CUPCAM_API_KEY com um
-# valor secreto; o default abaixo so' serve pra desenvolvimento local.
-API_KEY = os.environ.get("CUPCAM_API_KEY", "cupcam-dev-trocar-no-dia")
+# definir a variavel de ambiente CUPCAM_API_KEY com um valor secreto.
+CHAVE_DE_DESENVOLVIMENTO = "cupcam-dev-trocar-no-dia"
+API_KEY = os.environ.get("CUPCAM_API_KEY", CHAVE_DE_DESENVOLVIMENTO)
+
+# A API so' pode subir exposta com uma chave de verdade.
+#
+# O default acima esta neste arquivo, que esta no Git: quem clonar o repo sabe
+# a senha. Isso e' inofensivo enquanto a API escuta em 127.0.0.1 e util pra nao
+# exigir configuracao pra rodar local — mas vira uma API publica com senha
+# conhecida no instante em que o tunel abre.
+#
+# A protecao e' recusar SUBIR, e nao apenas avisar: um log de aviso rola pra
+# cima no terminal e some, e o sintoma (API no ar, respondendo bem) nao se
+# parece em nada com um problema. Melhor falhar barulhento na largada.
+#
+# CUPCAM_PERMITIR_CHAVE_PADRAO=1 e' a saida deliberada, pra quem precisa expor
+# um ambiente de teste de proposito. Exige uma escolha explicita.
+#
+# POR QUE UMA VARIAVEL E NAO DETECCAO AUTOMATICA: o tunel e' um processo
+# SEPARADO (`cloudflared tunnel --url http://localhost:8000`). O uvicorn segue
+# escutando em localhost e nao tem como saber que ha um tunel publicando ele —
+# olhar o host de escuta acusaria "local" justamente no cenario perigoso.
+# Quem abre o tunel e' quem sabe, e declara com CUPCAM_EXPOSTA=1.
+EXPOSTA_NA_INTERNET = os.environ.get("CUPCAM_EXPOSTA", "").strip() == "1"
+
+
+def exigir_chave_de_producao(exposta_na_internet=None):
+    """Levanta RuntimeError se a API vai ser exposta com a chave de exemplo.
+
+    Sem argumento, le CUPCAM_EXPOSTA do ambiente. O parametro existe pro teste
+    exercitar os dois caminhos sem mexer em variavel de ambiente.
+    """
+    if exposta_na_internet is None:
+        exposta_na_internet = EXPOSTA_NA_INTERNET
+    if not exposta_na_internet:
+        return
+    if API_KEY != CHAVE_DE_DESENVOLVIMENTO:
+        return
+    if os.environ.get("CUPCAM_PERMITIR_CHAVE_PADRAO", "").strip() == "1":
+        return
+
+    raise RuntimeError(
+        "A API esta subindo exposta na rede com a CHAVE DE DESENVOLVIMENTO, que "
+        "esta publicada no repositorio. Ela serve nome e RA de alunos.\n\n"
+        "Defina uma chave secreta antes de expor:\n"
+        "  PowerShell:  $env:CUPCAM_API_KEY = \"<chave-secreta>\"\n"
+        "  E a MESMA chave no site (variavel CUPCAM_API_KEY na Vercel).\n\n"
+        "Pra gerar uma: python -c \"import secrets; print(secrets.token_urlsafe(32))\"\n\n"
+        "Se a exposicao e' deliberada (ambiente de teste), defina "
+        "CUPCAM_PERMITIR_CHAVE_PADRAO=1."
+    )
 
 # Faixas de cor dos cards de aula no site (engajamento_pct em 0-100).
 # Valores iniciais razoaveis — ajustar quando houver dados reais de sala.

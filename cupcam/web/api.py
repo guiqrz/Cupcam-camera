@@ -18,7 +18,9 @@ config.API_KEY (definir CUPCAM_API_KEY no ambiente no dia — ver config.py).
 Rodar localmente:  py -m uvicorn cupcam.web.api:app --port 8000
 """
 
+import contextlib
 import datetime
+import os
 import re
 import secrets
 import sqlite3
@@ -42,6 +44,7 @@ from starlette.formparsers import MultiPartParser
 from cupcam import modos
 from cupcam.audio.comando_audio import escrever_comando_audio, ler_comando_audio
 from cupcam.audio.gravacao import apagar_wavs_da_sessao, listar_wavs_da_sessao
+from cupcam import config
 from cupcam.config import API_KEY, AUDIO_DIR, COMANDO_AUDIO_PATH
 from cupcam.exportacao import gerar_pdf, gerar_pdf_slides, gerar_pptx
 from cupcam.ia import anexos_pendentes
@@ -257,23 +260,63 @@ def exigir_chave(x_api_key: str = Header(default="")):
         raise HTTPException(status_code=401, detail="chave de API ausente ou invalida")
 
 
+@contextlib.asynccontextmanager
+async def ciclo_de_vida(_app: FastAPI):
+    """Recusa subir exposto na internet com a chave publicada no repositorio.
+
+    Na subida, e nao no import: o erro aparece no terminal de quem sobe a API,
+    no momento em que ele sobe. O import do modulo continua livre pro teste e
+    pra qualquer ferramenta que so' queira ler as rotas.
+
+    `lifespan` e nao `@app.on_event("startup")`: o segundo esta deprecado no
+    FastAPI 0.139 e emite DeprecationWarning.
+    """
+    config.exigir_chave_de_producao()
+    yield
+
+
 app = FastAPI(
     title="CUPCAM API",
     description="Leitura dos dados do CUPCAM pro site (chamada, engajamento coletivo, insights).",
     version="1.0.0",
     dependencies=[Depends(exigir_chave)],
+    lifespan=ciclo_de_vida,
 )
 
-# O navegador bloqueia fetch() entre dominios diferentes (site na Vercel ->
-# tunel do notebook) a menos que a API autorize via CORS. allow_origins aberto
-# porque o dominio final da Vercel ainda nao existe — a protecao real de acesso
-# e' a chave de API; quando o dominio estiver definido, restringir aqui.
+# CORS: quem fala com esta API e' o SERVIDOR do Next, nao o navegador.
+#
+# O caminho real de uma requisicao e':
+#     navegador -> servidor Next (Vercel) -> esta API (tunel)
+#
+# Nenhum componente do site chama esta API direto do navegador: os componentes
+# client chamam rotas /api/... do proprio Next, que repassam server-side (e e'
+# por isso que a CUPCAM_API_KEY vive em process.env sem NEXT_PUBLIC_, fora do
+# alcance do browser). Chamada servidor-a-servidor NAO passa por CORS — CORS e'
+# uma regra que o NAVEGADOR aplica, e nao ha navegador nessa perna.
+#
+# Ou seja: `allow_origins` aqui nao e' o que protege a API. Quem protege e' a
+# chave (dependencies=[Depends(exigir_chave)] no FastAPI(...) acima), e ela vale
+# pra QUALQUER origem — inclusive curl, que ignora CORS completamente.
+#
+# Ainda assim vale fechar: com "*", uma pagina maliciosa aberta no navegador do
+# professor poderia ler as respostas de um fetch() direto ao tunel caso a chave
+# um dia vaze pro lado do cliente. Custa nada, e remove a unica situacao em que
+# o navegador ajudaria um atacante.
+#
+# CUPCAM_ORIGENS_PERMITIDAS: lista separada por virgula com o dominio do site.
+# Vazio mantem "*", que e' o certo pro desenvolvimento local (localhost:3000).
+_origens_do_ambiente = os.environ.get("CUPCAM_ORIGENS_PERMITIDAS", "").strip()
+ORIGENS_PERMITIDAS = [
+    origem.strip() for origem in _origens_do_ambiente.split(",") if origem.strip()
+] or ["*"]
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=ORIGENS_PERMITIDAS,
     allow_methods=["GET", "POST", "PUT", "DELETE"],
     allow_headers=["X-API-Key", "Content-Type"],
 )
+
 
 # Registrado DEPOIS do CORSMiddleware no codigo: a ordem de execucao do
 # add_middleware e' LIFO (o ultimo registrado roda primeiro), entao este
