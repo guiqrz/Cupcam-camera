@@ -101,8 +101,8 @@ Desligado por padrão porque desenhar tudo isso tem custo de CPU — o notebook 
 | Comando | O que faz |
 |---|---|
 | `py -m cupcam.main` | Roda o sistema completo: comportamento (câmera → detecção de pessoas e celulares → landmarks → classificação por pessoa → indicador coletivo, janela deslizante de 5s a cada 1s, gravado no SQLite e publicado via MQTT) **e** chamada automática em paralelo (se houver turma cadastrada pra sala/horário atual, reconhece rostos e marca presença no SQLite, publicando contagem agregada via MQTT). Funciona normalmente sem o Mosquitto rodando — só desativa o tempo real, nunca a gravação no SQLite |
-| `py -m tools.collect_data` | Grava exemplos de treino rotulados (usa o mesmo YOLO do sistema principal pra recortar a pessoa antes de gravar — se a janela mostrar "Pessoa detectada: não", nada é gravado mesmo com rótulo ativo). Pergunta seu nome antes de começar (Enter = usa arquivo padrão). Teclas: `1`=atento, `2`=desatento, `3`=usando_celular, `espaço`=pausar, `q`=salvar e sair |
-| `py -m tools.train_model` | Combina todos os dados coletados (de qualquer pessoa) e treina o modelo |
+| `py -m tools.collect_data` | Grava exemplos de treino rotulados, de **todas as pessoas do frame de uma vez** (usa o mesmo YOLO do sistema principal pra recortar cada pessoa antes de gravar). O rótulo é global: a tecla vale pro frame inteiro, então a coleta é coreografada — "agora todo mundo atento", tecla `1`. Caixa **verde** = pose lida, está entrando no CSV; **vermelha** = pessoa detectada mas sem pose legível, não entra. Grava 1 frame a cada 3 (ver `GRAVAR_1_FRAME_A_CADA`). Pergunta seu nome antes de começar (Enter = usa arquivo padrão). Teclas: `1`=atento, `2`=desatento, `espaço`=pausar, `q`=salvar e sair. **Não há tecla pra celular** — quem decide uso de celular é o YOLO (`cupcam/analytics/celular.py`), que sobrescreve o rótulo depois |
+| `py -m tools.train_model` | Combina todos os dados coletados (de qualquer pessoa) e treina o modelo. Descarta as linhas de `usando_celular` (o YOLO é a fonte dessa classe) e mede o acerto com **validação por pessoa** — treina em N-1 arquivos de coleta e testa no que sobrou, que é a única medida honesta de "acerta em gente que nunca viu" |
 | `py -m tools.cadastrar_turma` | Cadastra uma turma nova (nome + sala) — precisa existir antes de cadastrar alunos nela. Dia da semana e horário não ficam mais na turma: viraram **aulas**, montadas na tela Coordenação do site |
 | `py -m tools.cadastrar_aluno` | Cadastra um aluno (RA, nome, turma) a partir de uma foto local com **um único rosto** — gera o embedding facial via `insightface` e grava no banco; a foto nunca é copiada nem salva pelo projeto. Cadastrar de novo o mesmo RA numa turma diferente avisa no terminal e move o aluno (sobrescreve o embedding com o da nova foto) |
 | `py -m tools.mudar_turma` | Move um aluno já cadastrado para outra turma (RA + nome da nova turma) **sem precisar de nova foto** — o embedding facial não muda, só o vínculo de turma. Uso típico: aluno pediu troca de turma |
@@ -233,7 +233,7 @@ Cupcam/
 ├── models/                         (rastreados no git — funciona sem internet)
 │   ├── yolov8n.pt                     ← modelo YOLO (pessoas e celulares)
 │   ├── holistic_landmarker.task       ← modelo MediaPipe (landmarks)
-│   └── body_language_pose.pkl         ← modelo treinado (atento/desatento/usando_celular)
+│   └── body_language_pose.pkl         ← modelo treinado (atento/desatento — celular vem do YOLO)
 │
 ├── fotos_teste/                    ← fotos reais de teste para cadastro facial — gitignorado, nunca commitado
 ├── entrada/                        ← fila de cadastro/gestão automático (Fase 7) — gerada sozinha em runtime, gitignorada
@@ -278,19 +278,52 @@ Quando um colega clona o repositório, alguns arquivos e pastas **não vêm junt
 
 ## Dataset e modelo treinado
 
+Duas sessões de coleta, uma por pessoa (`coords_pose_igor.csv` e `coords_pose_guilherme_sala.csv`). Depois de descartar `usando_celular`, sobram:
+
 | Classe | Exemplos |
 |---|---|
-| atento | 751 |
-| usando_celular | 349 |
-| desatento | 247 |
-| **Total** | **1347** |
+| desatento | 4321 |
+| atento | 2494 |
+| **Total** | **6815** |
 
-**Acurácia no teste:** ~91,6% (`RandomForestClassifier`, `min_samples_leaf=5`) — números um pouco mais baixos que versões anteriores (chegou a ~97%) de propósito: o modelo foi regularizado (menos propenso a decorar uma sessão específica) e os landmarks de perna/pé (25-32) foram removidos do treino, já que nunca aparecem na webcam de um notebook e só geravam ruído. Acurácia mais baixa aqui, com melhor generalização ao vivo, é uma troca intencional — confirmado por teste real com câmera após essas mudanças.
+**Acurácia: 83,3%** em validação por pessoa (`RandomForestClassifier`, `min_samples_leaf=5`, features relativas ao ombro). Esse é o número que importa — é o que o modelo acerta num aluno que **nunca entrou no treino**.
+
+### Por que o número que o script imprimia antes mentia (revisto em 19/08/2026)
+
+O `train_model.py` usava `train_test_split` aleatório e imprimia **96,75%**. Esse número era ficção: a coleta grava a **15 FPS**, então frames vizinhos são quase idênticos e caíam dos dois lados da divisão — o modelo era testado em cópias do que já tinha visto. Medido de verdade (treina numa pessoa, testa na outra), o mesmo modelo acertava **51%** — praticamente moeda ao ar.
+
+Três mudanças foram medidas e aplicadas:
+
+| Mudança | Acerto em pessoa nova |
+|---|---|
+| O que rodava antes (coordenadas brutas, 3 classes) | 54,8% |
+| `class_weight='balanced'` | 54,8% (**não serviu de nada**) |
+| Features relativas ao ombro, 3 classes | 67,8% |
+| Relativas ao ombro + descartar `usando_celular` | **83,3%** |
+
+1. **Features relativas ao ombro** (`cupcam/analytics/features_pose.py`): a origem vai pro centro dos ombros e tudo é dividido pela largura dos ombros, removendo *onde* a pessoa está no recorte e *quão perto* da câmera ela está. Sobra só a postura — que é a única coisa que deveria decidir a classe.
+2. **`usando_celular` saiu do classificador de pose.** Pro esqueleto, `desatento` e `usando_celular` são a **mesma postura** (a posição do nariz difere em 0,003). Manter as duas só confundia o modelo. Quem decide celular agora é exclusivamente o YOLO, em `celular.py`. Vale notar: **descartar** essas linhas rende +10,7pp sobre **remapeá-las** pra `desatento` — remapear ensinaria o modelo que a postura de celular é desatenção, reintroduzindo a confusão.
+3. **`LIMIAR_CONFIANCA_CLASSIFICADOR` subiu de 0.5 pra 0.60.** Com 2 classes a maior probabilidade é sempre ≥ 0,5, então o limiar antigo nunca barrava nada e o `indeterminado` por baixa confiança tinha virado letra morta. A 0.60 o acerto sobe de 84,2% pra 86,2%, com 10,5% dos frames virando `indeterminado`.
+
+### 80% dos frames coletados eram redundância (medido em 19/08/2026)
+
+A câmera roda a ~15 FPS, então frames vizinhos são quase idênticos. Subamostrando o dataset existente — treinando com 1 frame a cada N e testando sempre no conjunto completo:
+
+| Coleta | Acerto em pessoa nova | Linhas |
+|---|---|---|
+| Todos os frames | 84,2% | 6.815 |
+| 1 a cada 3 | 84,0% | 2.272 |
+| 1 a cada 5 | **84,4%** | 1.364 |
+| 1 a cada 10 | 81,9% | 682 |
+
+Um quinto das linhas dá o mesmo resultado. Por isso o `collect_data.py` grava **1 frame a cada 3** (`GRAVAR_1_FRAME_A_CADA`) — margem sobre o 5 medido, e ainda corta dois terços do volume. Importa mais agora que a coleta é multi-pessoa: com 10 pessoas a 15 FPS seriam 45 mil linhas em 5 minutos, quase todas repetidas.
+
+**A limitação que continua de pé:** só há **duas pessoas** no dataset, e as duas direções da validação são bem desiguais (90,1% numa, 76,5% na outra) — o modelo ainda aprende o desbalanceamento de cada sessão de coleta, não só a postura. Nenhum ajuste de feature resolve isso; só coletar com mais gente.
 
 ## Limitações conhecidas
 
 - **Ambiguidade entre `atento` e `usando_celular`** (resolvida e validada ao vivo): como a classificação por pose usa só o esqueleto do corpo, posturas com a mão perto do rosto podiam ser confundidas entre "atento pensando" e "usando celular". Corrigido com `cupcam/analytics/celular.py`: o mesmo `yolov8n.pt` já detecta a classe COCO `cell phone` (sem treinar nada novo); só conta como uso se o celular aparecer perto do **pulso** (landmark do MediaPipe) — celular na mesa não é suficiente. Exige confiança mínima maior (`0.65`) que a detecção de pessoa (`0.5`), já que um falso positivo aqui força o rótulo.
-- **Generalização entre sessões**: um dataset coletado numa única sessão tende a ter ótima acurácia no teste (mesma sessão) mas pode degradar ao vivo em condições diferentes (ângulo, distância, iluminação). Mitigação aplicada: regularização do modelo + remoção de features ruidosas (pernas/pés). Mitigação pendente: coletar em múltiplas sessões variadas, não uma sessão longa só.
+- **Generalização entre pessoas** (medida em 19/08/2026, ainda aberta): com só duas pessoas no dataset, o acerto em alguém novo é de **83,3%**, mas oscila entre 90,1% e 76,5% dependendo de em quem se treina — o modelo ainda absorve o desbalanceamento de cada sessão de coleta. Mitigações já aplicadas: features relativas ao ombro, remoção da classe `usando_celular`, regularização (`min_samples_leaf=5`) e remoção dos landmarks de perna/pé (25-32), que nunca aparecem na webcam de um notebook. **Mitigação pendente: coletar com 8–10 pessoas em sessões variadas** — é o único caminho que resolve. A ferramenta já está pronta pra isso: desde 19/08/2026 o `collect_data.py` grava todas as pessoas do frame (antes só a primeira caixa que o YOLO devolvia), então dá pra coletar com a sala cheia de uma vez.
 - ~~**Limiar de similaridade facial não calibrado** (`LIMIAR_SIMILARIDADE_ROSTO = 0.5` em `config.py`)~~ (resolvida em 11/07/2026): calibrado com o `MODO_CALIBRACAO` da Fase 8 e pessoas reais — desconhecido ~0.40, cadastrados 0.63–0.85; ajustado pra **0.55**. Vale recalibrar quando a câmera definitiva (C920S) chegar, já que distância/qualidade de imagem mudam as similaridades.
 - ~~**Modelo `.pkl` treinado com scikit-learn 1.9.0, ambiente rodando 1.8.0**~~ (resolvida em 10/07/2026): o pytest emitia `InconsistentVersionWarning` ao carregar `models/body_language_pose.pkl`. Resolvido atualizando o scikit-learn do ambiente pra 1.9.0 (mesma versão do treino) — suíte passa sem nenhum aviso.
 
