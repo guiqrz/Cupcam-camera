@@ -1,5 +1,6 @@
 import contextlib
 import json
+import os
 import sqlite3
 
 from cupcam.config import DB_PATH
@@ -363,6 +364,29 @@ CREATE TABLE IF NOT EXISTS continuidade_cache (
 """
 
 
+# --- Destino do banco: arquivo local ou Turso (nuvem) -----------------------
+#
+# O site na Vercel nao alcanca um arquivo no notebook, entao ele le de um banco
+# na nuvem (Turso, que e' SQLite — o SQL deste modulo roda la' sem alteracao).
+#
+# A CAMERA CONTINUA NO ARQUIVO LOCAL, de proposito. Ela grava engajamento
+# continuamente durante a aula, e escrever pela rede a cada frame significaria
+# perder dado quando o Wi-Fi oscila. Escrita local nao tem esse risco, e o que
+# ela gravou sobe pra nuvem depois (ver tools/sincronizar_turso.py).
+#
+# Quem decide e' o ambiente, e o DEFAULT E' LOCAL: sem as variaveis abaixo,
+# tudo funciona exatamente como antes. Isso mantem a camera, os testes e o
+# desenvolvimento offline intocados — so' a API que serve o site define
+# CUPCAM_TURSO_URL.
+TURSO_URL = os.environ.get("CUPCAM_TURSO_URL", "").strip()
+TURSO_TOKEN = os.environ.get("CUPCAM_TURSO_TOKEN", "").strip()
+
+
+def usando_turso():
+    """A conexao vai pra nuvem? So' quando a URL esta definida no ambiente."""
+    return bool(TURSO_URL)
+
+
 @contextlib.contextmanager
 def get_connection():
     """Conexao com o banco, pra usar sempre como `with get_connection() as conn:`.
@@ -376,7 +400,15 @@ def get_connection():
     `with get_connection() as conn:`, cada chamada vazava um handle ate o coletor
     de lixo passar. No Windows, um handle aberto trava rename/delete do arquivo,
     e o -wal so' e' integrado ao .db quando a ultima conexao fecha.
+
+    UM SO' PONTO DECIDE O DESTINO. Os 23 modulos que tocam o banco passam por
+    aqui, entao apontar pra nuvem e' uma mudanca neste lugar — nao em 23.
     """
+    if usando_turso():
+        with _conexao_turso() as conn:
+            yield conn
+        return
+
     conn = sqlite3.connect(DB_PATH)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
@@ -384,6 +416,37 @@ def get_connection():
     try:
         with conn:  # commit no sucesso, rollback se o bloco levantar
             yield conn
+    finally:
+        conn.close()
+
+
+@contextlib.contextmanager
+def _conexao_turso():
+    """Conexao com o Turso, com a MESMA interface da conexao local.
+
+    `turso-serverless` e' DB-API 2.0 igual ao sqlite3: `conn.execute(...)`
+    devolve um cursor, e o cursor tem fetchone/fetchall/lastrowid/rowcount. Por
+    isso os 199 `.execute()` do projeto nao mudam uma linha.
+
+    Escolhido entre os clientes por ser o UNICO que roda aqui: `pyturso` (o que
+    a Turso recomenda) so' tem wheel pra Linux e macOS, e `libsql-experimental`
+    nao tem wheel Windows nenhuma. Este e' Python puro sobre HTTP.
+
+    Sem PRAGMA: `foreign_keys` e `journal_mode` sao ajustes de arquivo local. O
+    Turso ja' aplica as chaves estrangeiras do lado dele, e nao ha -wal aqui.
+
+    O import fica DENTRO da funcao pra quem nunca usa a nuvem nao precisar do
+    pacote instalado — a camera e os testes rodam sem ele.
+    """
+    import turso_serverless
+
+    conn = turso_serverless.connect(TURSO_URL, auth_token=TURSO_TOKEN or None)
+    try:
+        yield conn
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
     finally:
         conn.close()
 
