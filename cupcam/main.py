@@ -37,6 +37,7 @@ from cupcam.persistencia.banco import (
     registrar_lousa,
     registrar_modo,
 )
+from cupcam.persistencia.sincronizacao import sincronizar_sem_falhar
 from cupcam.reconhecimento.reconhecedor import Reconhecedor
 from cupcam.vision.detector import Detector
 from cupcam.vision.landmarks import ExtractorLandmarks
@@ -844,6 +845,22 @@ def main():
                 mqtt_bus.publicar(
                     "sessao",
                     {"evento": "fim", "sessao_id": sessao_id, "timestamp": _agora_iso()},
+                )
+            # Sobe o banco pro Turso, pra o professor ver esta aula no site sem
+            # o notebook ligado. Vai DEPOIS dos insights de proposito: eles sao
+            # parte do que ele abre pra ver.
+            #
+            # Quando a aula teve audio, a transcricao e o conteudo ainda estao
+            # sendo processados noutro processo — quem sincroniza aquilo e' o
+            # pos_sessao, quando termina.
+            #
+            # `sem_falhar` porque Wi-Fi caindo agora nao pode impedir a camera de
+            # encerrar limpo; a proxima sincronizacao sobe tudo o que ficou.
+            enviadas = sincronizar_sem_falhar()
+            if enviadas is not None:
+                logger.info(
+                    f"[turso] banco sincronizado ao encerrar a sessao {sessao_id}: "
+                    f"{sum(enviadas.values())} linhas"
                 )
         if camera is not None:
             camera.liberar()

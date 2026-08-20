@@ -441,6 +441,15 @@ def _conexao_turso():
     import turso_serverless
 
     conn = turso_serverless.connect(TURSO_URL, auth_token=TURSO_TOKEN or None)
+    # SEM ISTO O PROJETO INTEIRO QUEBRA NA NUVEM. O cliente devolve tupla crua
+    # por padrao, e este projeto le coluna por NOME em dezenas de lugares
+    # (`linha["nome"]`, as migracoes com PRAGMA table_info, os dicts das rotas).
+    # Contra tupla, isso levanta `TypeError: tuple indices must be integers`.
+    #
+    # A Row do proprio cliente e' copia fiel da sqlite3.Row — aceita indice e
+    # nome — mas nao vem ligada. Ligar aqui e' o que torna verdadeira a frase de
+    # que as duas conexoes tem a mesma interface.
+    conn.row_factory = turso_serverless.Row
     try:
         yield conn
         conn.commit()

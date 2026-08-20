@@ -100,6 +100,7 @@ def processar_audio_da_sessao(
     pronta, porque e' dela que ele se alimenta.
     """
     from cupcam.ia.registro_aula import registrar_conteudo_da_sessao
+    from cupcam.persistencia.sincronizacao import sincronizar_sem_falhar
     from cupcam.persistencia.banco import (
         concluir_transcricao,
         falhar_transcricao,
@@ -172,6 +173,20 @@ def processar_audio_da_sessao(
     except Exception as erro:
         logger.warning(
             f"[conteudo] falha ao registrar o conteudo da sessao {sessao_id}: {erro!r}"
+        )
+
+    # A SEGUNDA sincronizacao desta aula. O main ja' subiu o banco quando a
+    # sessao encerrou, mas naquele momento a transcricao e o conteudo ainda nao
+    # existiam — eles nascem aqui, minutos depois, neste processo separado. Sem
+    # esta chamada, toda aula COM audio ficaria no site sem os dois.
+    #
+    # `sem_falhar` pelo mesmo motivo do main: a transcricao acabou de dar certo
+    # e nao pode parecer perdida porque a rede oscilou.
+    enviadas = sincronizar_sem_falhar()
+    if enviadas is not None:
+        logger.info(
+            f"[turso] banco sincronizado apos transcrever a sessao {sessao_id}: "
+            f"{sum(enviadas.values())} linhas"
         )
 
     logger.info(f"[audio] sessao {sessao_id} transcrita (transcricao {transcricao_id})")
