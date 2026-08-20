@@ -26,10 +26,51 @@ FPS_ALVO = 15
 JANELA_AGREGACAO_SEGUNDOS = 5
 ATUALIZACAO_AGREGACAO_SEGUNDOS = 1
 YOLO_CONFIANCA_MINIMA = 0.5
-YOLO_CONFIANCA_MINIMA_CELULAR = 0.65
+# Celular com a capinha virada pra camera nao mostra tela, e o YOLO (COCO tem
+# "cell phone" quase sempre de frente) despenca pra 0.05-0.65 — mas ACERTA a
+# caixa: eram 176 de 506 amostras reais descartadas com o celular na mao. O
+# limiar so pode ser baixo porque TAMANHO_MINIMO_CELULAR_PIXELS barra o falso
+# positivo do cenario; os dois andam juntos, nao mexer em um sozinho.
+YOLO_CONFIANCA_MINIMA_CELULAR = 0.40
+# Lado menor minimo pra caixa GRANDE, que passa com a confianca frouxa acima.
+# Celular a um braco da camera cai sempre nesta faixa.
+TAMANHO_MINIMO_CELULAR_PIXELS = 80
+# Piso absoluto do lado menor: abaixo disto nada e' aceito, com qualquer
+# confianca. E' este piso, e nao mais os 80px, que segura o fantasma em 0%.
+#
+# Medido em 1841 amostras (19/08, 4 distancias): as caixas com lado menor < 40px
+# tinham confianca MAXIMA de 0.33 — faixa do falso positivo do cenario (39x19px),
+# nenhum celular real mora ai. Confirmado pela sessao de maos vazias: baixar o
+# piso pra 35px ou 30px nao ganha NENHUM frame real a mais (511 nos tres casos)
+# e so' deixa fantasma entrar. Nao afrouxar.
+TAMANHO_MINIMO_ABSOLUTO_CELULAR_PIXELS = 40
+# Confianca exigida da caixa MEDIA (entre o piso absoluto e os 80px). O corte
+# seco de 80px descartava celular real a distancia de sala: caixas de ~52x103px
+# com confianca mediana 0.84 iam pro lixo. Tamanho sozinho nao separa os dois
+# grupos; tamanho + confianca separa.
+#
+# Calibrado contra DUAS sessoes de camera real (19/08), a segunda gravada de
+# maos vazias justamente pra medir o fantasma — sem ela so' daria pra otimizar
+# metade da equacao:
+#
+#   exigencia | celular real aceito | fantasma aceito
+#      0.60   |        511          |       0
+#      0.45   |        630          |       0   <- escolhido
+#      0.40   |        681          |       3
+#
+# O fantasma tem confianca mediana 0.105 e MAXIMA 0.548 nas 223 caixas que o
+# YOLO inventou sem celular no quadro. 0.45 fica com folga acima do ruido comum
+# e ainda assim zera o falso positivo; 0.40 ja' cruza a cauda da distribuicao.
+CONFIANCA_MINIMA_CELULAR_MEDIO = 0.45
 YOLO_CLASSE_PESSOA = 0
 YOLO_CLASSE_CELULAR = 67
-MARGEM_CELULAR_PIXELS = 40
+# Quao longe do pulso o celular ainda conta como "na mao", medido em multiplos
+# do tamanho do proprio celular (nao em pixels: a mesma mao a 1m e a 2m da
+# camera da distancias muito diferentes, e o celular tambem muda de tamanho —
+# a razao cancela a escala). Medido em 506 amostras de camera real: 40px fixos
+# pegavam 64% do celular na mao e 30% de um falso positivo do cenario; o fator
+# 1.0 pega 89% e 3%.
+FATOR_DISTANCIA_CELULAR = 1.0
 # Joelho, tornozelo, calcanhar e pe (25-32): nunca visiveis numa webcam de notebook
 # com a pessoa sentada perto da tela — o MediaPipe so "chuta" essas posicoes, o que
 # vira ruido em vez de sinal real de comportamento.
@@ -111,7 +152,13 @@ MQTT_QOS = 1  # "at least once" — duplicata de metrica e inofensiva, perda nao
 MODELO_HOLISTIC_PATH = str(RAIZ_PROJETO / "models" / "holistic_landmarker.task")
 MODELO_YOLO_PATH = str(RAIZ_PROJETO / "models" / "yolov8n.pt")
 MODELO_CLASSIFICADOR_PATH = str(RAIZ_PROJETO / "models" / "body_language_pose.pkl")
-LIMIAR_CONFIANCA_CLASSIFICADOR = 0.5
+# Calibrado em 19/08/2026, quando o classificador passou de 3 para 2 classes.
+# Com 2 classes a maior probabilidade e' sempre >= 0.5, entao o valor antigo (0.5)
+# nunca barrava nada e o rotulo 'indeterminado' por baixa confianca virou letra
+# morta. Medido na validacao por pessoa: 0.60 sobe o acerto de 84,2% para 86,2%
+# ao custo de 10,5% dos frames virarem indeterminado. Acima disso a cobertura cai
+# mais rapido que o ganho de acerto.
+LIMIAR_CONFIANCA_CLASSIFICADOR = 0.60
 # Calibrado em 11/07/2026: desconhecido ~0.40, cadastrado entre 0.67 (ao vivo, luz
 # variavel) e 0.85 (foto boa). 0.55 e' o meio entre o pior caso genuino e o impostor.
 LIMIAR_SIMILARIDADE_ROSTO = 0.55

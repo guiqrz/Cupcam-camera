@@ -56,3 +56,14 @@ comando_lousa.json
 # Area de trabalho do fluxo de execucao por subagente (ledger, briefs,
 # relatorios e diffs de review). E' rascunho de processo, nao codigo.
 /.superpowers/
+
+# Modelo de pose ANTIGO, de features velhas. Fica incompativel com o
+# classifier.py atual (que espera features relativas ao ombro) — restaurar
+# quebraria o sistema em silencio. O historico do git ja' guarda as versoes
+# anteriores do .pkl, entao este arquivo e' redundante e perigoso.
+models/*.pkl.bak
+
+# Saida volatil do diagnostico do celular: e' sobrescrita a cada rodada. As
+# duas sessoes que sustentam os limiares do config.py ficam versionadas com
+# nome proprio (diagnostico_celular_COM_celular.csv e _SEM_celular.csv).
+tools/diagnostico_celular_amostras.csv
