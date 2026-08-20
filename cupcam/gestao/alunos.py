@@ -1,16 +1,59 @@
 from pathlib import Path
-
-import cv2
-import numpy as np
-from insightface.app import FaceAnalysis
+from typing import TYPE_CHECKING
 
 from cupcam.persistencia.banco import get_connection, inicializar_banco
+
+if TYPE_CHECKING:  # so' pro type checker — em tempo de execucao nada disso e' importado
+    from insightface.app import FaceAnalysis
+
+# cv2, numpy e insightface sao carregados SOB DEMANDA (ver __getattr__ no fim do modulo).
+#
+# Motivo: das 12 funcoes deste modulo, so' 4 tocam foto (gerar_embedding,
+# gerar_embedding_de_bytes, gerar_thumbnail_de_bytes e o _embedding_da_imagem que
+# elas usam). As outras 8 sao banco puro. Importar as tres no topo custava ~180 MB
+# de RAM e 1420 modulos em QUALQUER processo que encostasse aqui — inclusive uma
+# API que so' le turma e chamada, e que precisa caber nos 512 MB de um servidor
+# gratuito. Medido em 20/08/2026: sem elas, a camada de leitura fica em ~94 MB.
+#
+# O acesso continua sendo `cv2.imdecode(...)` / `FaceAnalysis(...)` normalmente: o
+# __getattr__ de modulo (PEP 562) resolve o nome na primeira vez que alguem le, e
+# o proprio Python guarda o modulo em sys.modules dai em diante. Isso tambem
+# preserva `monkeypatch.setattr(alunos_mod, "FaceAnalysis", ...)`, usado em 11
+# testes — um import dentro da funcao teria quebrado todos eles.
+
+# Nome exposto -> (modulo a importar, atributo dentro dele ou None pro modulo inteiro)
+_IMPORTS_SOB_DEMANDA = {
+    "cv2": ("cv2", None),
+    "np": ("numpy", None),
+    "FaceAnalysis": ("insightface.app", "FaceAnalysis"),
+}
+
+
+def _lazy(nome):
+    """Resolve um dos nomes de _IMPORTS_SOB_DEMANDA, importando na primeira vez.
+
+    O codigo DENTRO deste modulo precisa passar por aqui em vez de escrever `cv2`
+    direto: o __getattr__ de modulo (PEP 562) so' e' consultado em acesso por
+    ATRIBUTO, de fora (`alunos_mod.cv2`). Uma referencia solta a `cv2` aqui dentro
+    e' busca de global comum — nao passa pelo __getattr__ e levanta NameError.
+
+    Le de globals() a cada chamada, entao um `monkeypatch.setattr(alunos_mod,
+    "FaceAnalysis", falso)` e' respeitado (e o undo do pytest tambem).
+    """
+    if nome not in globals():
+        caminho_do_modulo, atributo = _IMPORTS_SOB_DEMANDA[nome]
+        import importlib
+
+        modulo = importlib.import_module(caminho_do_modulo)
+        globals()[nome] = modulo if atributo is None else getattr(modulo, atributo)
+    return globals()[nome]
+
 
 # Cache de FaceAnalysis por det_size — carregar os modelos do buffalo_l do disco
 # custa segundos; um processo de API que recriasse o FaceAnalysis a cada upload
 # pagaria esse custo em toda requisicao. Uma entrada por det_size porque
 # gerar_embedding tenta 640x640 e cai pra 320x320 quando nao acha rosto.
-_FACE_ANALYSIS: dict[tuple, FaceAnalysis] = {}
+_FACE_ANALYSIS: dict[tuple, "FaceAnalysis"] = {}
 
 
 class HistoricoExistente(ValueError):
@@ -35,7 +78,7 @@ def _obter_face_analysis(det_size):
     de requisicoes HTTP diferentes, reusam a mesma instancia.
     """
     if det_size not in _FACE_ANALYSIS:
-        app = FaceAnalysis(providers=["CPUExecutionProvider"])
+        app = _lazy("FaceAnalysis")(providers=["CPUExecutionProvider"])
         app.prepare(ctx_id=0, det_size=det_size)
         _FACE_ANALYSIS[det_size] = app
     return _FACE_ANALYSIS[det_size]
@@ -77,7 +120,7 @@ def gerar_embedding(caminho_foto):
     if not caminho.exists():
         raise ValueError(f"foto nao encontrada em {caminho_foto}")
 
-    imagem = cv2.imread(str(caminho))
+    imagem = _lazy("cv2").imread(str(caminho))
     if imagem is None:
         raise ValueError(f"nao foi possivel abrir a imagem {caminho_foto}")
 
@@ -91,6 +134,7 @@ def gerar_embedding_de_bytes(dados):
     Levanta ValueError se os bytes nao formarem uma imagem legivel, ou se a imagem
     nao tiver exatamente 1 rosto.
     """
+    cv2, np = _lazy("cv2"), _lazy("np")
     imagem = cv2.imdecode(np.frombuffer(dados, dtype=np.uint8), cv2.IMREAD_COLOR)
     if imagem is None:
         raise ValueError("nao foi possivel ler a imagem enviada.")
@@ -112,6 +156,7 @@ def gerar_thumbnail_de_bytes(dados):
 
     Levanta ValueError se os bytes nao formarem uma imagem legivel.
     """
+    cv2, np = _lazy("cv2"), _lazy("np")
     imagem = cv2.imdecode(np.frombuffer(dados, dtype=np.uint8), cv2.IMREAD_COLOR)
     if imagem is None:
         raise ValueError("nao foi possivel ler a imagem enviada.")
@@ -321,3 +366,16 @@ def deletar_aluno(ra, confirmar_historico=False):
         conn.execute("DELETE FROM alunos WHERE ra = ?", (ra,))
 
     return aluno["nome"]
+
+
+def __getattr__(nome):
+    """Atende `alunos_mod.cv2` / `.np` / `.FaceAnalysis` de fora do modulo (PEP 562).
+
+    O Python so' chama isto quando o nome ainda nao esta no modulo — uma vez por
+    nome, ja' que _lazy grava o resultado em globals(). Existe para que quem le de
+    fora (os testes, com monkeypatch) enxergue os tres nomes como se tivessem sido
+    importados no topo.
+    """
+    if nome not in _IMPORTS_SOB_DEMANDA:
+        raise AttributeError(f"module {__name__!r} has no attribute {nome!r}")
+    return _lazy(nome)

@@ -1,0 +1,40 @@
+# Dependencias da API HOSPEDADA (Render) — NAO e' o ambiente do notebook.
+#
+# O notebook continua com tudo instalado (opencv, mediapipe, ultralytics,
+# insightface): a camera precisa deles e nada aqui muda isso. Esta lista existe
+# porque a API hospedada serve so' as 50 rotas que LEEM o banco na nuvem, e
+# essas nao encostam em visao computacional.
+#
+# O que ficou de FORA, de proposito (medido em 20/08/2026):
+#   opencv-python ... 108,8 MB      insightface ...   2,6 MB + 601 MB de buffalo_l
+#   onnxruntime ....  41,9 MB       mediapipe/ultralytics/scikit-learn/pandas
+# Isso e' o que faz o processo caber com folga nos 512 MB do plano gratuito:
+# 94,5 MB de RSS, contra ~275 MB quando insightface subia junto.
+#
+# So' funciona porque cupcam/gestao/alunos.py carrega cv2/numpy/insightface SOB
+# DEMANDA (ver o comentario la'). As rotas de foto continuam existindo no codigo;
+# na nuvem elas falham no import, e por isso o cadastro COM foto fica no notebook.
+#
+# Ambiente local: continue usando o requirements normal do projeto.
+
+# --- API ---
+fastapi==0.139.2
+uvicorn==0.51.0
+pydantic==2.13.4
+python-multipart==0.0.32        # Form/UploadFile das rotas de cadastro
+
+# --- Banco na nuvem ---
+turso-serverless==0.1.0         # DB-API 2.0 igual ao sqlite3; escolhido em 19/08
+                                # por ser o unico cliente que roda no Windows do
+                                # notebook tambem — mesmo codigo nos dois lados
+
+# --- Exportacao (PDF/PPTX das rotas de material) ---
+fpdf2==2.8.7
+python-pptx==1.0.2
+
+# --- Cup AI ---
+google-genai==2.16.0            # importado dentro da funcao em cupcam/ia/chat.py,
+                                # mas precisa estar instalado pro chat responder
+
+# --- Configuracao ---
+python-dotenv==1.2.2            # config.py chama load_dotenv() na importacao

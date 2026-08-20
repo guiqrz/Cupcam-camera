@@ -1,0 +1,68 @@
+# Deploy da API do CUPCAM no Render (Blueprint).
+#
+# O que sobe aqui e' SO' a parte da API que le o banco na nuvem (Turso) — as 50
+# rotas que o site usa pra mostrar turma, chamada, relatorio e Cup AI. Camera,
+# reconhecimento facial e audio continuam no notebook: a camera esta fisicamente
+# na sala, e os modelos pesam quase 1 GB (ver requirements-nuvem.txt).
+#
+# Efeito pro professor: ver o site nao depende mais do notebook ligado nem do
+# ngrok. Ligar a camera continua dependendo, o que e' inevitavel.
+#
+# Plano gratuito: hiberna depois de 15 minutos SEM NENHUMA requisicao (contador
+# de inatividade, nao cronometro — trafego ativo mantem no ar), e a primeira
+# visita depois disso espera 30-60s enquanto acorda. Sobe sozinho, sem ninguem
+# apertar nada. Pra apresentacao: abrir o site uns 5 minutos antes.
+
+services:
+  - type: web
+    name: cupcam-api
+    runtime: python
+    plan: free
+    region: oregon                 # regiao gratuita; Virginia tambem serve
+    branch: main
+
+    buildCommand: pip install -r requirements-nuvem.txt
+    startCommand: uvicorn cupcam.web.api:app --host 0.0.0.0 --port $PORT
+
+    # SEM healthCheckPath de proposito: toda rota desta API exige o header
+    # X-API-Key (dependencies=[Depends(exigir_chave)] no FastAPI(...)), e o
+    # Render nao manda header nenhum — um health check levaria 401 e o servico
+    # seria marcado como morto. Sem a linha, o Render so' confere se o processo
+    # esta escutando na porta, que e' o que importa aqui.
+
+    envVars:
+      # --- Banco na nuvem (Turso) ---
+      # Os MESMOS valores que ja' estao no notebook. Pegar com:
+      #   turso db show cupcam --url
+      #   turso db tokens create cupcam
+      - key: CUPCAM_TURSO_URL
+        sync: false                # sync:false = digitado no painel, nunca no repo
+      - key: CUPCAM_TURSO_TOKEN
+        sync: false
+
+      # --- Seguranca ---
+      # CUPCAM_EXPOSTA=1 declara que a API esta publica na internet. Com isso,
+      # config.py se RECUSA a subir se a chave ainda for a de desenvolvimento —
+      # e' proposital, e evita expor nome e RA de aluno com a chave padrao.
+      - key: CUPCAM_EXPOSTA
+        value: "1"
+      # A MESMA chave precisa estar na Vercel (variavel CUPCAM_API_KEY do site).
+      # generateValue: true faz o Render sortear uma chave forte no primeiro
+      # deploy; ela fica visivel no painel pra copiar pro site.
+      - key: CUPCAM_API_KEY
+        generateValue: true
+
+      # Dominio do site. CORS nao e' o que protege a API (quem protege e' a
+      # X-API-Key — ver o comentario em api.py), mas manter a lista certa evita
+      # que o navegador do professor seja barrado sem motivo.
+      - key: CUPCAM_ORIGENS_PERMITIDAS
+        value: "https://cupcam-app.vercel.app"
+
+      # --- Cup AI ---
+      - key: GEMINI_API_KEY
+        sync: false
+
+      # Trava a versao do interpretador. O projeto roda em 3.14 no notebook; o
+      # Render usa 3.13 por padrao se ninguem disser nada.
+      - key: PYTHON_VERSION
+        value: "3.14.6"
