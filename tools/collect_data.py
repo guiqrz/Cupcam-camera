@@ -9,7 +9,21 @@ from cupcam.vision.landmarks import ExtractorLandmarks
 
 CONFIGURACAO = "pose"  # "pose", "pose_maos" ou "completo"
 
-ROTULOS = {ord("1"): "atento", ord("2"): "desatento", ord("3"): "usando_celular"}
+# Nao ha tecla para "usando_celular": quem decide uso de celular e' o YOLO, em
+# cupcam/analytics/celular.py, que sobrescreve o rotulo quando ve um celular perto
+# do pulso. Medido em 19/08/2026: pro esqueleto, "desatento" e "usando_celular"
+# sao a mesma postura, entao rotular a mao so confundia o classificador de pose.
+ROTULOS = {ord("1"): "atento", ord("2"): "desatento"}
+
+# Grava 1 frame a cada N, nao todos. A camera roda a ~15 FPS, entao frames
+# vizinhos sao quase identicos: gravar todos incha o CSV sem acrescentar sinal
+# (e' a mesma redundancia que fazia o train_test_split aleatorio imprimir 96,75%
+# pra um modelo que acertava 51% em pessoa nova). Medido em 19/08/2026
+# subamostrando o dataset existente: 1 a cada 5 frames da' 84,4% contra 84,2% com
+# todos os frames — 80% das linhas eram redundancia pura. 3 e' margem de
+# seguranca sobre esse 5, e ainda corta dois tercos do volume. So em 1 a cada 10
+# o acerto comeca a cair (81,9%).
+GRAVAR_1_FRAME_A_CADA = 3
 
 
 def _obter_csv_path():
@@ -54,6 +68,7 @@ def main():
     arquivo_csv = None
     rotulo_ativo = None
     total_gravado = 0
+    frames_com_rotulo = 0
 
     try:
         camera = Camera()
@@ -71,29 +86,67 @@ def main():
             if frame is None:
                 break
 
-            # Usa o mesmo YOLO do cupcam/main.py para recortar a pessoa antes do
+            # Usa o mesmo YOLO do cupcam/main.py para recortar as pessoas antes do
             # MediaPipe — se a coleta usasse o frame inteiro (como antes), o
             # modelo aprenderia um enquadramento diferente do que ve em producao.
             boxes, _ = detector.detectar_pessoas_e_celulares(frame)
-            resultado = None
-            if boxes:
-                resultado = extrator.extrair(frame, [boxes[0]])[0]
 
-            if rotulo_ativo and resultado is not None and resultado.pose_landmarks:
-                linha = [rotulo_ativo] + _montar_linha(resultado)
-                escritor.writerow(linha)
-                total_gravado += 1
+            # TODAS as pessoas do frame sao gravadas, nao so a primeira caixa: cada
+            # uma vira uma linha propria com o mesmo rotulo. E' o que permite coletar
+            # com uma sala inteira de uma vez, e de quebra da' variacao de
+            # enquadramento (distancia e angulo diferentes) de graca.
+            resultados = extrator.extrair(frame, boxes) if boxes else []
 
-            if boxes:
-                x1, y1, x2, y2 = boxes[0]
-                cv2.rectangle(frame, (x1, y1), (x2, y2), (0, 255, 0), 2)
+            gravados_no_frame = 0
+            # O contador so anda com rotulo ativo, entao pausar e voltar nao muda
+            # quais frames caem na peneira. O teste do resto e' feito ANTES de
+            # incrementar para que o primeiro frame de cada rotulo ja grave — se
+            # apertar a tecla nao gravasse nada por dois frames, a coleta pareceria
+            # travada.
+            deve_gravar = rotulo_ativo and frames_com_rotulo % GRAVAR_1_FRAME_A_CADA == 0
+            if rotulo_ativo:
+                frames_com_rotulo += 1
+            if deve_gravar:
+                for resultado in resultados:
+                    # Pessoa muito cortada pela borda ou de costas nao produz pose;
+                    # gravar isso encheria o CSV de linha sem sinal nenhum.
+                    if resultado is None or not resultado.pose_landmarks:
+                        continue
+                    escritor.writerow([rotulo_ativo] + _montar_linha(resultado))
+                    gravados_no_frame += 1
+                total_gravado += gravados_no_frame
 
-            status_pessoa = "sim" if boxes else "nao"
+            for indice, (x1, y1, x2, y2) in enumerate(boxes):
+                # Verde = pose lida (esta sendo gravada); vermelho = detectada mas sem
+                # pose, entao essa pessoa NAO entra no CSV. Sem essa distincao da' pra
+                # coletar uma sessao inteira achando que dez pessoas estao entrando
+                # quando so tres estao.
+                tem_pose = (
+                    indice < len(resultados)
+                    and resultados[indice] is not None
+                    and resultados[indice].pose_landmarks
+                )
+                cor = (0, 255, 0) if tem_pose else (0, 0, 255)
+                cv2.rectangle(frame, (x1, y1), (x2, y2), cor, 2)
+
+            com_pose = sum(
+                1 for r in resultados if r is not None and r.pose_landmarks
+            )
             texto = (
                 f"Rotulo: {rotulo_ativo or '-'} | Gravados: {total_gravado} "
-                f"| Pessoa detectada: {status_pessoa}"
+                f"| Pessoas: {com_pose}/{len(boxes)} com pose"
             )
             cv2.putText(frame, texto, (10, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 255), 2)
+            if rotulo_ativo and boxes and com_pose == 0:
+                cv2.putText(
+                    frame,
+                    "NADA SENDO GRAVADO - nenhuma pose lida",
+                    (10, 60),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    0.7,
+                    (0, 0, 255),
+                    2,
+                )
             cv2.imshow("CUPCAM - Coleta de Dados", frame)
 
             tecla = cv2.waitKey(1) & 0xFF
