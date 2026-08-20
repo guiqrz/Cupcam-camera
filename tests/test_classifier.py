@@ -4,6 +4,10 @@ import numpy as np
 import pytest
 
 from cupcam.analytics.classifier import Classificador, ROTULO_INDETERMINADO
+from cupcam.analytics.features_pose import (
+    LANDMARK_OMBRO_DIREITO,
+    LANDMARK_OMBRO_ESQUERDO,
+)
 
 
 def ponto_falso(valor):
@@ -11,7 +15,12 @@ def ponto_falso(valor):
 
 
 def pessoa_com_pose():
-    return SimpleNamespace(pose_landmarks=[ponto_falso(i / 100) for i in range(33)])
+    """Pose com ombros separados de verdade — pontos identicos em x/y/z zerariam a
+    largura dos ombros e testariam so o caminho degenerado da normalizacao."""
+    pontos = [SimpleNamespace(x=0.5 + i / 100, y=0.4 + i / 90, z=i / 200) for i in range(33)]
+    pontos[LANDMARK_OMBRO_ESQUERDO] = SimpleNamespace(x=0.62, y=0.45, z=0.02)
+    pontos[LANDMARK_OMBRO_DIREITO] = SimpleNamespace(x=0.38, y=0.46, z=0.03)
+    return SimpleNamespace(pose_landmarks=pontos)
 
 
 def pessoa_sem_pose():
@@ -19,14 +28,14 @@ def pessoa_sem_pose():
 
 
 class ModeloFalso:
-    classes_ = np.array(["atento", "desatento", "usando_celular"])
+    classes_ = np.array(["atento", "desatento"])
 
     def predict_proba(self, X):
         return np.array(
             [
-                [0.90, 0.05, 0.05],  # confiante em "atento"
-                [0.40, 0.35, 0.25],  # incerto -> deve virar indeterminado
-                [0.50, 0.30, 0.20],  # exatamente no limiar -> deve passar
+                [0.90, 0.10],  # confiante em "atento"
+                [0.45, 0.55],  # incerto -> deve virar indeterminado
+                [0.60, 0.40],  # exatamente no limiar -> deve passar
             ]
         )
 
@@ -59,7 +68,14 @@ def test_lista_vazia_devolve_lista_vazia(classificador):
 
 def test_pessoa_com_pose_recebe_alguma_classe_conhecida(classificador):
     rotulos = classificador.classificar_lote([pessoa_com_pose()])
-    assert rotulos[0] in ("atento", "desatento", "usando_celular", ROTULO_INDETERMINADO)
+    assert rotulos[0] in ("atento", "desatento", ROTULO_INDETERMINADO)
+
+
+def test_modelo_em_producao_nao_classifica_celular(classificador):
+    """Uso de celular e' decidido pelo YOLO em cupcam/analytics/celular.py, que
+    sobrescreve o rotulo depois. Se o .pkl voltar a ter essa classe, o
+    classificador de pose passa a opinar sobre celular por conta propria."""
+    assert set(classificador.modelo.classes_) == {"atento", "desatento"}
 
 
 def test_ordem_e_preservada_com_mistura_de_casos(classificador):

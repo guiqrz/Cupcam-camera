@@ -3,14 +3,67 @@ from pathlib import Path
 
 import pandas as pd
 from sklearn.ensemble import RandomForestClassifier
-from sklearn.model_selection import train_test_split
-from sklearn.metrics import accuracy_score
+from sklearn.metrics import balanced_accuracy_score, classification_report
 
-from cupcam.config import LANDMARKS_POSE_PERNAS
+from cupcam.analytics.features_pose import calcular_features_dataframe
 
 CONFIGURACAO = "pose"  # precisa bater com o usado no collect_data.py
 PASTA_TOOLS = Path("tools")
 MODELO_PATH = Path(f"models/body_language_{CONFIGURACAO}.pkl")
+
+# O classificador de pose nao decide mais uso de celular: quem decide e' o YOLO,
+# em cupcam/analytics/celular.py, que so marca "usando_celular" quando ve um
+# celular perto do pulso e sobrescreve o rotulo depois. Motivo medido em
+# 19/08/2026: "desatento" e "usando_celular" sao a MESMA postura pro esqueleto
+# (o nariz difere 0,003), entao manter as duas classes so confundia o modelo.
+# Descartar essas linhas (em vez de remapea-las pra "desatento") vale +10,7pp na
+# validacao por pessoa — remapear ensinaria o modelo que a postura de celular e'
+# desatencao, reintroduzindo a mesma confusao.
+CLASSE_DESCARTADA = "usando_celular"
+
+
+def _validar_por_pessoa(dados_por_arquivo):
+    """Treina em N-1 arquivos de coleta e testa no que sobrou, girando todos.
+
+    Cada CSV e' uma sessao/pessoa diferente, entao esta e' a unica medida
+    honesta de "acerta em gente que nunca viu". Um train_test_split aleatorio
+    infla o numero porque a coleta grava a 15 FPS: frames vizinhos sao quase
+    identicos e caem dos dois lados da divisao (imprimia 96,75% para um modelo
+    que acertava 51% numa pessoa nova).
+    """
+    if len(dados_por_arquivo) < 2:
+        print(
+            "Aviso: so ha um arquivo de coleta, entao nao da pra medir acerto em "
+            "pessoa nova. Colete com outra pessoa para saber se o modelo generaliza."
+        )
+        return
+
+    nomes = sorted(dados_por_arquivo)
+    print("\nValidacao por pessoa (treina nos outros arquivos, testa neste):")
+    pontuacoes = []
+    for nome_teste in nomes:
+        teste = dados_por_arquivo[nome_teste]
+        treino = pd.concat(
+            [dados_por_arquivo[n] for n in nomes if n != nome_teste], ignore_index=True
+        )
+        if treino["classe"].nunique() < 2 or teste["classe"].nunique() < 2:
+            print(f"  {nome_teste}: pulado (menos de 2 classes de um dos lados)")
+            continue
+
+        modelo = RandomForestClassifier(min_samples_leaf=5, random_state=42)
+        modelo.fit(calcular_features_dataframe(treino), treino["classe"])
+        previsoes = modelo.predict(calcular_features_dataframe(teste))
+        pontuacao = balanced_accuracy_score(teste["classe"], previsoes)
+        pontuacoes.append(pontuacao)
+        print(f"  {nome_teste}: {pontuacao:.1%} (balanced accuracy, {len(teste)} linhas)")
+        print(classification_report(teste["classe"], previsoes, digits=3, zero_division=0))
+
+    if pontuacoes:
+        print(f"Media: {sum(pontuacoes) / len(pontuacoes):.1%}")
+        print(
+            "Este e' o numero que importa - e' o que o modelo deve acertar num "
+            "aluno que nunca entrou no treino."
+        )
 
 
 def main():
@@ -20,38 +73,44 @@ def main():
         return
 
     print(f"Arquivos combinados: {[a.name for a in arquivos_csv]}")
-    dados = pd.concat([pd.read_csv(a) for a in arquivos_csv], ignore_index=True)
-    print("Exemplos por classe:")
+
+    dados_por_arquivo = {}
+    for arquivo in arquivos_csv:
+        parcial = pd.read_csv(arquivo)
+        descartadas = (parcial["classe"] == CLASSE_DESCARTADA).sum()
+        parcial = parcial[parcial["classe"] != CLASSE_DESCARTADA]
+        if descartadas:
+            print(f"  {arquivo.name}: {descartadas} linhas de '{CLASSE_DESCARTADA}' descartadas")
+        if not parcial.empty:
+            dados_por_arquivo[arquivo.name] = parcial
+
+    if not dados_por_arquivo:
+        print(f"Nada sobrou depois de descartar '{CLASSE_DESCARTADA}'. Colete mais dados.")
+        return
+
+    dados = pd.concat(dados_por_arquivo.values(), ignore_index=True)
+    print("\nExemplos por classe:")
     print(dados["classe"].value_counts())
 
     if dados["classe"].nunique() < 2:
         print("Erro: e preciso pelo menos 2 classes diferentes para treinar. Colete mais dados com tools/collect_data.py.")
         return
 
-    colunas_pernas = [f"pose_{eixo}{i}" for i in LANDMARKS_POSE_PERNAS for eixo in ("x", "y", "z")]
-    X = dados.drop(columns=["classe"] + colunas_pernas)
-    y = dados["classe"]
-
-    X_treino, X_teste, y_treino, y_teste = train_test_split(
-        X, y, test_size=0.3, random_state=42, stratify=y
-    )
+    _validar_por_pessoa(dados_por_arquivo)
 
     # min_samples_leaf evita que as arvores decorem casos bem especificos de uma
     # sessao de coleta unica — forca splits menos especificos, generalizando melhor
-    # pra condicoes ao vivo diferentes da sessao de treino (custa um pouco de
-    # acuracia no proprio conjunto de teste).
-    modelo = RandomForestClassifier(min_samples_leaf=5)
-    modelo.fit(X_treino, y_treino)
-
-    previsoes = modelo.predict(X_teste)
-    acuracia = accuracy_score(y_teste, previsoes)
-    print(f"Acuracia no conjunto de teste: {acuracia:.2%}")
+    # pra condicoes ao vivo diferentes da sessao de treino.
+    print("\nTreinando o modelo final com todos os arquivos...")
+    modelo = RandomForestClassifier(min_samples_leaf=5, random_state=42)
+    modelo.fit(calcular_features_dataframe(dados), dados["classe"])
 
     MODELO_PATH.parent.mkdir(parents=True, exist_ok=True)
     with open(MODELO_PATH, "wb") as f:
         pickle.dump(modelo, f)
 
     print(f"Modelo salvo em: {MODELO_PATH}")
+    print("Reinicie o cupcam.main - o .pkl so e' lido quando o sistema sobe.")
 
 
 if __name__ == "__main__":
