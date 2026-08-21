@@ -56,6 +56,69 @@ def test_ler_estado_iniciando_pid_vivo_sem_json(caminhos, monkeypatch):
     assert "turma" not in estado
 
 
+def test_ler_estado_iniciando_quando_o_json_e_da_sessao_ANTERIOR(caminhos, monkeypatch):
+    """O arquivo existe, mas descreve a captura que acabou de ser desligada.
+
+    Cenario real (21/08/2026): o professor desliga, escolhe OUTRA turma e liga
+    de novo. O processo novo leva ~10s pra escrever o primeiro estado (boot do
+    YOLO + insightface), e nessa janela o estado_camera.json ainda e' o da
+    sessao passada — com a turma passada.
+
+    Sem esta regra a API respondia rodando:True com a turma ERRADA por ate' 27s
+    medidos, e a tela mostrava "32TB - Teste rodando ha 3 minutos" pra quem
+    tinha acabado de escolher 21TC. Pior que uma tela vazia: o professor
+    acredita no que le'.
+
+    O pid dentro do JSON e' o que denuncia: se nao e' o processo que estamos
+    rodando agora, o estado e' de outra captura.
+    """
+    caminhos["estado"].write_text(
+        json.dumps({"pid": 111, "turma": {"id": 2, "nome": "32TB - Teste"}, "sessao_id": 51}),
+        encoding="utf-8",
+    )
+    caminhos["pid"].write_text("222", encoding="utf-8")  # processo NOVO
+    monkeypatch.setattr(cc, "_pid_vivo", lambda pid: True)
+
+    estado = cc.ler_estado()
+    assert estado["rodando"] is False
+    assert estado["iniciando"] is True
+    # A turma velha NAO pode vazar pra tela.
+    assert "turma" not in estado
+    assert "sessao_id" not in estado
+
+
+def test_ler_estado_rodando_quando_o_json_e_do_processo_atual(caminhos, monkeypatch):
+    """O contraponto do teste acima: pid do JSON == pid gravado, entao o estado
+    e' desta captura e vale."""
+    caminhos["estado"].write_text(
+        json.dumps({"pid": 222, "turma": {"id": 13, "nome": "21TC"}, "sessao_id": 52}),
+        encoding="utf-8",
+    )
+    caminhos["pid"].write_text("222", encoding="utf-8")
+    monkeypatch.setattr(cc, "_pid_vivo", lambda pid: True)
+
+    estado = cc.ler_estado()
+    assert estado["rodando"] is True
+    assert estado["turma"]["nome"] == "21TC"
+
+
+def test_ler_estado_aceita_json_sem_pid(caminhos, monkeypatch):
+    """Estado escrito por uma versao anterior, sem o campo pid.
+
+    Nao da pra provar que e' de outra captura, e recusar deixaria a tela em
+    "iniciando" pra sempre depois de atualizar o CUPCAM com a camera ligada.
+    Na duvida, o estado fresco vale — e' o comportamento de antes desta regra.
+    """
+    caminhos["estado"].write_text(json.dumps({"fps": 9.0, "sessao_id": 6}), encoding="utf-8")
+    caminhos["pid"].write_text("222", encoding="utf-8")
+    monkeypatch.setattr(cc, "_pid_vivo", lambda pid: True)
+    monkeypatch.setattr(cc, "_estado_fresco", lambda est: True)
+
+    estado = cc.ler_estado()
+    assert estado["rodando"] is True
+    assert estado["fps"] == 9.0
+
+
 def test_ligar_dispara_processo_e_grava_pid(caminhos, monkeypatch):
     chamadas = []
 

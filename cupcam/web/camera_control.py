@@ -256,6 +256,32 @@ def _limpar_pid():
         pass
 
 
+def _estado_de_outra_captura(estado):
+    """O estado no disco descreve uma captura que nao e' a que roda agora?
+
+    POR QUE EXISTE (21/08/2026): o professor desliga, escolhe OUTRA turma e liga
+    de novo. O processo novo leva ~10s pra escrever o primeiro estado (boot do
+    YOLO + insightface), e nessa janela o estado_camera.json ainda e' o da
+    sessao passada. Sem esta checagem, a API respondia rodando:True com a turma
+    ERRADA por ate' 27s medidos — a tela dizia "32TB - Teste rodando ha 3
+    minutos" pra quem tinha acabado de escolher 21TC.
+
+    E' pior que uma tela vazia: nada denuncia o erro, entao o professor acredita
+    no que le'. Melhor dizer "iniciando" por 10s do que mentir por 27.
+
+    O pid dentro do JSON e' quem denuncia: cada captura escreve o proprio. Se
+    nao bate com o pid gravado em camera.pid, o estado e' de outra.
+
+    JSON sem o campo pid nao conta como de outra captura: foi escrito por uma
+    versao anterior do CUPCAM, e recusa-lo deixaria a tela em "iniciando" pra
+    sempre depois de uma atualizacao com a camera ligada.
+    """
+    pid_do_estado = estado.get("pid")
+    if pid_do_estado is None:
+        return False
+    return pid_do_estado != _pid_gravado()
+
+
 def ler_estado():
     """Estado ao vivo pro app. Tres situacoes:
 
@@ -271,7 +297,9 @@ def ler_estado():
     if not _camera_ativa():
         return {"rodando": False}
     estado = _ler_json_estado()
-    if not estado:
-        # Processo vivo, mas ainda sem o primeiro estado escrito: esta iniciando.
+    if not estado or _estado_de_outra_captura(estado):
+        # Processo vivo, mas ainda sem o primeiro estado DESTA captura escrito:
+        # esta iniciando. Os dois casos caem aqui de proposito — ver
+        # _estado_de_outra_captura.
         return {"rodando": False, "iniciando": True}
     return {"rodando": True, **estado}
