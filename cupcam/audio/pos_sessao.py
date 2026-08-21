@@ -133,6 +133,31 @@ def processar_audio_da_sessao(
         logger.warning(f"[audio] falha ao abrir a transcricao da sessao {sessao_id}: {erro!r}")
         return None
 
+    # SOBE AGORA, com a linha ainda em 'transcrevendo' (21/08/2026).
+    #
+    # Sem esta sincronizacao a aula com audio so' chegava ao site quando TUDO
+    # terminava — carregar o modelo (~670 MB), transcrever, chamar o Gemini pro
+    # conteudo. Minutos em que o professor abria o relatorio e nao via a aula
+    # que acabara de dar, sem nada explicando a ausencia.
+    #
+    # A tela ja' sabe mostrar 'transcrevendo' ("Transcrevendo o áudio… Esta tela
+    # atualiza sozinha", com o ponto pulsando e recarga automatica): o que
+    # faltava era o estado CHEGAR nela. Uma aula visivel dizendo "estou
+    # processando" e' melhor que uma aula ausente.
+    #
+    # sem_falhar porque a rede aqui nao pode derrubar a transcricao: se falhar,
+    # a sincronizacao do fim sobe tudo junto, que e' o comportamento de antes.
+    try:
+        from cupcam.persistencia.sincronizacao import sincronizar_sem_falhar as _subir
+
+        if _subir() is not None:
+            logger.info(
+                f"[turso] sessao {sessao_id} publicada como 'transcrevendo' — "
+                "a aula ja' aparece no site enquanto o audio e' processado"
+            )
+    except Exception as erro:
+        logger.warning(f"[turso] nao deu pra publicar o estado 'transcrevendo': {erro!r}")
+
     try:
         resultado = transcrever(caminho_wav)
     except Exception as erro:
