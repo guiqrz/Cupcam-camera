@@ -332,7 +332,10 @@ def test_inicializar_banco_adiciona_coluna_foto_thumb(banco_temporario):
         conn.execute("DROP TABLE alunos")
         conn.execute("CREATE TABLE alunos (ra TEXT PRIMARY KEY, nome TEXT, turma_id INTEGER)")
 
-    banco.inicializar_banco()
+    # forcar=True porque o schema mudou POR FORA, depois de a fixture ja' ter
+    # migrado: a marca de "ja' migrei nesta execucao" nao tem como saber disso.
+    # E' o unico caso do projeto assim — em producao o schema so' muda por aqui.
+    banco.inicializar_banco(forcar=True)
 
     with banco.get_connection() as conn:
         colunas = {linha["name"] for linha in conn.execute("PRAGMA table_info(alunos)").fetchall()}

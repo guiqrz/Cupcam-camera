@@ -7,6 +7,7 @@ Sem prioridade, sem categoria e sem turma DE PROPOSITO — ver o comentario da
 tabela em banco.py. A ausencia e' o desenho, nao falta de implementacao.
 """
 
+import contextlib
 from datetime import datetime
 
 from cupcam.persistencia.banco import get_connection, inicializar_banco
@@ -29,7 +30,7 @@ class LembreteInexistenteError(ValueError):
     """Lembrete nao encontrado. Vira 404 na camada web."""
 
 
-def listar():
+def listar(conn=None):
     """Todos os lembretes: abertos primeiro, mais recentes no topo.
 
     `feito` sai como bool de verdade — o SQLite guarda 0/1, mas quem consome
@@ -43,7 +44,11 @@ def listar():
     quanto a escrita, e mais cedo: listar e' a PRIMEIRA coisa que a tela chama.
     """
     inicializar_banco()
-    with get_connection() as conn:
+    # conn de fora reusa a conexao de quem chamou: com o banco na nuvem cada
+    # conexao custa uma viagem de rede (~2s medidos), e /visao-geral abria tres
+    # pra montar uma tela so'.
+    gerenciador = get_connection() if conn is None else contextlib.nullcontext(conn)
+    with gerenciador as conn:
         linhas = conn.execute(
             "SELECT id, texto, data, feito, criado_em FROM lembretes "
             "ORDER BY feito ASC, criado_em DESC"

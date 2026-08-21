@@ -29,6 +29,7 @@ from cupcam.persistencia.banco import (
     buscar_aula_atual,
     buscar_turma_por_id,
     encerrar_sessao,
+    forcar_banco_local,
     inicializar_banco,
     iniciar_sessao,
     ler_inicio_da_sessao,
@@ -366,6 +367,21 @@ def _configurar_logging():
 
 def main():
     logger = _configurar_logging()
+
+    # A CAPTURA LE E GRAVA NO ARQUIVO LOCAL, sempre — mesmo nesta maquina, onde
+    # CUPCAM_TURSO_URL existe no ambiente permanente do Windows por causa da
+    # sincronizacao.
+    #
+    # Sem esta linha, toda consulta desta captura vira requisicao de rede: foi
+    # medido em 21/08/2026 em 1,7-2,4s por consulta, e o processo travava em
+    # ler_inicio_da_sessao antes de escrever o primeiro estado_camera.json — a
+    # tela de Camera ficava em "ligando" pra sempre, sem erro em lugar nenhum.
+    # Durante a aula seria pior: escrita por rede a cada frame perde dado quando
+    # o Wi-Fi oscila, que e' o motivo de a captura ser local desde o inicio.
+    #
+    # Nao apaga CUPCAM_TURSO_URL: sincronizar_sem_falhar, no fim da sessao,
+    # continua achando o destino pela mesma variavel (ver ha_nuvem no banco.py).
+    forcar_banco_local()
 
     # A API (cupcam.web.camera_control) para a captura enviando CTRL_BREAK_EVENT
     # a este processo. No Windows, esse evento chega como SIGBREAK — que por

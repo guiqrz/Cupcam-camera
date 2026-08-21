@@ -43,6 +43,7 @@ from cupcam.persistencia.banco import (
     TURSO_TOKEN,
     TURSO_URL,
     inicializar_banco,
+    ha_nuvem,
     usando_turso,
 )
 
@@ -199,7 +200,10 @@ def sincronizar(conn_local=None, conn_nuvem=None):
     Levanta ErroDeSincronizacao quando a nuvem nao esta configurada — subir sem
     destino seria um sucesso silencioso, que e' pior que o erro.
     """
-    if conn_nuvem is None and not usando_turso():
+    # ha_nuvem, e nao usando_turso: sincronizar e' justamente o que se faz QUANDO
+    # as leituras correntes sao locais (a camera com a trava ligada). Perguntar
+    # usando_turso aqui recusaria sincronizar no unico caso que importa.
+    if conn_nuvem is None and not ha_nuvem():
         raise ErroDeSincronizacao(
             "CUPCAM_TURSO_URL nao esta definida — nao ha' pra onde sincronizar."
         )
@@ -253,9 +257,10 @@ def sincronizar_sem_falhar():
     sincronizacao e' completa, entao a proxima sobe tudo o que esta faltando,
     incluindo a aula que nao subiu agora.
     """
-    if not usando_turso():
+    if not ha_nuvem():
         # Sem nuvem configurada nao ha' o que sincronizar. Nao e' erro: e' o
-        # modo padrao de quem roda so' local.
+        # modo padrao de quem roda so' local. (ha_nuvem, e nao usando_turso: a
+        # camera chama isto COM a trava do banco local ligada.)
         return None
     try:
         return sincronizar()
@@ -271,9 +276,17 @@ def preparar_banco_na_nuvem():
     ja' aponta pra nuvem quando CUPCAM_TURSO_URL esta definida. Manter um schema
     separado aqui seria uma segunda fonte da verdade pra divergir da primeira.
     """
+    # AQUI e' usando_turso de proposito, ao contrario dos dois acima: esta funcao
+    # ESCREVE via get_connection(), entao o que importa e' pra onde as escritas
+    # correntes vao. Com a trava do banco local ligada, o schema nasceria no
+    # arquivo — que e' exatamente o que a mensagem abaixo alerta.
     if not usando_turso():
         raise ErroDeSincronizacao(
-            "CUPCAM_TURSO_URL nao esta definida — inicializar_banco() criaria o "
-            "schema no arquivo LOCAL, nao na nuvem."
+            "CUPCAM_TURSO_URL nao esta definida (ou o banco local esta forcado) — "
+            "inicializar_banco() criaria o schema no arquivo LOCAL, nao na nuvem."
         )
-    inicializar_banco()
+    # forcar=True: o destino na nuvem e' recem-criado e nunca foi migrado, mas a
+    # marca de inicializar_banco e' por PROCESSO — se algo ja' migrou o banco
+    # local nesta execucao, a chamada sairia sem fazer nada e o schema nunca
+    # nasceria la'.
+    inicializar_banco(forcar=True)

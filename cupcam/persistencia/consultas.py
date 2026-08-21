@@ -21,6 +21,7 @@ do payload de "presenca_padrao" (que ja e' assim por design em insights.py). Met
 de comportamento (atento/desatento/usando_celular) sao sempre coletivas e anonimas.
 """
 
+import contextlib
 import datetime
 import json
 
@@ -670,7 +671,7 @@ def montar_aulas_da_turma(turma_id):
     }
 
 
-def montar_semana_do_professor(turma_id=None):
+def montar_semana_do_professor(turma_id=None, conn=None):
     """Grade agrupada por dia da semana, pro bloco "Sua semana" da tela Minhas Aulas.
 
     turma_id None = todas as turmas (estado "Todas as turmas"); com um id, so' a
@@ -687,7 +688,12 @@ def montar_semana_do_professor(turma_id=None):
     tela esta mostrando, e a tela e' quem sabe disso); cravar aqui obrigaria esta
     funcao a receber um parametro de semana so' pra formatar texto.
     """
-    with get_connection() as conn:
+    # conn de fora reusa a conexao de quem chamou (ver montar_visao_geral). Com o
+    # banco na nuvem cada conexao e' uma viagem de rede — medida em ~2s — e esta
+    # funcao roda DENTRO do `with` de la'. contextlib.nullcontext deixa o mesmo
+    # `with` servir aos dois casos sem duplicar o corpo da consulta.
+    gerenciador = get_connection() if conn is None else contextlib.nullcontext(conn)
+    with gerenciador as conn:
         if turma_id is None:
             linhas = conn.execute(
                 _SELECT_DA_GRADE + " ORDER BY a.dia_semana, a.hora_inicio, t.nome"
@@ -716,7 +722,7 @@ def montar_semana_do_professor(turma_id=None):
 MATERIA_NAO_INFORMADA = "sem materia"
 
 
-def montar_visao_geral():
+def montar_visao_geral(conn=None):
     """Estado "Todas as turmas" da tela Minhas Aulas — os numeros do topo.
 
     Rota gorda: devolve tudo numa requisicao (numeros + semana + lembretes).
@@ -734,7 +740,10 @@ def montar_visao_geral():
        MATERIA_NAO_INFORMADA, nunca a descarta. Descartar faria as fatias somarem
        menos que o total de aulas logo acima, no mesmo cartao.
     """
-    with get_connection() as conn:
+    # conn de fora: a rota /visao-geral abre UMA conexao e passa a mesma pra ca'
+    # e pra lembretes.listar. Ver o comentario la'.
+    gerenciador = get_connection() if conn is None else contextlib.nullcontext(conn)
+    with gerenciador as conn:
         total_alunos = conn.execute("SELECT COUNT(*) AS n FROM alunos").fetchone()["n"]
         total_turmas = conn.execute("SELECT COUNT(*) AS n FROM turmas").fetchone()["n"]
 
@@ -780,7 +789,8 @@ def montar_visao_geral():
         "aulas_por_materia": aulas_por_materia,
         "horas_em_sala": round(segundos_totais / 3600, 1),
         "sessoes_em_aberto": sessoes_em_aberto,
-        "semana": montar_semana_do_professor(),
+        # A MESMA conexao, e nao uma nova: esta linha roda dentro do `with` acima.
+        "semana": montar_semana_do_professor(conn=conn),
     }
 
 

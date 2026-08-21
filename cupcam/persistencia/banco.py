@@ -381,10 +381,51 @@ CREATE TABLE IF NOT EXISTS continuidade_cache (
 TURSO_URL = os.environ.get("CUPCAM_TURSO_URL", "").strip()
 TURSO_TOKEN = os.environ.get("CUPCAM_TURSO_TOKEN", "").strip()
 
+# Forca a LEITURA/ESCRITA a usar o arquivo local, mesmo com a nuvem configurada.
+#
+# POR QUE EXISTE (21/08/2026): a regra "a camera usa o arquivo local" estava
+# escrita so' no comentario acima, e dependia de CUPCAM_TURSO_URL nao existir
+# na maquina da camera. Mas ela e' variavel de ambiente PERMANENTE do Windows:
+# uma vez definida pra sincronizacao, vaza pra tudo que roda ali — inclusive
+# cupcam.main. O sintoma medido: cada consulta levava 1,7-2,4s pela rede, o
+# main travava em ler_inicio_da_sessao antes de escrever o primeiro
+# estado_camera.json, e a tela de Camera ficava em "ligando" pra sempre.
+#
+# Nao da pra resolver apagando a variavel: a sincronizacao PRECISA dela pra
+# saber pra onde subir. Por isso a separacao e' entre duas perguntas diferentes:
+#
+#   usando_turso()   as leituras/escritas correntes vao pra nuvem?
+#   ha_nuvem()       existe nuvem configurada pra sincronizar depois?
+#
+# cupcam.main liga esta trava no topo, antes de qualquer consulta.
+_FORCAR_BANCO_LOCAL = False
+
+
+def forcar_banco_local():
+    """Faz get_connection() usar o arquivo local ate o fim do processo.
+
+    Chamada por cupcam.main na largada. Nao mexe em TURSO_URL/TURSO_TOKEN, entao
+    a sincronizacao do fim da aula continua achando o destino na nuvem.
+    """
+    global _FORCAR_BANCO_LOCAL
+    _FORCAR_BANCO_LOCAL = True
+
+
+def ha_nuvem():
+    """Existe nuvem configurada? Independe da trava do banco local.
+
+    E' o que a sincronizacao deve perguntar: ela sobe pra nuvem justamente
+    QUANDO o processo esta lendo e gravando local.
+    """
+    return bool(TURSO_URL)
+
 
 def usando_turso():
-    """A conexao vai pra nuvem? So' quando a URL esta definida no ambiente."""
-    return bool(TURSO_URL)
+    """As leituras/escritas correntes vao pra nuvem?
+
+    Falso quando a trava do banco local esta ligada, mesmo com a URL definida.
+    """
+    return bool(TURSO_URL) and not _FORCAR_BANCO_LOCAL
 
 
 @contextlib.contextmanager
@@ -762,7 +803,44 @@ def _migrar_unique_nome_da_turma(conn):
     )
 
 
-def inicializar_banco():
+# Ja' migramos nesta execucao? Ver inicializar_banco.
+_MIGRACAO_APLICADA = False
+
+
+def esquecer_migracao_aplicada():
+    """Faz a proxima inicializar_banco() migrar de novo.
+
+    Existe pro teste: cada teste monta um banco novo (tmp_path, :memory:), e sem
+    isto o segundo veria a marca deixada pelo primeiro e pularia a criacao do
+    schema. Producao nunca chama — la' o processo migra uma vez e pronto.
+    """
+    global _MIGRACAO_APLICADA
+    _MIGRACAO_APLICADA = False
+
+
+def inicializar_banco(forcar=False):
+    """Cria o schema e aplica as migracoes pendentes. Uma vez por processo.
+
+    POR QUE A MARCA (21/08/2026): as funcoes de gestao chamam isto ANTES de toda
+    leitura — lembretes.listar() e' o caso vivo, e a razao e' boa (a API nao
+    migra ao subir, e um banco antigo quebraria com "no such table"). Com o
+    arquivo local isso custava ~0ms e ninguem via.
+    
+    Contra o Turso o mesmo codigo virou o gargalo do site: sao 11 migracoes, e
+    cada `PRAGMA table_info` / `ALTER TABLE` e' uma viagem de rede completa. Foi
+    medido em 21/08/2026: /visao-geral abria 4 conexoes (~8s pela rede) e
+    /aulas, que soma /turmas + /visao-geral, levava 6s no site no ar.
+    
+    Migrar e' idempotente por natureza — a segunda passada no mesmo processo nao
+    tem o que fazer. A marca so' evita PERGUNTAR de novo pela rede.
+    
+    forcar=True refaz mesmo assim, pra quem precisa garantir (preparar_banco_na_
+    nuvem, que cria o schema num destino recem-criado).
+    """
+    global _MIGRACAO_APLICADA
+    if _MIGRACAO_APLICADA and not forcar:
+        return
+
     with get_connection() as conn:
         conn.executescript(SCHEMA)
         _migrar_coluna_foto_thumb(conn)
@@ -779,6 +857,11 @@ def inicializar_banco():
         # tabela turmas (DROP + RENAME), e indice criado antes dela morreria
         # junto com a tabela velha, sem erro nenhum pra avisar.
         _migrar_unique_nome_da_turma(conn)
+
+    # So' depois de tudo ter passado: uma excecao no meio deixa a marca falsa, e
+    # a proxima chamada retomaria de onde parou em vez de pular um banco meio
+    # migrado.
+    _MIGRACAO_APLICADA = True
 
 
 def buscar_aula_atual(sala_id):

@@ -21,6 +21,24 @@ def log_isolado(monkeypatch, tmp_path):
     monkeypatch.setattr(m, "LOG_PATH", str(tmp_path / "teste_cupcam.log"))
 
 
+@pytest.fixture(autouse=True)
+def migracao_do_zero():
+    """Cada teste comeca sem a marca de "ja' migrei nesta execucao".
+
+    inicializar_banco() memoiza pra nao repetir 11 migracoes por requisicao
+    contra o Turso (ver o docstring dela). Nos testes isso seria veneno: o
+    segundo teste apontaria pra um banco novo e vazio, veria a marca do
+    primeiro e pularia a criacao do schema, quebrando com "no such table".
+
+    autouse: vale pra TODO teste, inclusive os que criam banco sem passar pela
+    fixture banco_temporario (:memory:, tmp_path proprio). Depender de cada um
+    lembrar de resetar seria uma armadilha esperando o proximo teste novo.
+    """
+    banco.esquecer_migracao_aplicada()
+    yield
+    banco.esquecer_migracao_aplicada()
+
+
 @pytest.fixture
 def banco_temporario(monkeypatch, tmp_path):
     """Aponta o banco pra um arquivo temporario isolado (limpo automaticamente pelo pytest)."""
