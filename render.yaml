@@ -47,8 +47,13 @@ services:
       - key: CUPCAM_EXPOSTA
         value: "1"
       # A MESMA chave precisa estar na Vercel (variavel CUPCAM_API_KEY do site).
+      #
       # generateValue: true faz o Render sortear uma chave forte no primeiro
-      # deploy; ela fica visivel no painel pra copiar pro site.
+      # deploy. ⚠️ Em 20/08/2026 ela NAO apareceu na aba Environment do servico
+      # criado por Blueprint — se nao achar, o caminho pratico e' definir uma
+      # chave propria no painel (Environment > Edit), que e' preciso ter em maos
+      # pra por na Vercel de qualquer jeito. Gerar uma com:
+      #   py -c "import secrets; print(secrets.token_urlsafe(32))"
       - key: CUPCAM_API_KEY
         generateValue: true
 

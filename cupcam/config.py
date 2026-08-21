@@ -178,6 +178,41 @@ INTERVALO_VERIFICACAO_ENTRADA_SEGUNDOS = 10
 CHAVE_DE_DESENVOLVIMENTO = "cupcam-dev-trocar-no-dia"
 API_KEY = os.environ.get("CUPCAM_API_KEY", CHAVE_DE_DESENVOLVIMENTO)
 
+# Chave SEPARADA pra instancia que roda no notebook (20/08/2026).
+#
+# Desde que a API foi pro Render, existem DUAS instancias no ar ao mesmo tempo:
+#
+#   - a da NUVEM, que le o banco no Turso e serve 50 das 61 rotas;
+#   - a do NOTEBOOK, exposta por tunel, que existe so' pelas rotas de camera —
+#     ligar/desligar a captura e ler o estado ao vivo. Elas disparam um processo
+#     e leem um arquivo LOCAIS, entao nenhuma nuvem consegue atende-las.
+#
+# Por que nao a mesma chave nos dois: a do notebook viaja por um tunel publico
+# que sobe e desce todo dia de aula, e fica no ambiente de uma maquina de uso
+# pessoal. Se ela vazar com o valor unico, quem a pegar le o banco inteiro na
+# nuvem — nome e RA de todo aluno da escola.
+#
+# E ela nao abre o banco NEM PELO NOTEBOOK: o alcance dela para nas rotas
+# /camera/*, que so' ligam e desligam a captura. Sem esse limite as duas chaves
+# seriam burocracia — protegeriam o Render e deixariam a mesma porta aberta do
+# outro lado. Quem aplica o limite e' `exigir_chave`, em cupcam/web/api.py.
+#
+# Vazia (o padrao) desliga o segundo caminho por completo: quem nao definiu a
+# variavel segue com UMA chave, exatamente como antes desta mudanca.
+CAMERA_API_KEY = os.environ.get("CUPCAM_CAMERA_API_KEY", "").strip()
+
+
+def ha_chave_de_camera():
+    """A chave separada da camera esta configurada e e' utilizavel?
+
+    A chave de desenvolvimento nunca conta: aceita-la daria, de graca, uma
+    credencial publicada no repositorio a uma instancia exposta na internet.
+
+    Nao decide se uma requisicao passa — quem faz isso e' `exigir_chave`, que
+    tambem checa se a ROTA e' de camera e mantem a comparacao constant-time.
+    """
+    return bool(CAMERA_API_KEY) and CAMERA_API_KEY != CHAVE_DE_DESENVOLVIMENTO
+
 # A API so' pode subir exposta com uma chave de verdade.
 #
 # O default acima esta neste arquivo, que esta no Git: quem clonar o repo sabe

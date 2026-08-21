@@ -34,6 +34,7 @@ from fastapi import (
     Form,
     Header,
     HTTPException,
+    Request,
     UploadFile,
 )
 from fastapi.middleware.cors import CORSMiddleware
@@ -244,19 +245,58 @@ class LimitadorDeCorpo:
         await send({"type": "http.response.body", "body": corpo})
 
 
-def exigir_chave(x_api_key: str = Header(default="")):
+# Prefixo das rotas que a chave da camera alcanca. Regra por CAMINHO, e nao uma
+# lista de rotas marcadas a mao: uma rota de camera criada amanha entra no escopo
+# certo sozinha, enquanto uma lista esquecida deixaria a porta do banco aberta em
+# silencio — e o erro so' apareceria num vazamento.
+PREFIXO_ROTAS_DE_CAMERA = "/camera/"
+
+
+def exigir_chave(request: Request, x_api_key: str = Header(default="")):
     """Barra qualquer requisicao sem a chave secreta (dado pessoal na resposta).
 
     O FastAPI mapeia o parametro x_api_key pro header X-API-Key sozinho.
-    Comparacao com o API_KEY importado no topo do modulo — os testes trocam
-    cupcam.web.api.API_KEY por monkeypatch.
+
+    DUAS CHAVES COM ALCANCES DIFERENTES (20/08/2026):
+
+      API_KEY         a chave da nuvem. Abre TODAS as rotas.
+      CAMERA_API_KEY  a chave do notebook. Abre SO' as rotas /camera/*.
+
+    O alcance menor e' o ponto da separacao, nao um detalhe. A instancia do
+    notebook fica exposta por um tunel publico que sobe e desce todo dia de
+    aula, numa maquina de uso pessoal; ela existe apenas pra ligar e desligar a
+    captura. Se a chave dela abrisse o resto, um vazamento no tunel entregaria
+    nome e RA de todo aluno da escola — e as duas chaves teriam virado
+    burocracia, protegendo so' o Render.
+
+    Uma requisicao com a chave da camera em /turmas leva 401, igual a quem nao
+    mandou chave nenhuma.
 
     secrets.compare_digest em vez de != : comparacao constant-time, evita
     vazar por timing quantos caracteres do inicio da chave estao corretos.
     Header ausente vira "" (default do Header acima), entao x_api_key nunca
     e' None aqui — compare_digest exige os dois lados str (ou os dois bytes).
+
+    O laco percorre TODAS as chaves mesmo depois de acertar uma (`ou` acumulado
+    em vez de `return` no primeiro acerto): sair cedo faria o tempo de resposta
+    revelar QUAL das duas chaves casou, que e' exatamente o vazamento por timing
+    que o compare_digest existe pra evitar.
     """
-    if not secrets.compare_digest(x_api_key, API_KEY):
+    # API_KEY vem do atributo deste modulo (monkeypatch dos testes); a segunda
+    # chave vem de config, que nenhum teste precisa trocar.
+    aceitas = [API_KEY]
+    # A chave da camera so' entra na lista quando a rota pedida e' de camera.
+    # Fora dai ela nem e' comparada, entao vale exatamente como uma chave errada.
+    if (
+        request.url.path.startswith(PREFIXO_ROTAS_DE_CAMERA)
+        and config.ha_chave_de_camera()
+    ):
+        aceitas.append(config.CAMERA_API_KEY)
+
+    valida = False
+    for chave in aceitas:
+        valida = secrets.compare_digest(x_api_key, chave) or valida
+    if not valida:
         raise HTTPException(status_code=401, detail="chave de API ausente ou invalida")
 
 
@@ -530,8 +570,15 @@ def visao_geral():
     # antes de 13/08/2026 ainda nao existem. Invertendo as duas linhas, o GET
     # quebra com "no such table: aula_anexos" no primeiro acesso de um banco
     # antigo. consultas.py e' leitura pura e nao migra nada por conta propria.
-    lembretes = gestao_lembretes.listar()
-    dados = consultas.montar_visao_geral()
+    # UMA conexao pras duas leituras, e nao uma cada. Com o banco na nuvem, abrir
+    # conexao e' uma viagem de rede (~2s medidos em 21/08/2026), e esta rota
+    # abria tres pra montar uma tela — era o maior peso do /aulas no site no ar.
+    #
+    # A ordem continua importando pelo mesmo motivo de antes: listar() migra o
+    # banco, e montar_visao_geral le' tabelas que a migracao pode acabar de criar.
+    with banco.get_connection() as conn:
+        lembretes = gestao_lembretes.listar(conn=conn)
+        dados = consultas.montar_visao_geral(conn=conn)
     dados["lembretes"] = lembretes
     return dados
 

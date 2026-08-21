@@ -106,6 +106,119 @@ def test_chave_errada_devolve_401(cliente):
     assert resposta.status_code == 401
 
 
+# --- Chave separada da camera (CUPCAM_CAMERA_API_KEY) -------------------------
+#
+# Desde 20/08/2026 a API roda em dois lugares: na nuvem (banco, no Render) e no
+# notebook (camera, exposto por tunel). O notebook tem chave propria, e o que
+# faz essa separacao valer alguma coisa e' o ALCANCE dela: /camera/* e mais
+# nada. Sem esse limite, um vazamento no tunel entregaria nome e RA de todo
+# aluno pelo proprio notebook, e as duas chaves so' protegeriam o Render.
+#
+# Os testes abaixo cobrem as duas metades da regra — o que a chave da camera
+# ABRE e o que ela NAO abre. A segunda metade e' a que importa: e' ela que
+# quebra se alguem afrouxar o escopo.
+
+CHAVE_CAMERA = "chave-da-camera"
+
+
+def test_chave_da_camera_abre_rota_de_camera(cliente, monkeypatch):
+    monkeypatch.setattr(api.config, "CAMERA_API_KEY", CHAVE_CAMERA)
+
+    resposta = cliente.get("/camera/estado", headers={"X-API-Key": CHAVE_CAMERA})
+
+    assert resposta.status_code == 200
+
+
+def test_chave_da_camera_NAO_abre_o_banco(cliente, monkeypatch):
+    """O ponto inteiro da separacao: vazou o tunel, o dado do aluno segue fechado."""
+    monkeypatch.setattr(api.config, "CAMERA_API_KEY", CHAVE_CAMERA)
+
+    resposta = cliente.get("/turmas", headers={"X-API-Key": CHAVE_CAMERA})
+
+    assert resposta.status_code == 401
+
+
+@pytest.mark.parametrize(
+    "rota",
+    ["/turmas", "/visao-geral", "/admin/visao", "/lembretes", "/ia/conversas"],
+)
+def test_chave_da_camera_nao_abre_nenhuma_rota_de_dado(cliente, monkeypatch, rota):
+    """Varre rotas de familias diferentes — o limite nao pode valer so' pra uma."""
+    monkeypatch.setattr(api.config, "CAMERA_API_KEY", CHAVE_CAMERA)
+
+    resposta = cliente.get(rota, headers={"X-API-Key": CHAVE_CAMERA})
+
+    assert resposta.status_code == 401
+
+
+def test_chave_da_nuvem_abre_as_rotas_de_camera_tambem(cliente, monkeypatch):
+    """A chave principal nao perde alcance: a segunda ADICIONA, nunca substitui.
+
+    Importa pro desenvolvimento local, onde ha uma API so' na porta 8000
+    atendendo as duas coisas.
+    """
+    monkeypatch.setattr(api.config, "CAMERA_API_KEY", CHAVE_CAMERA)
+
+    assert cliente.get("/camera/estado", headers=HEADERS).status_code == 200
+    assert cliente.get("/turmas", headers=HEADERS).status_code == 200
+
+
+def test_chave_da_camera_nao_vale_quando_nao_definida(cliente, monkeypatch):
+    """Sem a variavel no ambiente, existe UMA chave — o comportamento de antes."""
+    monkeypatch.setattr(api.config, "CAMERA_API_KEY", "")
+
+    resposta = cliente.get("/camera/estado", headers={"X-API-Key": CHAVE_CAMERA})
+
+    assert resposta.status_code == 401
+
+
+def test_chave_de_desenvolvimento_nunca_vale_como_chave_de_camera(cliente, monkeypatch):
+    """A porta da camera nao aceita a chave publicada no repositorio.
+
+    Ela e' conhecida por qualquer um que clone o projeto, e a instancia do
+    notebook fica exposta na internet: aceita-la aqui daria de graca uma
+    credencial publica a uma API publica.
+    """
+    monkeypatch.setattr(api.config, "CAMERA_API_KEY", api.config.CHAVE_DE_DESENVOLVIMENTO)
+
+    resposta = cliente.get(
+        "/camera/estado",
+        headers={"X-API-Key": api.config.CHAVE_DE_DESENVOLVIMENTO},
+    )
+
+    assert resposta.status_code == 401
+
+
+def test_todas_as_rotas_de_camera_ficam_sob_o_prefixo_vigiado():
+    """Trava de manutencao: rota de camera fora de /camera/ perderia o escopo.
+
+    `exigir_chave` decide pelo CAMINHO. Uma rota de camera criada em outro
+    prefixo (ex.: /captura/ligar) nao seria alcancada pela chave da camera e
+    quebraria o notebook em producao — sintoma dificil de ligar a esta causa.
+    Este teste falha na hora em que isso acontecer.
+    """
+    rotas_de_camera = [
+        rota.path
+        for rota in api.app.routes
+        if "camera" in rota.path or "lousa/capturar" in rota.path
+    ]
+
+    assert rotas_de_camera, "nenhuma rota de camera encontrada — o filtro mudou?"
+    for caminho in rotas_de_camera:
+        assert caminho.startswith(api.PREFIXO_ROTAS_DE_CAMERA), caminho
+
+
+def test_ha_chave_de_camera(monkeypatch):
+    monkeypatch.setattr(api.config, "CAMERA_API_KEY", CHAVE_CAMERA)
+    assert api.config.ha_chave_de_camera() is True
+
+    monkeypatch.setattr(api.config, "CAMERA_API_KEY", "")
+    assert api.config.ha_chave_de_camera() is False
+
+    monkeypatch.setattr(api.config, "CAMERA_API_KEY", api.config.CHAVE_DE_DESENVOLVIMENTO)
+    assert api.config.ha_chave_de_camera() is False
+
+
 # --- GET /turmas -------------------------------------------------------------
 
 def test_listar_turmas(cliente):
