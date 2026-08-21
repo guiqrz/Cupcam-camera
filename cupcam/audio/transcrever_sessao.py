@@ -6,12 +6,68 @@ Existe pra o main poder disparar a transcricao e seguir a vida — o modelo de A
 carrega centenas de MB e nao pode dividir processo com a visao.
 """
 
+import logging
 import sys
+from logging.handlers import RotatingFileHandler
 
 from cupcam.audio.pos_sessao import processar_audio_da_sessao
+from cupcam.config import LOG_PATH
+
+
+def _configurar_logging():
+    """Manda o log deste processo pro MESMO cupcam.log do main.
+
+    POR QUE EXISTE (21/08/2026): este modulo roda num processo SEPARADO, e
+    logging nao atravessa fronteira de processo — o `logging.getLogger("cupcam")`
+    de pos_sessao nascia aqui sem handler nenhum. Tudo o que ele registrava,
+    inclusive falha, ia pro vazio.
+
+    Somado ao Popen do main, que nao captura stdout nem stderr, o resultado era
+    uma transcricao que simplesmente nao acontecia sem deixar rastro: o
+    cupcam.log terminava nos insights, o .wav ficava parado no disco, e a aula
+    nunca subia pro Turso (com audio, quem sincroniza e' este processo). Foi o
+    que aconteceu com as sessoes 56 e 57 — as duas aulas sumiram do relatorio.
+
+    Espelha _configurar_logging do main de proposito: mesmo arquivo, mesma
+    rotacao, mesmo formato. Assim a transcricao aparece na linha do tempo da
+    aula a que pertence, e nao num log separado que ninguem abre.
+    """
+    logger = logging.getLogger("cupcam")
+    logger.setLevel(logging.DEBUG)
+    logger.propagate = False
+    logger.handlers.clear()
+
+    arquivo = RotatingFileHandler(LOG_PATH, maxBytes=5_000_000, backupCount=3, encoding="utf-8")
+    arquivo.setLevel(logging.INFO)
+    arquivo.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
+    logger.addHandler(arquivo)
+
+    console = logging.StreamHandler(sys.stdout)
+    console.setLevel(logging.INFO)
+    console.setFormatter(logging.Formatter("%(message)s"))
+    logger.addHandler(console)
+    return logger
+
 
 if __name__ == "__main__":
     if len(sys.argv) != 3:
         print("uso: py -m cupcam.audio.transcrever_sessao <sessao_id> <caminho_wav>")
         raise SystemExit(2)
-    processar_audio_da_sessao(int(sys.argv[1]), sys.argv[2])
+
+    logger = _configurar_logging()
+    sessao_id = int(sys.argv[1])
+    # try/except em volta de TUDO: sem ele, uma excecao aqui morre com o
+    # processo filho e nao chega a lugar nenhum — o Popen do main nao le a
+    # saida, e o pai ja' seguiu a vida. Registrar e' o unico jeito de a falha
+    # ser descoberta antes de o professor dar falta da aula no relatorio.
+    try:
+        logger.info(f"[audio] iniciando a transcricao da sessao {sessao_id}")
+        resultado = processar_audio_da_sessao(sessao_id, sys.argv[2])
+        if resultado is None:
+            logger.warning(
+                f"[audio] a transcricao da sessao {sessao_id} terminou sem "
+                "produzir nada — a aula NAO subiu pro Turso por este caminho"
+            )
+    except Exception:
+        logger.exception(f"[audio] falha ao transcrever a sessao {sessao_id}")
+        raise SystemExit(1)
