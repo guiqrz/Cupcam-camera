@@ -264,6 +264,59 @@ def buscar_insights_da_sessao(sessao_id):
     return {linha["tipo"]: json.loads(linha["payload_json"]) for linha in linhas}
 
 
+def buscar_insights_de_varias_sessoes(sessao_ids):
+    """Os insights de VARIAS sessoes de uma vez, numa consulta so'.
+
+    Devolve {sessao_id: {tipo: payload}} — o mesmo formato que
+    `buscar_insights_da_sessao` produz, so' que indexado por sessao. Sessao sem
+    insight nenhum vem com dict vazio, nunca ausente: quem chama percorre a
+    lista de sessoes que ja tem e espera achar todas.
+
+    POR QUE ESTA FUNCAO EXISTE (22/08/2026)
+
+    `montar_aulas_da_turma` chamava `buscar_insights_da_sessao` dentro de um
+    loop — uma consulta por sessao. Com o banco em ARQUIVO LOCAL isso custava
+    quase nada; com o banco no Turso, cada consulta e' uma ida e volta pela
+    rede. Medido contra a nuvem, na turma 7 (13 sessoes):
+
+      1 consulta                        2151 ms
+      13 consultas, uma por sessao     13446 ms
+      as MESMAS 13 numa consulta so'    1903 ms
+
+    Sete vezes mais rapido, e o motivo nao e' o banco ficar mais esperto: e'
+    que o preco esta na VIAGEM, nao no volume. Abrir a conexao custa 33 ms; o
+    que pesa e' cada pergunta feita separadamente.
+
+    Lista vazia devolve dict vazio sem tocar no banco — uma turma sem sessao
+    nao deve gerar `WHERE sessao_id IN ()`, que e' erro de sintaxe em SQL.
+
+    O `IN (?, ?, ...)` e' montado com um placeholder por id, nunca por
+    interpolacao de texto: os ids vem do banco, mas montar SQL concatenando
+    valor e' o habito que abre injecao no dia em que a origem mudar.
+    """
+    ids = list(sessao_ids)
+    if not ids:
+        return {}
+
+    marcadores = ",".join("?" for _ in ids)
+    with get_connection() as conn:
+        linhas = conn.execute(
+            f"SELECT sessao_id, tipo, payload_json FROM insights "
+            f"WHERE sessao_id IN ({marcadores})",
+            ids,
+        ).fetchall()
+
+    # Toda sessao pedida aparece no resultado, mesmo sem insight: o montador
+    # faz `.get("resumo_sessao")` no retorno, e um id faltando viraria
+    # KeyError na tela em vez de "sem dados".
+    por_sessao = {sessao_id: {} for sessao_id in ids}
+    for linha in linhas:
+        por_sessao[linha["sessao_id"]][linha["tipo"]] = json.loads(
+            linha["payload_json"]
+        )
+    return por_sessao
+
+
 def buscar_ultimo_insight(sala_id, tipo):
     """O insight mais recente de um tipo pra uma sala. None se nao existe.
 
@@ -518,11 +571,18 @@ def _listar_sessoes_com_aula(turma_id):
         return conn.execute(
             """
             SELECT s.id, s.iniciada_em, s.encerrada_em,
+                   -- turma_nome vem junto (22/08/2026) pra `montar_aulas_da_turma`
+                   -- nao precisar de uma consulta so' pra descobrir o nome. Este
+                   -- JOIN e' INNER, e nao LEFT como os de baixo, porque
+                   -- sessoes.turma_id e' NOT NULL: sessao sem turma nao existe,
+                   -- e um LEFT aqui so' esconderia inconsistencia de banco.
+                   t.nome AS turma_nome,
                    a.hora_inicio AS hora_inicio, a.hora_fim AS hora_fim,
                    m.nome AS materia_nome,
                    ca.topicos_json AS topicos_json,
                    ca.resumo AS conteudo_resumo
             FROM sessoes s
+            JOIN turmas t ON t.id = s.turma_id
             LEFT JOIN aulas a ON a.id = s.aula_id
             LEFT JOIN materias m ON m.id = a.materia_id
             LEFT JOIN conteudos_aula ca ON ca.sessao_id = s.id
@@ -613,13 +673,42 @@ def montar_aulas_da_turma(turma_id):
 
     materia tambem vem da aula, e e' None pelo mesmo motivo do par agendado.
     """
-    turma = _buscar_turma(turma_id)
-    if turma is None:
-        return None
+    # ORDEM IMPORTA AQUI, e o motivo e' o custo de cada ida ao banco na nuvem
+    # (22/08/2026): contra o Turso, um comando custa ~1,8 s vindo desta
+    # maquina, quase tudo handshake TLS — ate um `SELECT 1` leva isso. Entao o
+    # que reduz o tempo da tela e' fazer MENOS comandos, nao comandos melhores.
+    #
+    # As sessoes vem primeiro porque a consulta delas ja' devolve turma_nome no
+    # JOIN. Com sessao na mao, a turma esta respondida e a consulta separada
+    # (`_buscar_turma`) fica de fora — um comando a menos no caminho comum.
+    sessoes = _listar_sessoes_com_aula(turma_id)
+
+    if not sessoes:
+        # Sem sessao nao ha turma_nome no JOIN, e ainda e' preciso separar dois
+        # casos que a tela trata de forma diferente: turma que existe e nunca
+        # teve aula (lista vazia) e turma inexistente (404). So' este caminho
+        # paga a consulta extra, e ele e' o raro.
+        turma = _buscar_turma(turma_id)
+        if turma is None:
+            return None
+        return {
+            "turma": {"id": turma["id"], "nome": turma["nome"]},
+            "aulas": [],
+        }
+
+    # Os insights de TODAS as sessoes de uma vez, antes do loop.
+    #
+    # Antes esta linha morava dentro do loop, uma consulta por sessao. Em banco
+    # local isso nao aparecia; contra o Turso a turma 7 (13 sessoes) levava
+    # 13,4 s so' aqui — a tela de Chamada e a de Relatorios, que passam por
+    # este montador, abriam em 7,5 s. Em lote sao 1,9 s.
+    insights_por_sessao = buscar_insights_de_varias_sessoes(
+        sessao["id"] for sessao in sessoes
+    )
 
     aulas = []
-    for sessao in _listar_sessoes_com_aula(turma_id):
-        insights = buscar_insights_da_sessao(sessao["id"])
+    for sessao in sessoes:
+        insights = insights_por_sessao[sessao["id"]]
         resumo_sessao = insights.get("resumo_sessao")
         recomendacao = insights.get("recomendacao")
 
@@ -665,8 +754,11 @@ def montar_aulas_da_turma(turma_id):
             }
         )
 
+    # O nome sai do JOIN que _listar_sessoes_com_aula ja fez (turma_nome), e nao
+    # de uma consulta propria: e' o mesmo dado, sem pagar outra ida ao banco.
+    # Todas as sessoes daqui sao da mesma turma, entao qualquer linha serve.
     return {
-        "turma": {"id": turma["id"], "nome": turma["nome"]},
+        "turma": {"id": turma_id, "nome": sessoes[0]["turma_nome"]},
         "aulas": aulas,
     }
 
@@ -1038,37 +1130,64 @@ def montar_estatisticas_da_turma(turma_id):
     pras barrinhas do card. Sessao sem nenhum registro de chamada nao entra na
     lista: uma barra a zero leria como "ninguem veio" onde nada foi medido.
     """
-    turma = _buscar_turma(turma_id)
-    if turma is None:
-        return None
-
+    # QUATRO CONSULTAS VIRARAM UMA (22/08/2026).
+    #
+    # Elas eram independentes entre si e cada uma custava uma ida ao banco. Em
+    # arquivo local isso nao aparecia; contra o Turso um comando custa ~1,8 s
+    # desta maquina — quase tudo handshake TLS, ja' que o cliente
+    # `turso-serverless` abre conexao HTTP nova a cada comando (`urlopen`, sem
+    # keep-alive). Ate um `SELECT 1` leva esse tempo, medido.
+    #
+    # Como o custo e' por COMANDO e nao por volume, juntar em subconsultas
+    # escalares troca 4 viagens por 1. O `frequencia_por_aula` fica de fora
+    # porque devolve varias linhas, e nao um valor.
+    #
+    # `turma_existe` e' o que distingue turma inexistente (404) de turma sem
+    # nada cadastrado: sem essa coluna, as contagens viriam zero nos dois casos
+    # e a rota devolveria 200 para uma turma que nao existe.
     with get_connection() as conn:
-        aulas = conn.execute(
-            "SELECT COUNT(*) AS n, MIN(iniciada_em) AS primeira, MAX(iniciada_em) AS ultima "
-            "FROM sessoes WHERE turma_id = ?",
-            (turma_id,),
-        ).fetchone()
-        alunos = conn.execute(
-            "SELECT COUNT(*) AS n FROM alunos WHERE turma_id = ?", (turma_id,)
-        ).fetchone()
-        # Frequencia da TURMA: presencas sobre registros de chamada, somando
-        # todas as sessoes. E' presenca agregada, nao engajamento por aluno —
-        # o RA nao sai daqui, so' as duas contagens.
-        #
-        # JOIN por sessao (e nao por aluno_ra -> alunos.turma_id) de proposito:
-        # aluno que mudou de turma depois deixaria o historico dele migrar
-        # junto, mudando a frequencia de duas turmas de uma vez. A sessao diz
-        # em qual turma aquela chamada aconteceu, e isso nao muda.
-        presenca = conn.execute(
+        resumo = conn.execute(
             """
-            SELECT COUNT(*) AS registros,
-                   COALESCE(SUM(c.presente), 0) AS presencas
-            FROM chamada c
-            JOIN sessoes s ON s.id = c.sessao_id
-            WHERE s.turma_id = ?
+            SELECT
+              (SELECT nome FROM turmas WHERE id = :turma) AS turma_nome,
+              (SELECT COUNT(*) FROM turmas WHERE id = :turma) AS turma_existe,
+              (SELECT COUNT(*) FROM sessoes WHERE turma_id = :turma) AS aulas_n,
+              (SELECT MIN(iniciada_em) FROM sessoes WHERE turma_id = :turma) AS primeira,
+              (SELECT MAX(iniciada_em) FROM sessoes WHERE turma_id = :turma) AS ultima,
+              (SELECT COUNT(*) FROM alunos WHERE turma_id = :turma) AS alunos_n,
+              -- Frequencia da TURMA: presencas sobre registros de chamada,
+              -- somando todas as sessoes. E' presenca agregada, nao
+              -- engajamento por aluno — o RA nao sai daqui, so' as contagens.
+              --
+              -- JOIN por sessao (e nao por aluno_ra -> alunos.turma_id) de
+              -- proposito: aluno que mudou de turma depois deixaria o
+              -- historico dele migrar junto, mudando a frequencia de duas
+              -- turmas de uma vez. A sessao diz em qual turma aquela chamada
+              -- aconteceu, e isso nao muda.
+              (SELECT COUNT(*)
+                 FROM chamada c JOIN sessoes s ON s.id = c.sessao_id
+                WHERE s.turma_id = :turma) AS registros,
+              (SELECT COALESCE(SUM(c.presente), 0)
+                 FROM chamada c JOIN sessoes s ON s.id = c.sessao_id
+                WHERE s.turma_id = :turma) AS presencas
             """,
-            (turma_id,),
+            {"turma": turma_id},
         ).fetchone()
+
+        if not resumo["turma_existe"]:
+            return None
+
+        turma = {"id": turma_id, "nome": resumo["turma_nome"]}
+        aulas = {
+            "n": resumo["aulas_n"],
+            "primeira": resumo["primeira"],
+            "ultima": resumo["ultima"],
+        }
+        alunos = {"n": resumo["alunos_n"]}
+        presenca = {
+            "registros": resumo["registros"],
+            "presencas": resumo["presencas"],
+        }
         # Frequencia POR AULA, pras barrinhas do card: uma barra por sessao,
         # da mais antiga a mais recente. Sessao sem chamada nenhuma fica de
         # fora (o HAVING) — barra vazia leria como "ninguem veio".
