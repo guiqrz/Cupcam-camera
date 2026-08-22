@@ -1196,7 +1196,9 @@ def test_transcricao_orfa_e_lida_como_falha(banco_temporario):
     resultado = consultas.montar_transcricao_da_sessao(sessao_id)
 
     assert resultado["estado"] == banco.ESTADO_FALHOU
-    assert "nao terminou" in resultado["erro"]
+    # A mensagem diz que o PRAZO venceu, sem afirmar por que (ver
+    # test_timeout_da_transcricao_nao_afirma_que_o_processo_morreu).
+    assert "prazo" in resultado["erro"]
 
 
 def test_transcricao_recem_iniciada_continua_transcrevendo(banco_temporario):
@@ -1873,3 +1875,38 @@ def test_relatorio_sem_leitura_nenhuma_nao_afirma_cobertura(banco_temporario):
     assert relatorio["leitura"]["cobertura_pct"] is None
     assert relatorio["leitura"]["incerteza_pct"] is None
     assert relatorio["leitura"]["leituras_totais"] == 0
+
+
+def test_timeout_da_transcricao_nao_afirma_que_o_processo_morreu(tmp_path, monkeypatch):
+    """A mensagem do timeout dizia um fato que o sistema NAO sabe.
+
+    Regressao 21/08/2026, sessao 61: "a transcricao nao terminou (processo
+    interrompido)". O sistema so' sabe que o PRAZO passou — nao se o processo
+    morreu, travou, ou esta' apenas lento. Naquele caso ele estava vivo e
+    terminou normalmente pouco depois.
+
+    Afirmar a causa errada manda o professor pro caminho errado: ele aperta
+    "Tentar de novo" e dispara um SEGUNDO processo sobre o mesmo audio.
+    """
+    import datetime as modulo_datetime
+
+    from cupcam.persistencia import consultas
+
+    # gerada_em bem no passado: o prazo (10x 60s, minimo 600s) ja' venceu.
+    muito_antes = modulo_datetime.datetime.now() - modulo_datetime.timedelta(hours=2)
+    transcricao = {
+        "estado": consultas.ESTADO_TRANSCREVENDO,
+        "erro": None,
+        "duracao_seg": 60,
+        "gerada_em": muito_antes.strftime("%Y-%m-%d %H:%M:%S"),
+    }
+
+    estado, erro = consultas._estado_efetivo(transcricao)
+
+    assert estado == consultas.ESTADO_FALHOU
+    assert "interrompido" not in erro, (
+        "a mensagem afirma uma causa que o sistema nao verificou: {!r}".format(erro)
+    )
+    assert "demorou" in erro or "prazo" in erro, (
+        "a mensagem deve dizer o que E' sabido (o prazo passou): {!r}".format(erro)
+    )

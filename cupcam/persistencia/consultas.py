@@ -1525,5 +1525,19 @@ def _estado_efetivo(transcricao):
         return transcricao["estado"], transcricao["erro"]
 
     if (datetime.datetime.now() - inicio).total_seconds() > prazo:
-        return ESTADO_FALHOU, "a transcricao nao terminou (processo interrompido)"
+        # A mensagem diz o que E' sabido — o prazo passou — e nao inventa a
+        # causa. Ate 21/08/2026 ela afirmava "processo interrompido", que o
+        # sistema nao tem como verificar: daqui nao se sabe se o processo
+        # morreu, travou ou esta' apenas lento.
+        #
+        # Na sessao 61 ele estava VIVO e terminou pouco depois; o que atrasava
+        # era a sincronizacao com a nuvem, nao a transcricao. Afirmar a causa
+        # errada empurra o professor pro "Tentar de novo", que dispara um
+        # SEGUNDO processo sobre o mesmo audio.
+        return (
+            ESTADO_FALHOU,
+            "a transcricao demorou mais que o prazo previsto ({} min) e foi dada "
+            "como perdida; se o processo ainda estiver rodando, o texto aparece "
+            "sozinho quando ele terminar".format(round(prazo / 60)),
+        )
     return transcricao["estado"], transcricao["erro"]
