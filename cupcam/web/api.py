@@ -302,7 +302,14 @@ def exigir_chave(request: Request, x_api_key: str = Header(default="")):
 
 @contextlib.asynccontextmanager
 async def ciclo_de_vida(_app: FastAPI):
-    """Recusa subir exposto na internet com a chave publicada no repositorio.
+    """Recusa subir numa configuracao que daria sucesso silencioso.
+
+    Sao duas guardas, ambas so' quando a API vai ser exposta pelo tunel:
+
+    1. chave de producao — subir com a chave publicada no repositorio serviria
+       nome e RA de alunos pra quem achasse a URL;
+    2. destino na nuvem — sem CUPCAM_TURSO_URL a aula fica so' no arquivo local
+       e nunca aparece no site (21/08/2026: foi o que aconteceu com a sessao 59).
 
     Na subida, e nao no import: o erro aparece no terminal de quem sobe a API,
     no momento em que ele sobe. O import do modulo continua livre pro teste e
@@ -312,6 +319,7 @@ async def ciclo_de_vida(_app: FastAPI):
     FastAPI 0.139 e emite DeprecationWarning.
     """
     config.exigir_chave_de_producao()
+    config.exigir_destino_na_nuvem()
     yield
 
 

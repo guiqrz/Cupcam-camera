@@ -65,3 +65,34 @@ def test_escape_explicito_permite_expor_com_a_chave_padrao(monkeypatch):
     monkeypatch.setenv("CUPCAM_PERMITIR_CHAVE_PADRAO", "1")
 
     config.exigir_chave_de_producao(exposta_na_internet=True)
+
+
+def test_expor_sem_destino_na_nuvem_e_recusado(monkeypatch):
+    """API exposta sem CUPCAM_TURSO_URL: as aulas nunca chegariam ao site.
+
+    Regressao de 21/08/2026. A API subiu sem a variavel (apagada por engano na
+    linha de comando). A camera herda o ambiente da API, entao ela tambem ficou
+    sem destino: a sessao 59 encerrou, transcreveu, e ficou so' no arquivo local.
+    Do lado do professor o sintoma foi "gravei a aula e ela nao aparece".
+
+    Expor pelo tunel significa que alguem vai olhar o site. Subir assim e' um
+    sucesso silencioso — a API responde, a camera grava, e o dado nao chega.
+    """
+    monkeypatch.setattr(config, "TURSO_URL_CONFIGURADA", False)
+
+    with pytest.raises(RuntimeError, match="CUPCAM_TURSO_URL"):
+        config.exigir_destino_na_nuvem(exposta_na_internet=True)
+
+
+def test_rodar_local_sem_nuvem_continua_liberado(monkeypatch):
+    """Sem tunel, rodar so' no arquivo local e' um modo legitimo — nao reclama."""
+    monkeypatch.setattr(config, "TURSO_URL_CONFIGURADA", False)
+
+    config.exigir_destino_na_nuvem(exposta_na_internet=False)
+
+
+def test_expor_com_destino_configurado_passa(monkeypatch):
+    """O caminho normal: tunel aberto e nuvem configurada."""
+    monkeypatch.setattr(config, "TURSO_URL_CONFIGURADA", True)
+
+    config.exigir_destino_na_nuvem(exposta_na_internet=True)

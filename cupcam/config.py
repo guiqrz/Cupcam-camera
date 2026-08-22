@@ -261,6 +261,53 @@ def exigir_chave_de_producao(exposta_na_internet=None):
         "CUPCAM_PERMITIR_CHAVE_PADRAO=1."
     )
 
+
+# Lida aqui, e nao importada de persistencia.banco, porque config nao deve
+# depender da camada de banco (banco.py ja importa config). E' a mesma variavel
+# que ha_nuvem() consulta la'.
+TURSO_URL_CONFIGURADA = bool(os.environ.get("CUPCAM_TURSO_URL", "").strip())
+
+
+def exigir_destino_na_nuvem(exposta_na_internet=None):
+    """Levanta RuntimeError se a API vai ser exposta sem destino na nuvem.
+
+    POR QUE EXISTE (21/08/2026): a API subiu sem CUPCAM_TURSO_URL. A camera
+    HERDA o ambiente da API (`os.environ.copy()` no Popen de camera_control),
+    entao ela tambem ficou sem destino. A sessao 59 encerrou e transcreveu
+    normalmente, gravou tudo no arquivo local, e nunca chegou ao site — os dois
+    pontos de sincronizacao viram `ha_nuvem()` falso e desistiram calados.
+
+    Expor pelo tunel e' declarar que alguem vai olhar o site. Nesse cenario,
+    subir sem destino e' um sucesso silencioso: a API responde 200, a camera
+    grava, e o professor abre o relatorio e nao acha a aula que acabou de dar.
+
+    Sem tunel a exigencia nao se aplica: rodar so' no arquivo local, olhando
+    pelo notebook, e' um modo legitimo do sistema.
+
+    Sem argumento, le CUPCAM_EXPOSTA do ambiente. O parametro existe pro teste
+    exercitar os dois caminhos sem mexer em variavel de ambiente.
+    """
+    if exposta_na_internet is None:
+        exposta_na_internet = EXPOSTA_NA_INTERNET
+    if not exposta_na_internet:
+        return
+    if TURSO_URL_CONFIGURADA:
+        return
+
+    raise RuntimeError(
+        "A API esta subindo exposta (pelo tunel) mas CUPCAM_TURSO_URL nao esta "
+        "definida. O site le da nuvem: sem ela, as aulas gravadas ficam SO' no "
+        "arquivo local e nao aparecem no site.\n\n"
+        "A camera herda o ambiente desta API, entao ela tambem ficaria sem "
+        "destino.\n\n"
+        "Defina as duas variaveis antes de subir:\n"
+        "  PowerShell:  $env:CUPCAM_TURSO_URL = \"<url-do-turso>\"\n"
+        "               $env:CUPCAM_TURSO_TOKEN = \"<token>\"\n\n"
+        "Elas ja' estao gravadas de forma permanente nesta maquina — este erro "
+        "quase sempre significa que alguem as limpou nesta sessao do terminal "
+        "(o que se faz pra rodar a suite de testes)."
+    )
+
 # Faixas de cor dos cards de aula no site (engajamento_pct em 0-100).
 # Valores iniciais razoaveis — ajustar quando houver dados reais de sala.
 LIMIAR_STATUS_AULA_ALTO = 70      # >= 70 -> "alto" (verde)
