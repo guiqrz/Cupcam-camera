@@ -14,6 +14,7 @@ import pytest
 from cupcam.persistencia.banco import SCHEMA
 from cupcam.persistencia.sincronizacao import (
     ORDEM_DAS_TABELAS,
+    TABELAS_INCREMENTAIS,
     ErroDeSincronizacao,
     sincronizar,
     sincronizar_sem_falhar,
@@ -281,3 +282,378 @@ def test_lote_grande_sobe_inteiro(local, nuvem):
 
     # 1200 novas + a 1 que _popular_aula_completa ja' tinha inserido.
     assert nuvem.execute("SELECT COUNT(*) FROM engajamento").fetchone()[0] == 1201
+
+
+def test_sincronizar_sem_falhar_avisa_quando_nao_ha_destino(monkeypatch, caplog):
+    """Sem CUPCAM_TURSO_URL a aula nao sobe — e isso PRECISA deixar rastro.
+
+    Regressao de 21/08/2026: a API subiu sem a variavel, a camera herdou o
+    ambiente furado e `ha_nuvem()` deu falso. A sessao 59 encerrou, transcreveu
+    e nunca chegou ao site — sem uma linha de log em nenhum dos dois pontos de
+    sincronizacao. O professor viu "aula sumiu"; o log nao tinha o que explicar.
+
+    Devolver None continua certo (rodar so' local e' um modo legitimo). O que
+    faltava era o aviso: quem chama isto acabou de encerrar uma aula.
+    """
+    import logging
+
+    import cupcam.persistencia.sincronizacao as modulo
+
+    monkeypatch.setattr(modulo, "ha_nuvem", lambda: False)
+
+    with caplog.at_level(logging.WARNING):
+        assert modulo.sincronizar_sem_falhar() is None
+
+    assert "CUPCAM_TURSO_URL" in caplog.text
+
+
+def _transcricao_da_sessao(conn, estado, texto):
+    """Cria (ou atualiza) a transcricao da sessao 1 do _popular_aula_completa."""
+    conn.execute(
+        "INSERT INTO transcricoes (id, sessao_id, texto, modelo, gerada_em,"
+        " expira_em, estado) VALUES (1, 1, ?, 'parakeet', '2026-08-19T15:00:00',"
+        " '2026-10-19T15:00:00', ?)"
+        " ON CONFLICT(id) DO UPDATE SET texto = excluded.texto,"
+        " estado = excluded.estado",
+        (texto, estado),
+    )
+    conn.commit()
+
+
+def test_tabela_incremental_sobe_so_as_linhas_novas(local, nuvem):
+    """engajamento tinha 4.911 linhas: reenviar todas custava 36,4s por ciclo."""
+    _popular_aula_completa(local)
+    sincronizar(conn_local=local, conn_nuvem=nuvem)
+
+    local.execute(
+        "INSERT INTO engajamento (sala_id, registrado_em, media_pessoas_por_frame,"
+        " percentuais_json) VALUES ('sala_32A', '2026-08-21T23:00:00', 3.0, '{}')"
+    )
+    local.commit()
+
+    enviadas = sincronizar(conn_local=local, conn_nuvem=nuvem)
+
+    # A linha nova subiu...
+    assert nuvem.execute("SELECT COUNT(*) FROM engajamento").fetchone()[0] == 2
+    # ...e SO' ela: a que ja' estava la' nao foi reenviada.
+    assert enviadas["engajamento"] == 1
+
+
+def test_linha_editada_em_tabela_completa_chega_na_nuvem(local, nuvem):
+    """Regressao 21/08/2026: a sessao 60 ficou presa em 'transcrevendo' na nuvem.
+
+    A transcricao muda de estado DEPOIS de ja' ter subido, mantendo o mesmo id.
+    Marca d'agua sozinha nunca a reenviaria — e o site mostrou "processo
+    interrompido" pra uma transcricao que estava pronta no banco local, com 752
+    caracteres. Por isso `transcricoes` fica FORA das incrementais.
+    """
+    _popular_aula_completa(local)
+    _transcricao_da_sessao(local, estado="transcrevendo", texto="")
+    sincronizar(conn_local=local, conn_nuvem=nuvem)
+
+    _transcricao_da_sessao(local, estado="pronta", texto="a aula toda")
+    sincronizar(conn_local=local, conn_nuvem=nuvem)
+
+    estado, texto = nuvem.execute(
+        "SELECT estado, texto FROM transcricoes WHERE id = 1"
+    ).fetchone()
+    assert estado == "pronta"
+    assert texto == "a aula toda"
+
+
+def test_nuvem_zerada_reenvia_tudo(local, nuvem):
+    """A marca d'agua vive NA NUVEM: se ela some, a proxima sincronizacao repoe tudo.
+
+    E' o que impede a marca de mentir quando o banco da nuvem e' apagado ou
+    trocado de instancia — sem isso, as linhas antigas nunca mais subiriam.
+    """
+    _popular_aula_completa(local)
+    sincronizar(conn_local=local, conn_nuvem=nuvem)
+    esperado = nuvem.execute("SELECT COUNT(*) FROM engajamento").fetchone()[0]
+
+    for tabela in reversed(ORDEM_DAS_TABELAS):
+        nuvem.execute('DELETE FROM "{}"'.format(tabela))
+    nuvem.execute("DROP TABLE IF EXISTS sincronizacao_marcas")
+    nuvem.commit()
+
+    sincronizar(conn_local=local, conn_nuvem=nuvem)
+
+    assert nuvem.execute("SELECT COUNT(*) FROM engajamento").fetchone()[0] == esperado
+
+
+def test_toda_incremental_tem_id_e_nenhuma_chave_estrangeira(local):
+    """A regra das incrementais, verificada no schema — nao so' no comentario.
+
+    Tentar `chamada`, `transcricao_trechos` e `conversa_mensagens` como
+    incrementais derrubou 6 testes com "FOREIGN KEY constraint failed": a
+    tabela-pai delas e' COMPLETA, entao e' apagada e reinserida a cada ciclo,
+    e a linha incremental que nao sobe de novo aponta pro nada nessa janela.
+
+    Sem este teste, a proxima pessoa a mexer em TABELAS_INCREMENTAIS descobre
+    isso do mesmo jeito que eu descobri: quebrando.
+    """
+    for tabela in TABELAS_INCREMENTAIS:
+        colunas = local.execute("PRAGMA table_info({})".format(tabela)).fetchall()
+        nomes = [coluna[1] for coluna in colunas]
+        assert "id" in nomes, "{}: marca d'agua precisa de um id".format(tabela)
+
+        pk = [coluna[1] for coluna in colunas if coluna[5]]
+        assert pk == ["id"], "{}: a chave primaria tem que ser o id".format(tabela)
+
+        fks = local.execute(
+            "PRAGMA foreign_key_list({})".format(tabela)
+        ).fetchall()
+        assert not fks, (
+            "{} tem chave estrangeira {} — a tabela-pai e' limpa a cada ciclo e "
+            "a linha incremental ficaria orfa".format(tabela, [f[2] for f in fks])
+        )
+
+
+def test_linha_antiga_apagada_no_local_some_da_nuvem_e_volta_a_ser_incremental(local, nuvem):
+    """Privacidade: o incremental nao pode deixar copia eterna na nuvem.
+
+    Uma linha ABAIXO da marca d'agua nunca seria reenviada — e, sem espelhar o
+    apagamento, a nuvem guardaria pra sempre o que o professor mandou apagar.
+    A divergencia de contagem devolve a tabela ao modo completo por um ciclo.
+
+    A segunda parte importa tanto quanto a primeira: depois de se recuperar, a
+    tabela precisa VOLTAR a ser incremental. Ficar presa no modo completo
+    desfaria o ganho inteiro, em silencio.
+    """
+    _popular_aula_completa(local)
+    for momento in ("14:06", "14:07"):
+        local.execute(
+            "INSERT INTO engajamento (sala_id, registrado_em,"
+            " media_pessoas_por_frame, percentuais_json)"
+            " VALUES ('sala_32A', '2026-08-19T{}:00', 2.0, '{{}}')".format(momento)
+        )
+    local.commit()
+    sincronizar(conn_local=local, conn_nuvem=nuvem)
+    assert nuvem.execute("SELECT COUNT(*) FROM engajamento").fetchone()[0] == 3
+
+    # Apaga uma linha ANTIGA, abaixo da marca d'agua.
+    local.execute("DELETE FROM engajamento WHERE id = 1")
+    local.commit()
+    sincronizar(conn_local=local, conn_nuvem=nuvem)
+
+    assert nuvem.execute("SELECT COUNT(*) FROM engajamento").fetchone()[0] == 2
+    assert nuvem.execute("SELECT COUNT(*) FROM engajamento WHERE id = 1").fetchone()[0] == 0
+
+    # E o modo incremental volta a valer no ciclo seguinte.
+    local.execute(
+        "INSERT INTO engajamento (sala_id, registrado_em, media_pessoas_por_frame,"
+        " percentuais_json) VALUES ('sala_32A', '2026-08-19T14:08:00', 2.0, '{}')"
+    )
+    local.commit()
+    enviadas = sincronizar(conn_local=local, conn_nuvem=nuvem)
+
+    assert enviadas["engajamento"] == 1, "deveria ter voltado ao modo incremental"
+    assert nuvem.execute("SELECT COUNT(*) FROM engajamento").fetchone()[0] == 3
+
+
+def test_nuvem_povoada_sem_marca_nao_duplica(local, nuvem):
+    """Regressao 21/08/2026: primeira execucao real quebrou com UNIQUE constraint.
+
+    O cenario e' o da migracao: a nuvem ja' tem as linhas de uma sincronizacao
+    COMPLETA anterior, mas a tabela de marcas ainda nao existe. Marca zero nao
+    significa "espelho vazio" — significa "nao sei nada". Tratar como vazio
+    fazia o incremental reinserir tudo por cima e bater em
+    "UNIQUE constraint failed: engajamento.id".
+
+    A suite nao pegava porque nela a nuvem sempre nasce vazia JUNTO com a marca.
+    """
+    _popular_aula_completa(local)
+    sincronizar(conn_local=local, conn_nuvem=nuvem)
+
+    # A nuvem continua povoada, mas a marca some — como no primeiro deploy.
+    nuvem.execute("DROP TABLE IF EXISTS sincronizacao_marcas")
+    nuvem.commit()
+    assert nuvem.execute("SELECT COUNT(*) FROM engajamento").fetchone()[0] == 1
+
+    sincronizar(conn_local=local, conn_nuvem=nuvem)
+
+    assert nuvem.execute("SELECT COUNT(*) FROM engajamento").fetchone()[0] == 1
+
+
+def test_sincronizacao_agrupa_as_viagens_de_rede(local):
+    """~63 viagens a ~1,1s cada era o gargalo real (medido 21/08/2026).
+
+    O custo NAO e' por volume: `alunos` com 7 linhas levou 1,2s contra o Turso
+    real, praticamente o mesmo que um lote de 200. O que pesa e' cada ida ate
+    la'. Este teste conta as idas, nao os bytes.
+
+    O dubles imita `_session.execute_pipeline`, que e' o caminho usado contra o
+    Turso de verdade — contra sqlite3 puro o atalho nem existe.
+    """
+    from turso_serverless.protocol import decode_value
+
+    _popular_aula_completa(local)
+
+    class NuvemQueContaViagens:
+        """SQLite em memoria que se faz passar por conexao do Turso."""
+
+        def __init__(self):
+            self.viagens = 0
+            self._interno = _banco_em_memoria()
+            self._session = self
+
+        def execute_pipeline(self, requisicoes):
+            self.viagens += 1
+            resultados = []
+            for requisicao in requisicoes:
+                for passo in requisicao["batch"]["steps"]:
+                    comando = passo["stmt"]
+                    # decode_value e' o da propria biblioteca: um decodificador
+                    # escrito a mao aqui testaria a si mesmo, nao o protocolo.
+                    argumentos = [
+                        decode_value(argumento)
+                        for argumento in comando.get("args", [])
+                    ]
+                    self._interno.execute(comando["sql"], argumentos)
+                resultados.append({"type": "ok", "response": {"result": {}}})
+            return resultados
+
+        def execute(self, sql, parametros=()):
+            return self._interno.execute(sql, parametros)
+
+        def commit(self):
+            self._interno.commit()
+
+        def rollback(self):
+            self._interno.rollback()
+
+        def close(self):
+            self._interno.close()
+
+    nuvem = NuvemQueContaViagens()
+    sincronizar(conn_local=local, conn_nuvem=nuvem)
+
+    assert nuvem.viagens <= 3, (
+        "{} viagens; cada uma custa ~1,1s contra o Turso real".format(nuvem.viagens)
+    )
+    # E o dado chegou inteiro, nao so' rapido.
+    assert nuvem.execute("SELECT COUNT(*) FROM turmas").fetchone()[0] == 1
+    assert nuvem.execute("SELECT COUNT(*) FROM engajamento").fetchone()[0] == 1
+    assert nuvem.execute("SELECT COUNT(*) FROM chamada").fetchone()[0] == 1
+
+
+def test_insert_carrega_varias_linhas_por_statement(local):
+    """Medido 21/08/2026: 200 INSERTs separados = 4,9s; 1 INSERT com 200 VALUES = 1,5s.
+
+    Agrupar as viagens (o teste acima) nao bastou: o Turso executa cada
+    statement do batch um a um no servidor, entao 905 statements numa viagem
+    ainda custaram 20,3s. O que resolve e' carregar varias linhas no MESMO
+    INSERT — `VALUES (?,?),(?,?),...`.
+    """
+    from turso_serverless.protocol import decode_value
+
+    _popular_aula_completa(local)
+    for momento in range(2, 12):
+        local.execute(
+            "INSERT INTO engajamento (sala_id, registrado_em,"
+            " media_pessoas_por_frame, percentuais_json)"
+            " VALUES ('sala_32A', '2026-08-19T14:{:02d}:00', 2.0, '{{}}')".format(momento)
+        )
+    local.commit()
+
+    class NuvemQueContaStatements:
+        def __init__(self):
+            self.statements = 0
+            self._interno = _banco_em_memoria()
+            self._session = self
+
+        def execute_pipeline(self, requisicoes):
+            resultados = []
+            for requisicao in requisicoes:
+                for passo in requisicao["batch"]["steps"]:
+                    self.statements += 1
+                    comando = passo["stmt"]
+                    self._interno.execute(
+                        comando["sql"],
+                        [decode_value(a) for a in comando.get("args", [])],
+                    )
+                resultados.append({"type": "ok", "response": {"result": {}}})
+            return resultados
+
+        def execute(self, sql, parametros=()):
+            return self._interno.execute(sql, parametros)
+
+        def commit(self):
+            self._interno.commit()
+
+        def rollback(self):
+            self._interno.rollback()
+
+        def close(self):
+            self._interno.close()
+
+    nuvem = NuvemQueContaStatements()
+    sincronizar(conn_local=local, conn_nuvem=nuvem)
+
+    # O que importa nao e' o numero absoluto — ha' um piso estrutural de um
+    # DELETE e um INSERT por TABELA (~26 aqui) — e' que ele NAO cresce com o
+    # numero de linhas. As 11 linhas de engajamento cabem num INSERT so'.
+    com_11_linhas = nuvem.statements
+
+    for momento in range(20, 60):
+        local.execute(
+            "INSERT INTO engajamento (sala_id, registrado_em,"
+            " media_pessoas_por_frame, percentuais_json)"
+            " VALUES ('sala_32A', '2026-08-19T14:{:02d}:00', 2.0, '{{}}')".format(momento)
+        )
+    local.commit()
+
+    nuvem_maior = NuvemQueContaStatements()
+    sincronizar(conn_local=local, conn_nuvem=nuvem_maior)
+
+    assert nuvem_maior.statements == com_11_linhas, (
+        "51 linhas geraram {} statements contra {} das 11 — o INSERT nao esta "
+        "agrupando".format(nuvem_maior.statements, com_11_linhas)
+    )
+    assert nuvem_maior.execute("SELECT COUNT(*) FROM engajamento").fetchone()[0] == 51
+
+
+def test_duas_sincronizacoes_concorrentes_nao_quebram(local, nuvem):
+    """Regressao 21/08/2026, sessao 61: UNIQUE constraint failed: engajamento.id.
+
+    Duas sincronizacoes rodam em PROCESSOS diferentes e se sobrepoem no fim da
+    aula: `main.py` encerrando a sessao e `pos_sessao.py` publicando o estado
+    'transcrevendo'. No log, 23:48:25 e 23:48:26 — um segundo de diferenca.
+
+    A que le a marca ANTES e escreve DEPOIS reenvia linhas que a outra ja'
+    subiu. No desenho antigo (reenviar tudo com DELETE na frente) isso era
+    inofensivo: a segunda apagava e reescrevia. Com o incremental, colide.
+
+    O INSERT precisa tolerar a linha que ja' esta la'. `INSERT OR REPLACE`
+    resolve o empate mantendo a versao do LOCAL, que e' a fonte da verdade —
+    o sentido da sincronizacao e' unico e nao pode se inverter aqui.
+    """
+    _popular_aula_completa(local)
+    sincronizar(conn_local=local, conn_nuvem=nuvem)
+
+    for momento in range(10, 15):
+        local.execute(
+            "INSERT INTO engajamento (sala_id, registrado_em,"
+            " media_pessoas_por_frame, percentuais_json)"
+            " VALUES ('sala_32A', '2026-08-19T14:{:02d}:00', 2.0, '{{}}')".format(momento)
+        )
+    local.commit()
+
+    # A marca que o processo LENTO leu, antes de o rapido subir as linhas novas.
+    marca_velha = nuvem.execute(
+        "SELECT ultimo_id FROM sincronizacao_marcas WHERE tabela = 'engajamento'"
+    ).fetchone()[0]
+
+    # O processo rapido termina primeiro: sobe tudo e avanca a marca.
+    sincronizar(conn_local=local, conn_nuvem=nuvem)
+
+    # Agora o lento acorda com a marca velha na mao e tenta subir de novo.
+    nuvem.execute(
+        "UPDATE sincronizacao_marcas SET ultimo_id = ? WHERE tabela = 'engajamento'",
+        (marca_velha,),
+    )
+    nuvem.commit()
+
+    sincronizar(conn_local=local, conn_nuvem=nuvem)
+
+    assert nuvem.execute("SELECT COUNT(*) FROM engajamento").fetchone()[0] == 6

@@ -14,7 +14,7 @@ tocado.
 import time
 
 from cupcam.persistencia.banco import TURSO_TOKEN, TURSO_URL, usando_turso
-from cupcam.persistencia.sincronizacao import _inserir_em_lote
+from cupcam.persistencia.sincronizacao import _Acumulador
 
 TABELA = "_cupcam_teste_de_conexao"
 LINHAS_DE_TESTE = 200
@@ -61,9 +61,12 @@ def main():
         print("3/4  Inserindo {} linhas em UMA viagem de rede...".format(LINHAS_DE_TESTE))
         lote = [(i, "linha {}".format(i)) for i in range(2, LINHAS_DE_TESTE + 2)]
         inicio = time.time()
-        _inserir_em_lote(
-            conn, 'INSERT INTO "{}" (id, nome) VALUES (?, ?)'.format(TABELA), lote
-        )
+        acumulador = _Acumulador(conn)
+        for linha in lote:
+            acumulador.adicionar(
+                'INSERT INTO "{}" (id, nome) VALUES (?, ?)'.format(TABELA), linha
+            )
+        acumulador.enviar()
         conn.commit()
         demorou = time.time() - inicio
         total = conn.execute('SELECT COUNT(*) FROM "{}"'.format(TABELA)).fetchone()[0]
