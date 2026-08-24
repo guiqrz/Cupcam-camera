@@ -1303,7 +1303,16 @@ def test_escolha_da_tela_liga_o_gravador(monkeypatch, tmp_path):
 
     monkeypatch.setattr(m, "GravadorDeAudio", GravadorFalso)
 
-    assert m._gravador_de_audio_seguro(1) is not None
+    gravador = m._gravador_de_audio_seguro(1)
+
+    # `is not None` sozinho nao provava o que o nome do teste promete: com o
+    # `iniciar()` removido do caminho da escolha na tela, a captura subiria SEM
+    # gravar e o teste continuaria verde — a aula sairia muda.
+    #
+    # O GravadorFalso ja' expunha `iniciou` justamente pra isto (o teste irmao
+    # abaixo usa). Assercao reforcada em 24/08/2026.
+    assert gravador is not None
+    assert gravador.iniciou is True
 
 
 def test_comando_do_professor_liga_o_audio(monkeypatch, tmp_path):

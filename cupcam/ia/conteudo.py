@@ -121,7 +121,17 @@ def gerar_conteudo(
     try:
         bruto = enviar(prompt, modelo, os.environ["GEMINI_API_KEY"].strip())
     except Exception as erro:
-        raise ErroDeConteudo(f"falha ao registrar o conteúdo: {erro}") from erro
+        # Mensagem fixa, nao str(erro): o erro cru do SDK carrega o
+        # response_json inteiro da API do Google, e uma falha de transporte traz
+        # host e detalhe de infraestrutura na str() nativa do Python. Isso e'
+        # OWASP A10:2025 — detalhe interno repassado ao cliente.
+        #
+        # Mesma correcao feita em ia/chat.py e ia/continuidade.py em 24/08/2026.
+        # O erro real vai pro log e o `from erro` preserva a cadeia.
+        logger.warning("[ia] falha ao registrar o conteudo da aula: %r", erro)
+        raise ErroDeConteudo(
+            "Nao foi possivel registrar o conteudo da aula agora."
+        ) from erro
 
     try:
         dados = json.loads(_limpar_cerca(bruto))

@@ -129,7 +129,17 @@ def test_gerar_conteudo_propaga_falha_da_rede_como_erro_de_conteudo():
     with pytest.raises(modulo_conteudo.ErroDeConteudo) as excecao:
         modulo_conteudo.gerar_conteudo(transcricao="x", enviar=enviar)
 
-    assert "429" in str(excecao.value)
+    # A mensagem que sobe NAO pode repetir o erro da API — ela chega ao
+    # navegador do professor, e o erro cru do SDK traz o response_json do
+    # Google junto (OWASP A10:2025).
+    #
+    # Este teste afirmava `"429" in str(...)`: exigia o vazamento pra passar.
+    # Invertido em 24/08/2026 junto com a correcao, igual ao que foi feito em
+    # test_chat.py.
+    assert "429" not in str(excecao.value)
+    assert "quota" not in str(excecao.value)
+    # A cadeia original fica preservada pra quem for depurar.
+    assert isinstance(excecao.value.__cause__, RuntimeError)
 
 
 def test_gerar_conteudo_preserva_topico_valido_apos_muitos_invalidos():

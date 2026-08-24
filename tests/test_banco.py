@@ -27,7 +27,11 @@ def test_pragmas_ativos(banco_temporario):
 
 
 def test_chave_estrangeira_invalida_e_bloqueada(banco_temporario):
-    with pytest.raises(Exception):
+    # sqlite3.IntegrityError, e nao Exception: o generico casaria com qualquer
+    # falha — um TypeError por assinatura errada de execute(), um erro de
+    # digitacao na query — e o teste passaria verde provando outra coisa.
+    # O resto do arquivo ja' usa IntegrityError nos mesmos casos.
+    with pytest.raises(sqlite3.IntegrityError):
         with banco.get_connection() as conn:
             conn.execute(
                 "INSERT INTO alunos (ra, nome, turma_id) VALUES (?, ?, ?)",
