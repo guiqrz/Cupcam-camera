@@ -578,6 +578,40 @@ def _migrar_coluna_gravacao_iniciada(conn):
         conn.execute("ALTER TABLE transcricoes ADD COLUMN gravacao_iniciada_em TEXT")
 
 
+def _migrar_tabela_fichas_aluno(conn):
+    """Cria fichas_aluno num banco que nao a tenha (feature F8).
+
+    DADO SENSIVEL: laudo de saude e' a categoria mais protegida da LGPD (art.
+    5o, II). Fica em TABELA SEPARADA, e nao como coluna em `alunos`, por tres
+    razoes praticas:
+
+    1. Toda consulta que hoje le `alunos` (chamada, cadastro, reconhecimento)
+       continua sem enxergar laudo nenhum — o dado sensivel nao vaza por
+       descuido pra um SELECT * que ja' existia.
+    2. Quem le a ficha precisa fazer um JOIN explicito, o que torna auditavel
+       quem acessa o dado.
+    3. Apagar a ficha (direito de eliminacao, art. 18) e' um DELETE numa linha,
+       sem tocar no cadastro do aluno.
+
+    ON DELETE CASCADE: aluno removido leva a ficha junto. Ficha orfa de dado
+    sensivel e' o pior residuo possivel — sobreviveria a exclusao do titular.
+
+    O que esta tabela NAO guarda: diagnostico clinico, medicacao, historico
+    medico, nem laudo digitalizado. Isso e' prontuario e vive na secretaria.
+    """
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS fichas_aluno (
+            aluno_ra      TEXT PRIMARY KEY
+                          REFERENCES alunos(ra) ON DELETE CASCADE,
+            tipos_json    TEXT NOT NULL DEFAULT '[]',
+            adaptacoes    TEXT NOT NULL DEFAULT '',
+            atualizada_em TEXT
+        )
+        """
+    )
+
+
 def _migrar_colunas_tempo_da_chamada(conn):
     """Adiciona chamada.confirmada_em e sessoes.chamada_aberta_em (feature F6).
 
@@ -894,6 +928,7 @@ def inicializar_banco(forcar=False):
         _migrar_colunas_transcricao(conn)
         _migrar_coluna_gravacao_iniciada(conn)
         _migrar_colunas_tempo_da_chamada(conn)
+        _migrar_tabela_fichas_aluno(conn)
         _migrar_coluna_anexos(conn)
         _migrar_coluna_plano_aula(conn)
         _migrar_tabela_aula_anexos(conn)

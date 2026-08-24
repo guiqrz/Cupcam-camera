@@ -59,6 +59,7 @@ from cupcam.ia import lousa as lousa_ia
 from cupcam.ia import modelos as ia_modelos
 from cupcam.ia import preferencias as ia_preferencias
 from cupcam.gestao import aulas as gestao_aulas
+from cupcam.gestao import fichas
 from cupcam.gestao import lembretes as gestao_lembretes
 from cupcam.gestao import materias as gestao_materias
 from cupcam.gestao import planos as gestao_planos
@@ -471,6 +472,18 @@ class MudancaTurma(BaseModel):
     """Corpo do POST de mudanca de turma de um aluno pela tela Administracao."""
 
     turma_id: int
+
+
+class FichaDoAluno(BaseModel):
+    """Corpo do PUT da ficha de apoio (F8).
+
+    Lista de tipos + texto livre de adaptacoes. Nao ha campo pra diagnostico
+    clinico, medicacao nem historico medico DE PROPOSITO — isso e' prontuario,
+    vive na secretaria da escola, e o professor nao precisa ver pra dar aula.
+    """
+
+    tipos_de_apoio: list[str] = []
+    adaptacoes: str = ""
 
 
 class PeriodoDoRelatorio(BaseModel):
@@ -1043,6 +1056,92 @@ def foto_do_aluno(ra: str):
         media_type="image/jpeg",
         headers={"Cache-Control": "private, max-age=30"},
     )
+
+
+# --- Ficha de apoio do aluno (feature F8) ------------------------------------
+#
+# DADO SENSIVEL: laudo de saude e' a categoria mais protegida da LGPD (art. 5o,
+# II). Estas tres rotas sao as UNICAS portas pra esse dado, e nao ha rota de
+# exportacao de proposito.
+#
+# Cache-Control: no-store em toda resposta. As demais rotas de leitura aqui
+# aceitam cache curto; ficha nao pode ficar em cache de navegador nem em proxy
+# intermediario — e' o tipo de dado que nao deve sobreviver ao fechar da aba.
+
+
+@app.get("/admin/alunos/{ra}/ficha")
+def ficha_do_aluno(ra: str, resposta: Response):
+    """Ficha de apoio de um aluno.
+
+    404 quando o ALUNO nao existe. Aluno sem ficha devolve 200 com
+    `{"tem_ficha": false}` — e' resposta legitima, e diferente de "aluno nao
+    existe".
+
+    A tela NAO pode ler isso como "aluno sem necessidade de apoio": significa
+    "sem ficha cadastrada". Afirmar o contrario seria inventar um diagnostico
+    por omissao.
+    """
+    if not consultas.aluno_existe(ra):
+        raise HTTPException(status_code=404, detail=f"aluno {ra} nao encontrado")
+    resposta.headers["Cache-Control"] = "no-store"
+    ficha = fichas.buscar_ficha(ra)
+    if ficha is None:
+        return {"aluno_ra": ra, "tem_ficha": False}
+    return {"tem_ficha": True, **ficha}
+
+
+@app.put("/admin/alunos/{ra}/ficha")
+def definir_ficha_do_aluno(ra: str, corpo: FichaDoAluno, resposta: Response):
+    """Cria ou atualiza a ficha de apoio.
+
+    Enviar os dois campos vazios APAGA a ficha: o professor que limpa tudo esta
+    dizendo "este aluno nao precisa de ficha", e guardar a linha vazia deixaria
+    rastro de que um dia precisou.
+
+    Tipo de apoio fora da lista fechada -> 422.
+    """
+    resposta.headers["Cache-Control"] = "no-store"
+    try:
+        ficha = fichas.definir_ficha(
+            ra, tipos_de_apoio=corpo.tipos_de_apoio, adaptacoes=corpo.adaptacoes
+        )
+    except fichas.AlunoInexistenteError as erro:
+        raise HTTPException(status_code=404, detail=str(erro)) from erro
+    except fichas.TipoDeApoioInvalidoError as erro:
+        raise HTTPException(status_code=422, detail=str(erro)) from erro
+
+    if ficha is None:
+        return {"aluno_ra": ra, "tem_ficha": False}
+    return {"tem_ficha": True, **ficha}
+
+
+@app.delete("/admin/alunos/{ra}/ficha", status_code=204)
+def remover_ficha_do_aluno(ra: str):
+    """Apaga a ficha de apoio.
+
+    Rota propria, separada do PUT com campos vazios, porque a intencao e' outra
+    e o direito e' outro: aqui e' o titular (ou o responsavel) exercendo o
+    direito de eliminacao do art. 18 da LGPD. Caminho explicito e' mais facil de
+    auditar.
+
+    204 mesmo quando nao havia ficha: o estado final e' o pedido.
+    """
+    fichas.remover_ficha(ra)
+    return Response(status_code=204)
+
+
+@app.get("/admin/turmas/{turma_id}/fichas")
+def fichas_da_turma(turma_id: int, resposta: Response):
+    """Fichas dos alunos de uma turma, pro professor ver antes da aula.
+
+    Traz SO' quem tem ficha. A lista completa da turma ja' existe em outra rota;
+    misturar as duas mostraria, lado a lado, quem tem e quem nao tem laudo — um
+    mapa de diagnostico da sala, que e' o oposto do que esta feature quer ser.
+    """
+    if banco.buscar_turma_por_id(turma_id) is None:
+        raise HTTPException(status_code=404, detail=f"turma {turma_id} nao encontrada")
+    resposta.headers["Cache-Control"] = "no-store"
+    return {"turma_id": turma_id, "fichas": fichas.listar_fichas_da_turma(turma_id)}
 
 
 @app.put("/admin/turmas/{id_turma}")
