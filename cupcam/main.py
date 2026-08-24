@@ -15,7 +15,6 @@ from cupcam.analytics.insights import gerar_insights_da_sessao
 from cupcam.audio.comando_audio import (
     ler_comando_audio,
     ler_comando_audio_pedido,
-    limpar_comando_audio,
 )
 from cupcam.audio.gravacao import GravadorDeAudio
 from cupcam.audio.pos_sessao import apagar_wavs_orfaos
@@ -44,7 +43,7 @@ from cupcam.vision.detector import Detector
 from cupcam.vision.landmarks import ExtractorLandmarks
 from cupcam.visualizacao.painel import Painel
 from cupcam.web.comando_lousa import ler_pedido as ler_pedido_de_lousa
-from cupcam.web.comando_modo import ler_modo, ler_modo_pedido
+from cupcam.web.comando_modo import ler_modo_pedido
 from cupcam.web.estado_camera import escrever_estado, montar_estado
 from cupcam.config import (
     ATUALIZACAO_AGREGACAO_SEGUNDOS,
