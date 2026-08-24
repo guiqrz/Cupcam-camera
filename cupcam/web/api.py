@@ -74,6 +74,7 @@ from cupcam.gestao.alunos import (
 from cupcam.gestao.aulas import ConflitoDeHorario
 from cupcam.gestao.materias import MateriaEmUso
 from cupcam.gestao.turmas import TurmaComAlunos, TurmaComHistorico
+from cupcam.analytics import tempo_aula
 from cupcam.persistencia import banco, consultas
 from cupcam.persistencia.banco import ESTADO_TRANSCREVENDO
 from cupcam.web import camera_control, comando_lousa, comando_modo
@@ -664,6 +665,38 @@ def estatisticas_da_turma(turma_id: int):
     if resultado is None:
         raise HTTPException(status_code=404, detail=f"turma {turma_id} nao encontrada")
     return resultado
+
+
+@app.get("/sessoes/{sessao_id}/tempo")
+def tempo_da_aula(sessao_id: int):
+    """Feature F1: em que o tempo desta aula foi gasto.
+
+    Devolve conteudo / ordem / burocracia em minutos e em percentual. Coletivo
+    por construcao — o eixo e' o tempo, e a tabela lida (`engajamento`) nao tem
+    coluna de aluno.
+
+    `observado: false` significa que a aula nao teve leitura util nenhuma
+    (camera desligada, sala vazia). A tela precisa tratar esse caso: mostrar
+    "100% conteudo" ali seria elogiar uma aula que o sistema nao viu.
+    """
+    resultado = tempo_aula.repartir_tempo_da_sessao(sessao_id)
+    if resultado is None:
+        raise HTTPException(status_code=404, detail=f"sessao {sessao_id} nao encontrada")
+    return resultado
+
+
+@app.get("/turmas/{turma_id}/tempo")
+def tempo_da_turma(turma_id: int, limite: int = 10):
+    """Feature F1: a tendencia das ultimas aulas da turma.
+
+    O valor da F1 esta na SERIE, nao numa aula isolada: "voce recuperou 11
+    minutos de conteudo esta semana" e' o que muda comportamento.
+
+    `media: null` quando nenhuma das aulas teve leitura util.
+    """
+    if banco.buscar_turma_por_id(turma_id) is None:
+        raise HTTPException(status_code=404, detail=f"turma {turma_id} nao encontrada")
+    return tempo_aula.repartir_tempo_da_turma(turma_id, limite=limite)
 
 
 @app.get("/turmas/{turma_id}/continuidade")
