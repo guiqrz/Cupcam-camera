@@ -55,6 +55,7 @@ from cupcam.ia import chat as chat_ia
 from cupcam.ia import continuidade as ia_continuidade
 from cupcam.ia import conversas as ia_conversas
 from cupcam.ia import relatorios_periodo
+from cupcam.ia import resumo_do_aluno
 from cupcam.ia import lousa as lousa_ia
 from cupcam.ia import modelos as ia_modelos
 from cupcam.ia import preferencias as ia_preferencias
@@ -484,6 +485,16 @@ class FichaDoAluno(BaseModel):
 
     tipos_de_apoio: list[str] = []
     adaptacoes: str = ""
+
+
+class FormatoDoResumo(BaseModel):
+    """Corpo do POST do resumo pro aluno (F7).
+
+    O formato descreve a FORMA do texto ("blocos curtos"), nunca o publico
+    ("aluno com TDAH") — o diagnostico nao entra nem no corpo da requisicao.
+    """
+
+    formato: str = "padrao"
 
 
 class PeriodoDoRelatorio(BaseModel):
@@ -1997,6 +2008,39 @@ def diario_da_aula(sessao_id: int):
     if resultado is None:
         raise HTTPException(status_code=404, detail=f"sessao {sessao_id} nao encontrada")
     return resultado
+
+
+@app.get("/resumo-aluno/formatos")
+def formatos_do_resumo():
+    """Feature F7: formatos disponiveis do resumo pro aluno.
+
+    Devolve rotulo e descricao — nunca o publico-alvo. A tela diz "blocos
+    curtos", nunca "formato pra TDAH": assim o aluno escolhe o que funciona pra
+    ele sem precisar se declarar.
+    """
+    return {"formatos": resumo_do_aluno.listar_formatos()}
+
+
+@app.post("/sessoes/{sessao_id}/resumo-aluno")
+def resumo_da_aula_pro_aluno(sessao_id: int, corpo: FormatoDoResumo):
+    """Feature F7: resumo da aula escrito pro aluno estudar.
+
+    POST e nao GET porque GASTA chamada de IA — um GET seria cacheado e
+    repetido a cada F5.
+
+    NAO publica nada. Devolve o texto pro PROFESSOR ver a previa do que o aluno
+    veria. A publicacao depende do login de aluno, que foi adiado — e quando
+    existir, sera' decisao nova com desenho proprio.
+
+    502 quando a aula nao tem conteudo registrado: sem material, qualquer
+    resumo seria invencao, e o aluno estudaria por ele.
+    """
+    if consultas.montar_chamada_da_sessao(sessao_id) is None:
+        raise HTTPException(status_code=404, detail=f"sessao {sessao_id} nao encontrada")
+    try:
+        return resumo_do_aluno.gerar_resumo_da_aula(sessao_id, formato=corpo.formato)
+    except resumo_do_aluno.ErroDeResumo as erro:
+        raise HTTPException(status_code=502, detail=str(erro)) from erro
 
 
 @app.post("/turmas/{turma_id}/conselho")
