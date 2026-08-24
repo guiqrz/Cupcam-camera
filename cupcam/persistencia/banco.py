@@ -1824,6 +1824,57 @@ def listar_sessoes_da_turma_com_conteudo(turma_id, limite=20):
     return [_linha_de_conteudo(linha) for linha in linhas]
 
 
+def listar_sessoes_da_turma_no_periodo(turma_id, inicio, fim):
+    """As sessoes de uma turma entre duas datas, com o conteudo quando existe.
+
+    Irma de `listar_sessoes_da_turma_com_conteudo`, e pela MESMA razao dela:
+    parte de `sessoes`, nunca de `conteudos_aula`. Uma aula que aconteceu e nao
+    teve o conteudo registrado precisa aparecer na lista — quem monta o
+    rascunho do conselho (feature F2) tem que poder DIZER que ela existiu sem
+    material, em vez de ela sumir e o bimestre parecer mais curto do que foi.
+
+    A diferenca e' o recorte: la' e' "as N ultimas", aqui e' "as do periodo".
+    Conselho de classe e boletim sao sempre sobre um bimestre fechado, e cortar
+    por quantidade traria aula do bimestre anterior quando o atual tivesse
+    poucas aulas — exatamente o erro silencioso que a irma existe pra evitar.
+
+    `inicio` e `fim` sao datas "AAAA-MM-DD". O fim e' INCLUSIVO: a comparacao
+    usa `< fim + 1 dia` em vez de `<= fim` porque `iniciada_em` carrega hora, e
+    `<= '2026-08-24'` deixaria de fora toda aula daquele proprio dia.
+
+    Ordem CRESCENTE, ao contrario da irma: o rascunho do conselho conta o
+    bimestre do comeco pro fim, e inverter aqui pouparia cada consumidor de
+    lembrar.
+    """
+    with get_connection() as conn:
+        linhas = conn.execute(
+            "SELECT c.id, c.topicos_json, c.resumo, c.ate_onde, "
+            "       c.fonte, c.modelo, c.gerado_em, c.editado_em, "
+            "       s.id AS sessao_id, "
+            "       s.iniciada_em AS sessao_iniciada_em, "
+            "       materias.nome AS materia "
+            "FROM sessoes s "
+            "LEFT JOIN conteudos_aula c ON c.sessao_id = s.id "
+            "LEFT JOIN aulas ON aulas.id = s.aula_id "
+            "LEFT JOIN materias ON materias.id = aulas.materia_id "
+            "WHERE s.turma_id = ? "
+            "  AND s.iniciada_em >= ? "
+            "  AND s.iniciada_em < date(?, '+1 day') "
+            "ORDER BY s.iniciada_em ASC, s.id ASC",
+            (turma_id, inicio, fim),
+        ).fetchall()
+
+    registros = []
+    for linha in linhas:
+        registro = _linha_de_conteudo(linha)
+        # `_linha_de_conteudo` nao carrega o id da SESSAO (a irma nao precisa
+        # dele). O rascunho precisa: e' por ele que a tela liga cada aula
+        # citada ao relatorio correspondente.
+        registro["sessao_id"] = linha["sessao_id"]
+        registros.append(registro)
+    return registros
+
+
 def ler_continuidade_em_cache(turma_id, chave_conteudo):
     """Paragrafo de continuidade ja gerado pra esta turma, se ainda vale.
 

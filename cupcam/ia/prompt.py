@@ -652,3 +652,185 @@ def montar_prompt_da_lousa():
         "- Responda apenas com a transcrição, sem introdução do tipo 'Aqui "
         "está o que li'."
     )
+
+
+def _bloco_das_aulas_do_periodo(aulas):
+    """Lista as aulas do periodo pro prompt, DECLARANDO as sem registro.
+
+    A aula sem conteudo registrado entra na lista dizendo isso com todas as
+    letras, em vez de ser omitida. Omitir seria mentir por subtracao: o
+    bimestre pareceria ter menos aulas do que teve, e o professor assinaria um
+    documento que conta uma historia mais curta que a real.
+
+    Nao e' caso raro. Leitura do banco em 24/08/2026: das 28 sessoes da turma 2
+    em julho/agosto, 22 nao tinham conteudo registrado. E' o caso DOMINANTE.
+    """
+    linhas = []
+    for indice, aula in enumerate(aulas, start=1):
+        data = _data_legivel(aula.get("sessao_iniciada_em"))
+        cabecalho = f"{indice}. Aula de {data}" if data else f"{indice}. Aula"
+        materia = (aula.get("materia") or "").strip()
+        if materia:
+            cabecalho += f" - {materia}"
+        linhas.append(cabecalho)
+
+        topicos = [t for t in (aula.get("topicos") or []) if t]
+        resumo = (aula.get("resumo") or "").strip()
+        if not topicos and not resumo:
+            linhas.append("   (esta aula aconteceu, mas nao teve conteudo registrado)")
+            linhas.append("")
+            continue
+
+        if topicos:
+            linhas.append(f"   Topicos: {', '.join(topicos)}")
+        if resumo:
+            linhas.append(f"   Resumo: {resumo}")
+        linhas.append("")
+    return linhas
+
+
+def montar_prompt_do_conselho(
+    aulas, turma=None, periodo=None, presenca=None, tempo=None
+):
+    """Prompt do rascunho do relatorio de conselho de classe (feature F2).
+
+    O professor le, corrige e cola no formulario da escola. Ele NAO e' o
+    documento final — e' o rascunho que evita a folha em branco de domingo a
+    noite.
+
+    POR QUE AS PROIBICOES AQUI SAO AS MAIS DURAS DO PROJETO
+    -------------------------------------------------------
+    Este texto vai para um documento OFICIAL da escola, assinado pelo professor,
+    lido pela coordenacao e pela familia. Os outros artefatos gerados erram para
+    dentro (o professor ve na tela e corrige); este erra para fora, e uma frase
+    inventada aqui vira registro academico.
+
+    Por isso: nada de avaliar aluno, nada de comparar turmas, nada de completar
+    o bimestre com o que "costuma" ser dado. E aula sem registro e' DECLARADA,
+    nunca escondida.
+    """
+    partes = [
+        "Você ajuda um professor a escrever o relatório de conselho de classe "
+        "de uma turma.",
+        "",
+        "Escreva um rascunho em português, de dois a quatro parágrafos, sobre "
+        "o trabalho feito com esta turma no período. Fale do CONTEÚDO e do "
+        "percurso da turma como um todo.",
+        "",
+        "O professor vai ler, corrigir e colar no formulário da escola. "
+        "Escreva num tom que ele possa aproveitar quase direto: sóbrio, "
+        "concreto, sem adjetivo de propaganda.",
+        "",
+        "Regras que você não pode quebrar:",
+        "",
+        "1. Use APENAS o que está nos registros abaixo. Não complete o "
+        "bimestre com o que costuma ser dado nessa série, mesmo que você "
+        "conheça a matéria e a sequência pareça óbvia.",
+        "2. NUNCA cite, descreva ou avalie um aluno específico. Nem por nome, "
+        "nem por característica que permita identificá-lo. Este relatório é "
+        "sobre a TURMA e sobre o conteúdo trabalhado.",
+        "3. NÃO avalie o professor, o ritmo da turma nem a qualidade da aula. "
+        "Nada de dizer se rendeu, se ficou aquém ou se faltou aprofundar. Quem "
+        "faz esse juízo é o professor, e ele é quem assina.",
+        "4. NÃO invente aula, data, tópico nem atividade que não esteja nos "
+        "registros.",
+        "5. As aulas marcadas como sem conteúdo registrado aconteceram de "
+        "verdade — elas só não têm material gravado. Você pode dizer que houve "
+        "aulas sem registro, mas NÃO invente o que foi dado nelas.",
+        "6. Se os registros forem poucos demais para escrever um relatório "
+        "honesto, DIGA ISSO em vez de preencher o vazio. Um rascunho curto e "
+        "franco é melhor que um texto cheio montado sobre nada — o professor "
+        "vai assinar isso.",
+        "7. Não use títulos, marcadores nem listas. Só os parágrafos.",
+        "",
+    ]
+
+    identificacao = []
+    if turma:
+        identificacao.append(f"Turma: {turma}")
+    if periodo:
+        identificacao.append(f"Período: {periodo}")
+    if identificacao:
+        partes.extend(identificacao)
+        partes.append("")
+
+    if presenca:
+        # Frequencia da TURMA, agregada. Nunca por aluno: a regra 2 proibe o
+        # modelo de citar aluno, e a forma mais segura de garantir isso e' ele
+        # nunca receber nome nenhum.
+        partes.append(f"Frequência média da turma no período: {presenca}")
+        partes.append("")
+
+    if tempo:
+        partes.append(
+            f"Uso do tempo de aula no período (medido pelo sistema): {tempo}"
+        )
+        partes.append("")
+
+    partes.append("Registros das aulas, da mais antiga para a mais recente:")
+    partes.append("")
+    partes.extend(_bloco_das_aulas_do_periodo(aulas))
+
+    return "\n".join(partes).strip()
+
+
+def montar_prompt_do_boletim(aulas, turma=None, periodo=None):
+    """Prompt do boletim pedagogico pra familia (feature F3).
+
+    Mesmo material do conselho, outro leitor: quem le aqui e' pai ou mae, nao a
+    coordenacao. Muda o tom (sem jargao pedagogico) e muda o recorte (o que a
+    turma estudou, nao o percurso tecnico).
+
+    A trava adicional em relacao ao conselho: aqui o texto sai do ambiente
+    escolar e vai pra casa das pessoas. NENHUM dado de aluno pode atravessar —
+    nem frequencia, que no conselho e' agregada e aceitavel, mas numa
+    comunicacao pra familia vira comparacao entre filhos.
+    """
+    partes = [
+        "Você ajuda uma escola a contar às famílias o que a turma estudou no "
+        "período.",
+        "",
+        "Escreva um texto curto em português, de dois a três parágrafos, "
+        "dizendo o que foi trabalhado com a turma. Quem vai ler é o pai ou a "
+        "mãe de um aluno — não é professor nem pedagogo.",
+        "",
+        "Escreva com clareza e simplicidade, sem jargão pedagógico. Se um termo "
+        "técnico da matéria for necessário, explique em poucas palavras.",
+        "",
+        "Regras que você não pode quebrar:",
+        "",
+        "1. Use APENAS o que está nos registros abaixo. Não complete com o que "
+        "costuma ser dado nessa série.",
+        "2. NUNCA mencione nenhum aluno — nem por nome, nem por característica, "
+        "nem em grupo ('alguns alunos', 'os que faltaram'). Este texto é sobre "
+        "o CONTEÚDO estudado pela turma.",
+        "3. NÃO fale de nota, desempenho, frequência, comportamento ou "
+        "engajamento. Nada que uma família possa ler como avaliação do filho "
+        "dela ou dos colegas.",
+        "4. NÃO invente aula, tópico nem atividade que não esteja nos "
+        "registros. NÃO invente o que foi dado nas aulas sem conteúdo "
+        "registrado.",
+        "5. Não prometa nada sobre o próximo período: você não sabe o que vem.",
+        "6. Nada de linguagem de propaganda ('excelente', 'incrível', 'jornada "
+        "de aprendizado'). Escreva como um professor honesto escreveria, não "
+        "como um folheto.",
+        "7. Se houver pouco material registrado, escreva um texto curto sobre o "
+        "que existe em vez de encher com frases genéricas.",
+        "8. Não use títulos, marcadores nem listas. Só os parágrafos.",
+        "",
+    ]
+
+    identificacao = []
+    if turma:
+        identificacao.append(f"Turma: {turma}")
+    if periodo:
+        identificacao.append(f"Período: {periodo}")
+    if identificacao:
+        partes.extend(identificacao)
+        partes.append("")
+
+    partes.append("Registros das aulas, da mais antiga para a mais recente:")
+    partes.append("")
+    partes.extend(_bloco_das_aulas_do_periodo(aulas))
+
+    return "\n".join(partes).strip()

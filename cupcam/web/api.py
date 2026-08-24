@@ -54,6 +54,7 @@ from cupcam.ia import ferramentas as ferramentas_ia
 from cupcam.ia import chat as chat_ia
 from cupcam.ia import continuidade as ia_continuidade
 from cupcam.ia import conversas as ia_conversas
+from cupcam.ia import relatorios_periodo
 from cupcam.ia import lousa as lousa_ia
 from cupcam.ia import modelos as ia_modelos
 from cupcam.ia import preferencias as ia_preferencias
@@ -470,6 +471,43 @@ class MudancaTurma(BaseModel):
     """Corpo do POST de mudanca de turma de um aluno pela tela Administracao."""
 
     turma_id: int
+
+
+class PeriodoDoRelatorio(BaseModel):
+    """Corpo das rotas de conselho (F2) e boletim (F3).
+
+    `inicio` e `fim` sao datas "AAAA-MM-DD", com o fim INCLUSIVO. `periodo` e' o
+    rotulo que o professor ve ("3o bimestre") — entra so' no prompt, nunca no
+    recorte do banco.
+    """
+
+    inicio: str
+    fim: str
+    periodo: str | None = None
+
+    @field_validator("inicio", "fim")
+    @classmethod
+    def _data_no_formato_certo(cls, valor):
+        """Rejeita data malformada ANTES de gastar uma chamada de IA.
+
+        Sem esta validacao, "01/08/2026" (formato brasileiro, o que o professor
+        digitaria) passaria direto pro SQLite, que compara texto: a consulta
+        devolveria zero aula e a rota responderia "nenhuma aula no periodo" —
+        uma mensagem que manda o professor procurar o problema no lugar errado.
+        """
+        try:
+            datetime.date.fromisoformat(valor)
+        except (TypeError, ValueError):
+            raise ValueError("data precisa estar no formato AAAA-MM-DD") from None
+        return valor
+
+    @field_validator("fim")
+    @classmethod
+    def _fim_depois_do_inicio(cls, valor, info):
+        inicio = info.data.get("inicio")
+        if inicio and valor < inicio:
+            raise ValueError("o fim do periodo nao pode ser antes do inicio")
+        return valor
 
 
 class LigarCamera(BaseModel):
@@ -1827,6 +1865,51 @@ def diario_da_aula(sessao_id: int):
     if resultado is None:
         raise HTTPException(status_code=404, detail=f"sessao {sessao_id} nao encontrada")
     return resultado
+
+
+@app.post("/turmas/{turma_id}/conselho")
+def rascunho_do_conselho(turma_id: int, corpo: PeriodoDoRelatorio):
+    """Feature F2: rascunho do relatorio de conselho de classe.
+
+    POST e nao GET porque a rota GASTA uma chamada de IA. Um GET seria
+    cacheado, pre-carregado pelo navegador e repetido em cada F5 — cada um
+    custando dinheiro e devolvendo um texto ligeiramente diferente.
+
+    NAO grava nada e NAO envia nada. Devolve o rascunho pro professor ler,
+    corrigir e colar no formulario da escola. O texto vai virar documento
+    oficial assinado por ele, entao a decisao de usar e' dele.
+
+    Vem junto o resumo do material (quantas aulas houve, quantas tinham
+    conteudo) pra tela poder dizer sobre QUANTO material o texto foi escrito.
+    """
+    if banco.buscar_turma_por_id(turma_id) is None:
+        raise HTTPException(status_code=404, detail=f"turma {turma_id} nao encontrada")
+    try:
+        return relatorios_periodo.gerar_rascunho_do_conselho(
+            turma_id, corpo.inicio, corpo.fim, periodo=corpo.periodo
+        )
+    except relatorios_periodo.ErroDeRelatorio as erro:
+        raise HTTPException(status_code=502, detail=str(erro)) from erro
+
+
+@app.post("/turmas/{turma_id}/boletim")
+def boletim_da_familia(turma_id: int, corpo: PeriodoDoRelatorio):
+    """Feature F3: boletim pedagogico da turma pra familia.
+
+    Mesmo material do conselho, outro leitor e outro tom. NENHUM dado de aluno
+    atravessa — nem a frequencia agregada que o conselho recebe.
+
+    POST pela mesma razao da rota acima. Tambem nao grava nem envia: quem manda
+    pra familia e' a escola, depois de ler.
+    """
+    if banco.buscar_turma_por_id(turma_id) is None:
+        raise HTTPException(status_code=404, detail=f"turma {turma_id} nao encontrada")
+    try:
+        return relatorios_periodo.gerar_boletim_da_familia(
+            turma_id, corpo.inicio, corpo.fim, periodo=corpo.periodo
+        )
+    except relatorios_periodo.ErroDeRelatorio as erro:
+        raise HTTPException(status_code=502, detail=str(erro)) from erro
 
 
 @app.put("/sessoes/{sessao_id}/conteudo")
