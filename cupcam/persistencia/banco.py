@@ -1,4 +1,5 @@
 import contextlib
+import datetime
 import json
 import os
 import sqlite3
@@ -577,6 +578,49 @@ def _migrar_coluna_gravacao_iniciada(conn):
         conn.execute("ALTER TABLE transcricoes ADD COLUMN gravacao_iniciada_em TEXT")
 
 
+def _migrar_colunas_tempo_da_chamada(conn):
+    """Adiciona chamada.confirmada_em e sessoes.chamada_aberta_em (feature F6).
+
+    POR QUE MEDIR O TEMPO DA CHAMADA
+    --------------------------------
+    O sistema de reconhecimento facial do Parana morreu exatamente aqui:
+    prometeu 30 segundos, entregou 2 minutos, e 80% dos professores voltaram pro
+    papel. "Automatico" nao basta — precisa ser DEMONSTRAVELMENTE mais rapido
+    que a chamada manual. Se a nossa estiver lenta, e' melhor descobrirmos antes
+    da escola.
+
+    Duas colunas porque sao dois instantes diferentes:
+
+      sessoes.chamada_aberta_em  quando o professor ABRIU a tela de chamada
+      chamada.confirmada_em      quando ele confirmou CADA aluno
+
+    O tempo total e' a diferenca entre a abertura e a ultima confirmacao. Sem a
+    abertura, o primeiro clique viraria o marco zero e o tempo mediria so' do
+    segundo aluno em diante — justamente o trecho que o sistema torna rapido,
+    escondendo a demora de carregar a tela.
+
+    Sem default nas duas: chamada antiga fica NULL, que e' a verdade — o
+    instante nao foi gravado e nao ha como deduzir. Quem le trata NULL como
+    "nao cronometrada", nunca chuta. E' o mesmo criterio de
+    _migrar_coluna_gravacao_iniciada.
+
+    A F1 (reparticao do tempo da aula) le `confirmada_em` pra faixa de
+    burocracia, e zera a faixa quando a coluna nao existe — as duas features
+    sao independentes de proposito.
+    """
+    colunas_chamada = {
+        r["name"] for r in conn.execute("PRAGMA table_info(chamada)").fetchall()
+    }
+    if "confirmada_em" not in colunas_chamada:
+        conn.execute("ALTER TABLE chamada ADD COLUMN confirmada_em TEXT")
+
+    colunas_sessoes = {
+        r["name"] for r in conn.execute("PRAGMA table_info(sessoes)").fetchall()
+    }
+    if "chamada_aberta_em" not in colunas_sessoes:
+        conn.execute("ALTER TABLE sessoes ADD COLUMN chamada_aberta_em TEXT")
+
+
 def _migrar_coluna_anexos(conn):
     """Adiciona conversa_mensagens.anexos num banco que nao a tenha.
 
@@ -849,6 +893,7 @@ def inicializar_banco(forcar=False):
         _migrar_turma_aula(conn)
         _migrar_colunas_transcricao(conn)
         _migrar_coluna_gravacao_iniciada(conn)
+        _migrar_colunas_tempo_da_chamada(conn)
         _migrar_coluna_anexos(conn)
         _migrar_coluna_plano_aula(conn)
         _migrar_tabela_aula_anexos(conn)
@@ -1143,19 +1188,98 @@ def confirmar_presenca_professor(sessao_id, aluno_ra, presente):
             (sessao_id, aluno_ra),
         ).fetchone()
 
+        # Instante da confirmacao (feature F6). Carimbado nos DOIS caminhos: a
+        # linha criada na hora (aluno cadastrado depois do inicio da sessao)
+        # conta igual pro cronometro — se so' o UPDATE carimbasse, uma chamada
+        # feita numa turma recem-mexida sairia mais rapida do que foi.
+        #
+        # datetime('now', 'localtime') no SQL, e nao datetime.now() no Python:
+        # e' o padrao do resto do arquivo (iniciar_sessao, encerrar_sessao), e o
+        # 'localtime' importa — um timestamp em UTC aqui ja' foi bug real neste
+        # projeto, em 03/07/2026.
         if linha is None:
             conn.execute(
                 """
-                INSERT INTO chamada (sessao_id, aluno_ra, presente, confirmado_professor)
-                VALUES (?, ?, ?, 1)
+                INSERT INTO chamada
+                    (sessao_id, aluno_ra, presente, confirmado_professor, confirmada_em)
+                VALUES (?, ?, ?, 1, datetime('now', 'localtime'))
                 """,
                 (sessao_id, aluno_ra, 1 if presente else 0),
             )
         else:
             conn.execute(
-                "UPDATE chamada SET presente = ?, confirmado_professor = 1 WHERE id = ?",
+                "UPDATE chamada SET presente = ?, confirmado_professor = 1, "
+                "confirmada_em = datetime('now', 'localtime') WHERE id = ?",
                 (1 if presente else 0, linha["id"]),
             )
+
+
+def marcar_abertura_da_chamada(sessao_id):
+    """Carimba quando o professor ABRIU a tela de chamada (feature F6).
+
+    So' grava na PRIMEIRA vez. Se ele sai da tela e volta, o marco zero continua
+    sendo a primeira abertura: reabrir a tela nao "reinicia" a tarefa, e deixar
+    reiniciar faria a chamada mais lenta (aquela em que ele se perdeu e voltou)
+    aparecer como a mais rapida — exatamente ao contrario do que a medicao
+    existe pra mostrar.
+
+    Devolve True quando carimbou, False quando ja' havia marca. Silencioso pra
+    sessao inexistente: e' instrumentacao, e nunca pode derrubar a tela de
+    chamada, que e' o que o professor precisa fazer.
+    """
+    with get_connection() as conn:
+        alteradas = conn.execute(
+            "UPDATE sessoes SET chamada_aberta_em = datetime('now', 'localtime') "
+            "WHERE id = ? AND chamada_aberta_em IS NULL",
+            (sessao_id,),
+        ).rowcount
+    return alteradas > 0
+
+
+def medir_tempo_da_chamada(sessao_id):
+    """Quanto tempo a chamada desta sessao levou (feature F6).
+
+    Devolve None quando nao da' pra medir — sessao inexistente, chamada nunca
+    aberta, ou nenhuma confirmacao. None significa "nao cronometrada", e quem le
+    NUNCA deve trocar isso por zero: uma chamada que nao foi medida apareceria
+    como instantanea, que e' a mentira mais conveniente possivel aqui.
+
+    O relogio corre da ABERTURA da tela ate' a ULTIMA confirmacao. Comecar no
+    primeiro clique mediria so' do segundo aluno em diante — justamente o trecho
+    que o sistema torna rapido, escondendo a demora de carregar a tela, que e' a
+    parte que o professor sente.
+    """
+    with get_connection() as conn:
+        linha = conn.execute(
+            """SELECT s.chamada_aberta_em AS abertura,
+                      MAX(c.confirmada_em) AS ultima,
+                      COUNT(c.confirmada_em) AS confirmados,
+                      (SELECT COUNT(*) FROM chamada WHERE sessao_id = s.id) AS total
+                 FROM sessoes s
+                 LEFT JOIN chamada c ON c.sessao_id = s.id
+                WHERE s.id = ?""",
+            (sessao_id,),
+        ).fetchone()
+
+    if linha is None or not linha["abertura"] or not linha["ultima"]:
+        return None
+
+    inicio = datetime.datetime.strptime(linha["abertura"], "%Y-%m-%d %H:%M:%S")
+    fim = datetime.datetime.strptime(linha["ultima"], "%Y-%m-%d %H:%M:%S")
+    segundos = (fim - inicio).total_seconds()
+    if segundos < 0:
+        # Relogio do sistema mexido no meio da chamada. Melhor dizer "nao sei"
+        # que devolver duracao negativa pra tela formatar.
+        return None
+
+    return {
+        "sessao_id": sessao_id,
+        "segundos": round(segundos, 1),
+        "alunos_confirmados": linha["confirmados"],
+        "alunos_na_turma": linha["total"],
+        "aberta_em": linha["abertura"],
+        "ultima_confirmacao_em": linha["ultima"],
+    }
 
 
 def registrar_engajamento(sala_id, media_pessoas_por_frame, percentuais):

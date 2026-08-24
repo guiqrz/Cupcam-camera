@@ -689,11 +689,44 @@ def relatorio_da_sessao(sessao_id: int):
 
 @app.get("/sessoes/{sessao_id}/chamada")
 def chamada_da_sessao(sessao_id: int):
-    """Tela 'Fazer Chamada': resumo, comparativo e alunos (com frequencia)."""
+    """Tela 'Fazer Chamada': resumo, comparativo e alunos (com frequencia).
+
+    Carimba a abertura da chamada (feature F6) — e' este GET que a tela faz ao
+    abrir, entao e' aqui que o cronometro comeca. So' a PRIMEIRA vez conta: sair
+    da tela e voltar nao reinicia o relogio.
+
+    A marca acontece DEPOIS de montar a resposta, e o resultado dela e'
+    ignorado: e' instrumentacao, e nao pode atrapalhar o que o professor veio
+    fazer. Se a coluna nao existir num banco antigo, a chamada continua
+    funcionando.
+    """
     resultado = consultas.montar_chamada_da_sessao(sessao_id)
     if resultado is None:
         raise HTTPException(status_code=404, detail=f"sessao {sessao_id} nao encontrada")
+    with contextlib.suppress(Exception):
+        banco.marcar_abertura_da_chamada(sessao_id)
     return resultado
+
+
+@app.get("/sessoes/{sessao_id}/chamada/tempo")
+def tempo_da_chamada(sessao_id: int):
+    """Feature F6: quanto tempo a chamada desta sessao levou.
+
+    Devolve `{"medido": false}` quando nao da' pra medir — chamada nunca aberta
+    ou nenhuma confirmacao. NUNCA devolve zero nesse caso: uma chamada nao
+    cronometrada apareceria como instantanea, que e' a mentira mais conveniente
+    possivel numa feature criada justamente pra provar que somos rapidos.
+
+    O sistema do Parana prometeu 30 segundos e entregou 2 minutos; 80% dos
+    professores voltaram pro papel. Esta rota existe pra sabermos de que lado
+    dessa linha estamos.
+    """
+    if consultas.montar_chamada_da_sessao(sessao_id) is None:
+        raise HTTPException(status_code=404, detail=f"sessao {sessao_id} nao encontrada")
+    medida = banco.medir_tempo_da_chamada(sessao_id)
+    if medida is None:
+        return {"sessao_id": sessao_id, "medido": False}
+    return {"medido": True, **medida}
 
 
 @app.get("/turmas/{turma_id}/estatisticas")
