@@ -11,6 +11,7 @@ Modelo: Flash-Lite. Resumir transcricao nao precisa de raciocinio pesado, e
 gastar a cota do Pro nisso seria desperdicio de um limite escasso.
 """
 
+import logging
 import os
 
 from cupcam.ia import preferencias
@@ -35,8 +36,26 @@ MODELO_PADRAO = "gemini-3.5-flash-lite"
 _VARIAVEL_DA_CHAVE = "GEMINI_API_KEY"
 
 
+logger = logging.getLogger("cupcam")
+
+
 class ErroDeChat(Exception):
-    """Falha ao responder. A API devolve isto como 4xx/5xx com a mensagem."""
+    """Falha ao responder. A API devolve isto como 4xx/5xx com a mensagem.
+
+    POR ISSO A MENSAGEM AQUI E' FIXA, NUNCA str(erro) DO SDK.
+
+    Esta mensagem atravessa a API e chega ao navegador do professor (ver
+    `detail=str(erro)` nas rotas de chat e de lousa em web/api.py). O erro cru
+    do google-genai carrega o response_json inteiro da API do Google, e uma
+    falha de transporte (httpx, DNS, timeout) traz a str() nativa do Python com
+    host e detalhe de infraestrutura junto.
+
+    Isso e' OWASP A10:2025 — Mishandling of Exceptional Conditions: detalhe
+    interno repassado cru ao cliente vira mapa da aplicacao pra quem ataca.
+
+    O erro real nao se perde: vai pro log com logger.warning antes de virar
+    mensagem generica, e o `from erro` preserva a cadeia pra quem depurar.
+    """
 
 
 def chave_configurada():
@@ -186,7 +205,11 @@ def responder(pergunta, transcricao, turma=None, materia=None, data=None, enviar
     try:
         texto = enviar(prompt, MODELO_PADRAO, os.environ[_VARIAVEL_DA_CHAVE].strip())
     except Exception as erro:
-        raise ErroDeChat(f"falha ao consultar o assistente: {erro}") from erro
+        logger.warning("[ia] falha ao consultar o assistente: %r", erro)
+        raise ErroDeChat(
+            "Nao foi possivel falar com o assistente agora. Tente de novo em "
+            "alguns instantes."
+        ) from erro
 
     return {"resposta": texto, "modelo": MODELO_PADRAO}
 
@@ -234,7 +257,11 @@ def responder_na_conversa(
         # Ja e' a mensagem pronta pro professor (ex.: teto de passos estourado).
         raise
     except Exception as erro:
-        raise ErroDeChat(f"falha ao consultar o assistente: {erro}") from erro
+        logger.warning("[ia] falha ao consultar o assistente: %r", erro)
+        raise ErroDeChat(
+            "Nao foi possivel falar com o assistente agora. Tente de novo em "
+            "alguns instantes."
+        ) from erro
 
     # `enviar` injetado nos testes (e o _enviar_ao_gemini simples) devolve so' o
     # texto; o caminho com ferramentas devolve (texto, acoes). Aceitar os dois
@@ -275,4 +302,8 @@ def enviar_imagem(prompt, imagem, tipo_mime, modelo=None, enviar=None):
             prompt, modelo, os.environ[_VARIAVEL_DA_CHAVE].strip(), arquivos
         )
     except Exception as erro:
-        raise ErroDeChat(f"falha ao ler a imagem: {erro}") from erro
+        logger.warning("[ia] falha ao ler a imagem: %r", erro)
+        raise ErroDeChat(
+            "Nao foi possivel ler a imagem agora. Tente de novo em alguns "
+            "instantes."
+        ) from erro

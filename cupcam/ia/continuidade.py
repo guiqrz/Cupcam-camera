@@ -180,7 +180,14 @@ def gerar_continuidade(conteudos, turma=None, materia=None, enviar=None):
     try:
         bruto = enviar(prompt, modelo, os.environ["GEMINI_API_KEY"].strip())
     except Exception as erro:
-        raise ErroDeContinuidade(f"falha ao resumir onde a turma parou: {erro}") from erro
+        # Mensagem fixa, nao str(erro): este texto chega ao navegador do
+        # professor pelo campo `erro_ia` da rota de continuidade, e o erro cru
+        # do SDK traz o response_json da API do Google junto (OWASP A10:2025).
+        # O erro real fica no log, e o `from erro` preserva a cadeia.
+        logger.warning("[ia] falha ao resumir onde a turma parou: %r", erro)
+        raise ErroDeContinuidade(
+            "Nao foi possivel resumir onde a turma parou agora."
+        ) from erro
 
     paragrafo = _texto_valido(bruto)
     if not paragrafo:

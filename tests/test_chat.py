@@ -61,8 +61,19 @@ def test_falha_na_api_vira_erro_de_chat(monkeypatch):
     def enviar_quebrado(prompt, modelo, chave):
         raise RuntimeError("429 quota excedida")
 
-    with pytest.raises(chat.ErroDeChat, match="quota"):
+    with pytest.raises(chat.ErroDeChat) as capturado:
         chat.responder("x", "y", enviar=enviar_quebrado)
+
+    # A mensagem que sobe NAO pode repetir o erro da API. Ela atravessa a rota
+    # e chega ao navegador do professor (detail=str(erro) em web/api.py), e o
+    # erro cru do SDK carrega o response_json inteiro do Google junto.
+    #
+    # Este teste ja' afirmou match="quota" — ou seja, exigia o vazamento. A
+    # assercao foi invertida em 24/08/2026 junto com a correcao do A10:2025.
+    assert "quota" not in str(capturado.value)
+    assert "429" not in str(capturado.value)
+    # E a cadeia original fica preservada pra quem for depurar.
+    assert isinstance(capturado.value.__cause__, RuntimeError)
 
 
 def test_transcricao_vazia_e_rejeitada_antes_da_api(monkeypatch):

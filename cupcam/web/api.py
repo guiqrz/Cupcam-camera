@@ -20,6 +20,7 @@ Rodar localmente:  py -m uvicorn cupcam.web.api:app --port 8000
 
 import contextlib
 import datetime
+import logging
 import os
 import re
 import secrets
@@ -251,6 +252,11 @@ class LimitadorDeCorpo:
 # silencio — e o erro so' apareceria num vazamento.
 PREFIXO_ROTAS_DE_CAMERA = "/camera/"
 
+# Mesmo logger do resto do projeto ("cupcam"), pra cair no arquivo que o
+# main.py ja' configura com RotatingFileHandler. Sem isto a API era o unico
+# modulo sem registro nenhum: nem uma linha em 61 rotas.
+logger = logging.getLogger("cupcam")
+
 
 def exigir_chave(request: Request, x_api_key: str = Header(default="")):
     """Barra qualquer requisicao sem a chave secreta (dado pessoal na resposta).
@@ -297,6 +303,25 @@ def exigir_chave(request: Request, x_api_key: str = Header(default="")):
     for chave in aceitas:
         valida = secrets.compare_digest(x_api_key, chave) or valida
     if not valida:
+        # Registra a TENTATIVA, nunca a CHAVE TENTADA (OWASP A09:2025).
+        #
+        # Sem esta linha, forca bruta contra a chave era invisivel: 61 rotas
+        # devolvendo 401 sem deixar rastro em lugar nenhum. Como a API fica
+        # exposta por tunel publico em dia de aula, "invisivel" e' o cenario
+        # ruim de verdade.
+        #
+        # O QUE NAO PODE ENTRAR AQUI: o valor de x_api_key, nem truncado, nem
+        # com hash. Log vai pra arquivo e pro painel do Render — imprimir a
+        # chave tentada transforma o registro de seguranca em vazamento, e uma
+        # chave quase correta entregaria de bandeja quanto falta pra acertar.
+        #
+        # So' o caminho e o metodo: bastam pra ver padrao de varredura sem
+        # identificar quem tentou.
+        logger.warning(
+            "[seguranca] 401 em %s %s: chave ausente ou invalida",
+            request.method,
+            request.url.path,
+        )
         raise HTTPException(status_code=401, detail="chave de API ausente ou invalida")
 
 
