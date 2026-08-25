@@ -54,6 +54,7 @@ from cupcam.ia import ferramentas as ferramentas_ia
 from cupcam.ia import chat as chat_ia
 from cupcam.ia import continuidade as ia_continuidade
 from cupcam.ia import conversas as ia_conversas
+from cupcam.ia import proxima_aula as ia_proxima_aula
 from cupcam.ia import relatorios_periodo
 from cupcam.ia import resumo_do_aluno
 from cupcam.ia import lousa as lousa_ia
@@ -62,6 +63,7 @@ from cupcam.ia import preferencias as ia_preferencias
 from cupcam.gestao import aulas as gestao_aulas
 from cupcam.gestao import cronograma as gestao_cronograma
 from cupcam.gestao import fichas
+from cupcam.gestao import semana as gestao_semana
 from cupcam.gestao import lembretes as gestao_lembretes
 from cupcam.gestao import materias as gestao_materias
 from cupcam.gestao import planos as gestao_planos
@@ -78,6 +80,7 @@ from cupcam.gestao.alunos import (
 from cupcam.gestao.aulas import ConflitoDeHorario
 from cupcam.gestao.materias import MateriaEmUso
 from cupcam.gestao.turmas import TurmaComAlunos, TurmaComHistorico
+from cupcam.analytics import atraso as analytics_atraso
 from cupcam.analytics import tempo_aula
 from cupcam.persistencia import banco, consultas
 from cupcam.persistencia.banco import ESTADO_TRANSCREVENDO
@@ -2108,6 +2111,70 @@ def remover_cronograma_da_turma(turma_id: int, inicio: str, fim: str):
     """
     gestao_cronograma.remover_cronograma(turma_id, inicio, fim)
     return Response(status_code=204)
+
+
+@app.get("/turmas/{turma_id}/atraso")
+def atraso_da_turma(turma_id: int):
+    """Feature F10: o cronograma esta em dia?
+
+    Devolve `{"tem_cronograma": false}` quando nao ha plano contra o que
+    comparar. A tela NAO pode ler isso como "em dia" — sao coisas diferentes.
+
+    RECADO DO APP PRO PROFESSOR, e so'. Nunca vai pra coordenacao, nunca vira
+    ranking, nunca compara turmas. O PRODUCT.md proibe usar dado individual pra
+    pressionar professores, e "professor atrasado" numa tela de coordenacao e'
+    exatamente isso — foi por essa razao que a F5 foi cortada deste lote.
+    """
+    if banco.buscar_turma_por_id(turma_id) is None:
+        raise HTTPException(status_code=404, detail=f"turma {turma_id} nao encontrada")
+    avaliacao = analytics_atraso.avaliar_atraso(turma_id)
+    if avaliacao is None:
+        return {"turma_id": turma_id, "tem_cronograma": False}
+    return {"tem_cronograma": True, **avaliacao}
+
+
+@app.post("/turmas/{turma_id}/proxima-aula")
+def sugestao_da_proxima_aula(turma_id: int):
+    """Feature F11: o que vem na proxima aula, e o que vale considerar.
+
+    POST porque GASTA chamada de IA.
+
+    Devolve `{"tem_cronograma": false}` sem plano: gerar sugestao sem
+    cronograma faria o modelo ADIVINHAR a sequencia pedagogica, que e'
+    exatamente o que a trava do ia/continuidade.py existe pra impedir. A F11 so'
+    e' segura porque LE o que o professor escreveu.
+    """
+    if banco.buscar_turma_por_id(turma_id) is None:
+        raise HTTPException(status_code=404, detail=f"turma {turma_id} nao encontrada")
+    try:
+        sugestao = ia_proxima_aula.sugerir_proxima_aula(turma_id)
+    except ia_proxima_aula.ErroDeSugestao as erro:
+        raise HTTPException(status_code=502, detail=str(erro)) from erro
+    if sugestao is None:
+        return {"turma_id": turma_id, "tem_cronograma": False}
+    return {"tem_cronograma": True, **sugestao}
+
+
+@app.get("/semana")
+def preparacao_da_semana(turma_id: int | None = None, data: str | None = None):
+    """Feature F12: o que me espera nesta semana.
+
+    Junta grade, cronograma, plano e anexos numa tela so'. `turma_id` opcional
+    filtra uma turma; sem ele traz todas — e' a visao de quem da' aula em
+    varias.
+
+    `data` e' qualquer dia da semana desejada (default: hoje). A semana comeca
+    na SEGUNDA: quem abre no domingo a noite quer ver a semana que COMECA.
+    """
+    referencia = None
+    if data:
+        try:
+            referencia = datetime.date.fromisoformat(data)
+        except ValueError:
+            raise HTTPException(
+                status_code=422, detail="data precisa estar no formato AAAA-MM-DD"
+            ) from None
+    return gestao_semana.montar_semana(turma_id=turma_id, referencia=referencia)
 
 
 @app.get("/resumo-aluno/formatos")
