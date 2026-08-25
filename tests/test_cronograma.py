@@ -142,6 +142,39 @@ def test_conteudo_excedente_fica_SEM_data(banco_temporario):
     assert sem_data == ["E", "F"]
 
 
+def test_varios_tempos_no_mesmo_dia_contam_como_UM_encontro(banco_temporario):
+    """Defeito real, visto contra o banco de producao em 24/08/2026.
+
+    A turma 7 tem CINCO aulas na mesma segunda (07:00, 07:45, 08:30, 10:25,
+    11:50) — sao os tempos do dia, nao dias diferentes. Distribuindo um
+    conteudo por SLOT, os quatro conteudos de um bimestre caiam todos em 03/08,
+    e a F11 respondia "nao ha proxima aula" porque tudo ja' tinha passado.
+
+    O professor planeja por DIA de encontro ("na segunda dou genetica"), nao
+    por horario.
+    """
+    with banco.get_connection() as conn:
+        turma_id = conn.execute(
+            "INSERT INTO turmas (nome, sala_id) VALUES (?, ?)",
+            ("Turma com 3 tempos", "sala_32A"),
+        ).lastrowid
+        for hora in ("07:00", "07:45", "08:30"):
+            conn.execute(
+                "INSERT INTO aulas (turma_id, dia_semana, hora_inicio, hora_fim) "
+                "VALUES (?, ?, ?, ?)",
+                (turma_id, 2, hora, "08:50"),
+            )
+
+    previa = cronograma.montar_cronograma(
+        turma_id, "2026-08-01", "2026-08-31", ["A", "B", "C", "D"]
+    )
+
+    # 4 tercas em agosto = 4 encontros, mesmo com 3 tempos em cada.
+    assert previa["aulas_disponiveis"] == 4
+    datas = [item["data"] for item in previa["itens"]]
+    assert len(set(datas)) == 4, "cada conteudo num dia diferente"
+
+
 def test_aulas_sobrando_sao_contadas(banco_temporario):
     """Espaco livre tambem e' informacao: da' pra revisao, prova, recuperacao."""
     turma_id = _turma_com_grade(dias_semana=(2,))

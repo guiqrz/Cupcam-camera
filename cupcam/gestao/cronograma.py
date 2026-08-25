@@ -148,6 +148,29 @@ def datas_das_aulas(turma_id, inicio, fim, excecoes=()):
     return datas
 
 
+def _um_encontro_por_dia(datas):
+    """Colapsa as aulas do mesmo dia num encontro so'.
+
+    MEDIDO CONTRA O BANCO REAL em 24/08/2026: a turma 7 tem CINCO aulas na
+    mesma segunda (07:00, 07:45, 08:30, 10:25, 11:50) — sao os tempos de aula do
+    dia, nao dias diferentes. Distribuindo um conteudo por SLOT, os quatro
+    conteudos de um bimestre inteiro caiam todos em 03/08, e a F11 respondia
+    "nao ha proxima aula" porque tudo ja' tinha passado.
+
+    O professor planeja por DIA de encontro com a turma ("na segunda dou
+    genetica"), nao por horario. Um conteudo por dia e' a unidade que ele usa.
+
+    Fica o primeiro horario do dia como referencia: e' quando o encontro
+    comeca, e e' a ele que o `aula_id` do item deve apontar.
+    """
+    por_data = {}
+    for aula in datas:
+        # As datas ja' vem em ordem cronologica e, dentro do dia, por horario —
+        # entao o primeiro visto e' o mais cedo.
+        por_data.setdefault(aula["data"], aula)
+    return list(por_data.values())
+
+
 def _validar_itens(itens):
     """Normaliza a lista de conteudos que o professor colou."""
     if not itens:
@@ -221,7 +244,9 @@ def montar_cronograma(turma_id, inicio, fim, itens, excecoes=(), periodo=None):
             raise TurmaInexistenteError(f"turma {turma_id} nao encontrada")
 
     limpos = _validar_itens(itens)
-    datas = datas_das_aulas(turma_id, inicio, fim, excecoes)
+    # Um conteudo por DIA de encontro, nao por slot de horario: uma turma com
+    # cinco tempos na mesma segunda tem UM encontro naquele dia, nao cinco.
+    datas = _um_encontro_por_dia(datas_das_aulas(turma_id, inicio, fim, excecoes))
     distribuidos = _distribuir(limpos, datas)
     sem_data = [item for item in distribuidos if item["data"] is None]
 
