@@ -60,6 +60,7 @@ from cupcam.ia import lousa as lousa_ia
 from cupcam.ia import modelos as ia_modelos
 from cupcam.ia import preferencias as ia_preferencias
 from cupcam.gestao import aulas as gestao_aulas
+from cupcam.gestao import cronograma as gestao_cronograma
 from cupcam.gestao import fichas
 from cupcam.gestao import lembretes as gestao_lembretes
 from cupcam.gestao import materias as gestao_materias
@@ -485,6 +486,30 @@ class FichaDoAluno(BaseModel):
 
     tipos_de_apoio: list[str] = []
     adaptacoes: str = ""
+
+
+class CronogramaDoBimestre(BaseModel):
+    """Corpo das rotas de cronograma (F9).
+
+    `itens` sao os conteudos que a escola entrega prontos (o curriculo), na
+    ordem em que o professor quer dar. `excecoes` sao as datas que nao contam:
+    feriado, semana de prova, conselho.
+    """
+
+    inicio: str
+    fim: str
+    itens: list[str]
+    excecoes: list[str] = []
+    periodo: str | None = None
+
+    @field_validator("inicio", "fim")
+    @classmethod
+    def _data_no_formato_certo(cls, valor):
+        try:
+            datetime.date.fromisoformat(valor)
+        except (TypeError, ValueError):
+            raise ValueError("data precisa estar no formato AAAA-MM-DD") from None
+        return valor
 
 
 class FormatoDoResumo(BaseModel):
@@ -2008,6 +2033,81 @@ def diario_da_aula(sessao_id: int):
     if resultado is None:
         raise HTTPException(status_code=404, detail=f"sessao {sessao_id} nao encontrada")
     return resultado
+
+
+@app.post("/turmas/{turma_id}/cronograma/previa")
+def previa_do_cronograma(turma_id: int, corpo: CronogramaDoBimestre):
+    """Feature F9: como o bimestre ficaria, SEM gravar.
+
+    E' aqui que o professor descobre que planejou 14 conteudos e so' tem 11
+    aulas — porque teve feriado, semana de prova e conselho. A resposta traz
+    `cabe` e `conteudos_sem_data`, que sao o par de numeros que muda a decisao
+    dele.
+
+    POST e nao GET porque o corpo carrega a lista de conteudos, que nao cabe
+    numa query string. Nao grava nada.
+    """
+    try:
+        return gestao_cronograma.montar_cronograma(
+            turma_id,
+            corpo.inicio,
+            corpo.fim,
+            corpo.itens,
+            excecoes=corpo.excecoes,
+            periodo=corpo.periodo,
+        )
+    except gestao_cronograma.TurmaInexistenteError as erro:
+        raise HTTPException(status_code=404, detail=str(erro)) from erro
+    except gestao_cronograma.CronogramaInvalidoError as erro:
+        raise HTTPException(status_code=422, detail=str(erro)) from erro
+
+
+@app.put("/turmas/{turma_id}/cronograma")
+def salvar_cronograma_da_turma(turma_id: int, corpo: CronogramaDoBimestre):
+    """Feature F9: grava o cronograma do periodo.
+
+    Substitui o do MESMO periodo, se houver: o professor que refaz o cronograma
+    do 3o bimestre esta corrigindo o mesmo plano, nao criando um segundo. Dois
+    ativos fariam o alerta de atraso (F10) nao saber contra qual comparar.
+    """
+    try:
+        return gestao_cronograma.salvar_cronograma(
+            turma_id,
+            corpo.inicio,
+            corpo.fim,
+            corpo.itens,
+            excecoes=corpo.excecoes,
+            periodo=corpo.periodo,
+        )
+    except gestao_cronograma.TurmaInexistenteError as erro:
+        raise HTTPException(status_code=404, detail=str(erro)) from erro
+    except gestao_cronograma.CronogramaInvalidoError as erro:
+        raise HTTPException(status_code=422, detail=str(erro)) from erro
+
+
+@app.get("/turmas/{turma_id}/cronograma")
+def cronograma_da_turma(turma_id: int, inicio: str | None = None, fim: str | None = None):
+    """Feature F9: o cronograma da turma. Sem periodo, traz o mais recente.
+
+    Devolve `{"tem_cronograma": false}` quando a turma nao tem nenhum — e' o
+    caso normal antes de o professor montar o primeiro, nao um erro.
+    """
+    if banco.buscar_turma_por_id(turma_id) is None:
+        raise HTTPException(status_code=404, detail=f"turma {turma_id} nao encontrada")
+    encontrado = gestao_cronograma.buscar_cronograma(turma_id, inicio, fim)
+    if encontrado is None:
+        return {"turma_id": turma_id, "tem_cronograma": False}
+    return {"tem_cronograma": True, **encontrado}
+
+
+@app.delete("/turmas/{turma_id}/cronograma", status_code=204)
+def remover_cronograma_da_turma(turma_id: int, inicio: str, fim: str):
+    """Feature F9: apaga o cronograma daquele periodo.
+
+    204 mesmo quando nao havia nenhum: o estado final e' o pedido.
+    """
+    gestao_cronograma.remover_cronograma(turma_id, inicio, fim)
+    return Response(status_code=204)
 
 
 @app.get("/resumo-aluno/formatos")
