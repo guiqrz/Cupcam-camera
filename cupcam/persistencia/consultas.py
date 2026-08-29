@@ -104,7 +104,8 @@ _SELECT_DA_GRADE = """
     SELECT a.id, a.turma_id, t.nome AS turma_nome, a.dia_semana,
            a.hora_inicio, a.hora_fim, a.plano,
            a.materia_id, m.nome AS materia_nome, m.cor AS materia_cor,
-           an.nome AS anexo_nome, an.tipo AS anexo_tipo, an.tamanho AS anexo_tamanho
+           an.nome AS anexo_nome, an.tipo AS anexo_tipo, an.tamanho AS anexo_tamanho,
+           an.url AS anexo_url
     FROM aulas a
     JOIN turmas t ON t.id = a.turma_id
     LEFT JOIN materias m ON m.id = a.materia_id
@@ -119,6 +120,10 @@ def _montar_aula_da_grade(linha):
     # `tem_anexo` poupa o site de deduzir presenca a partir de um nome nulo — a
     # agenda desenha "Sem anexo" quando e' False, e o nome quando e' True.
     aula["tem_anexo"] = aula["anexo_nome"] is not None
+    # O material pode ser ARQUIVO ou LINK (29/08/2026). O discriminante vem
+    # pronto do servidor em vez de a tela deduzir de `anexo_url != null`:
+    # deduzir espalha a mesma regra por cada tela que mostra material.
+    aula["anexo_eh_link"] = aula["anexo_url"] is not None
     return aula
 
 
@@ -127,7 +132,8 @@ def listar_aulas_da_turma(turma_id):
 
     Devolve lista de dicts {id, turma_id, turma_nome, dia_semana,
     dia_semana_nome, hora_inicio, hora_fim, plano, materia_id, materia_nome,
-    materia_cor, anexo_nome, anexo_tipo, anexo_tamanho, tem_anexo}.
+    materia_cor, anexo_nome, anexo_tipo, anexo_tamanho, anexo_url, tem_anexo,
+    anexo_eh_link}.
 
     materia_cor e' None tanto quando a aula nao tem materia quanto quando a
     materia existe sem cor definida: os dois casos aparecem sem grifo na grade.

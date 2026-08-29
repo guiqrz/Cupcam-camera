@@ -69,6 +69,60 @@ def salvar_anexo(aula_id, nome, tipo, conteudo):
         return cursor.lastrowid
 
 
+class LinkInvalidoError(ValueError):
+    """URL de material que nao serve (esquema fora de http/https, vazia, longa)."""
+
+
+# Espelha ESQUEMAS_DE_LINK e LIMITE_URL em gestao/agenda.py: a regra do link e'
+# a mesma nas duas telas, e divergir faria o mesmo endereco ser aceito num lugar
+# e recusado no outro.
+ESQUEMAS_DE_LINK = ("http://", "https://")
+LIMITE_URL = 2000
+LIMITE_NOME_DO_LINK = 200
+
+
+def salvar_link(aula_id, url, nome=None):
+    """Guarda (ou SUBSTITUI) o material da aula como LINK. Devolve o id.
+
+    Substitui pelo mesmo motivo de salvar_anexo: e' UM material por aula. Um
+    link novo troca o que estava la', arquivo ou link.
+
+    So' http/https: a URL volta pra tela dentro de um href, e um `javascript:`
+    ali executaria no navegador do professor. A trava fica na GRAVACAO — filtrar
+    ao mostrar depende de todo lugar que mostra lembrar de filtrar.
+    """
+    endereco = (url or "").strip()
+    if not endereco:
+        raise LinkInvalidoError("o link e' obrigatorio")
+    if len(endereco) > LIMITE_URL:
+        raise LinkInvalidoError(f"o link passa de {LIMITE_URL} caracteres")
+    if not endereco.lower().startswith(ESQUEMAS_DE_LINK):
+        raise LinkInvalidoError("o link precisa comecar com http:// ou https://")
+
+    rotulo = (nome or "").strip()
+    if not rotulo:
+        # Sem nome, o dominio diz mais que "link": "docs.google.com" ja' conta
+        # ao professor o que ele vai abrir.
+        rotulo = endereco.split("://", 1)[-1].split("/", 1)[0] or "link"
+    rotulo = rotulo[:LIMITE_NOME_DO_LINK]
+
+    _preparar_banco()
+    with get_connection() as conn:
+        _garantir_que_a_aula_existe(conn, aula_id)
+        conn.execute("DELETE FROM aula_anexos WHERE aula_id = ?", (aula_id,))
+        cursor = conn.execute(
+            "INSERT INTO aula_anexos (aula_id, nome, tipo, tamanho, conteudo, url, enviado_em) "
+            "VALUES (?, ?, 'link', 0, NULL, ?, ?)",
+            (
+                aula_id,
+                rotulo,
+                endereco,
+                datetime.now().isoformat(timespec="seconds"),
+            ),
+        )
+        return cursor.lastrowid
+
+
 def buscar_anexo(aula_id):
     """Anexo completo da aula, com o binario. None quando nao ha'.
 
@@ -78,7 +132,7 @@ def buscar_anexo(aula_id):
     _preparar_banco()
     with get_connection() as conn:
         linha = conn.execute(
-            "SELECT nome, tipo, tamanho, conteudo, enviado_em "
+            "SELECT nome, tipo, tamanho, conteudo, url, enviado_em "
             "FROM aula_anexos WHERE aula_id = ?",
             (aula_id,),
         ).fetchone()

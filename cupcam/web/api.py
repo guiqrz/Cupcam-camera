@@ -546,6 +546,13 @@ class EventoDaAgenda(BaseModel):
     aula_id: int | None = None
 
 
+class LinkDoMaterial(BaseModel):
+    """Corpo de PUT /admin/aulas/{id}/link. Validacao em gestao/planos.py."""
+
+    url: str
+    nome: str = ""
+
+
 class LinkDoAnexo(BaseModel):
     """Corpo de POST /agenda/eventos/{id}/links.
 
@@ -1444,9 +1451,25 @@ async def salvar_anexo_da_aula(id_aula: int, arquivo: UploadFile = File(...)):
     return {"id": id_aula, "nome": arquivo.filename, "tamanho": len(dados)}
 
 
+@app.put("/admin/aulas/{id_aula}/link")
+def salvar_link_da_aula(id_aula: int, corpo: LinkDoMaterial):
+    """Guarda (ou SUBSTITUI) o material da aula como LINK.
+
+    Aula inexistente -> 404; link invalido -> 422. Substitui o que estava la',
+    arquivo ou link, pelo mesmo motivo do PUT do anexo: e' UM material por aula.
+    """
+    try:
+        gestao_planos.salvar_link(id_aula, corpo.url, corpo.nome)
+    except gestao_planos.LinkInvalidoError as erro:
+        raise HTTPException(status_code=422, detail=str(erro)) from erro
+    except gestao_planos.AulaInexistenteError as erro:
+        raise HTTPException(status_code=404, detail=str(erro)) from erro
+    return {"id": id_aula}
+
+
 @app.get("/admin/aulas/{id_aula}/anexo")
 def baixar_anexo_da_aula(id_aula: int):
-    """Devolve o arquivo anexado a aula, ou 404 se ela nao tem anexo.
+    """Devolve o arquivo anexado a aula. Sem anexo -> 404; material LINK -> 409.
 
     Content-Disposition attachment (nao inline): o anexo e' arquivo qualquer
     enviado pelo professor, e deixar o navegador RENDERIZAR um HTML/SVG vindo
@@ -1455,6 +1478,12 @@ def baixar_anexo_da_aula(id_aula: int):
     anexo = gestao_planos.buscar_anexo(id_aula)
     if anexo is None:
         raise HTTPException(status_code=404, detail="aula sem anexo.")
+    if anexo.get("url") is not None:
+        # 404 mentiria que nao ha material; ha, so' nao tem bytes pra baixar.
+        raise HTTPException(
+            status_code=409,
+            detail="o material desta aula e' um link; use o endereco",
+        )
     return Response(
         content=anexo["conteudo"],
         media_type=anexo["tipo"] or "application/octet-stream",

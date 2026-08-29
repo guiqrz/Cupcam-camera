@@ -280,14 +280,19 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_conteudos_aula_sessao
 --
 -- `tamanho` e' guardado apesar de derivavel de length(conteudo): evita
 -- carregar o BLOB inteiro na memoria so' pra escrever "2,4 MB" na tela.
+-- Como agenda_anexos: o material e' UM ARQUIVO OU UM LINK, nunca os dois
+-- (29/08/2026). O CHECK e' o que sustenta o "ou" — sem ele nada impediria uma
+-- linha com os dois preenchidos, e a tela nao saberia o que abrir no clique.
 CREATE TABLE IF NOT EXISTS aula_anexos (
     id         INTEGER PRIMARY KEY AUTOINCREMENT,
     aula_id    INTEGER NOT NULL REFERENCES aulas(id) ON DELETE CASCADE,
     nome       TEXT NOT NULL,
     tipo       TEXT NOT NULL,
     tamanho    INTEGER NOT NULL,
-    conteudo   BLOB NOT NULL,
-    enviado_em TEXT NOT NULL
+    conteudo   BLOB,
+    url        TEXT,
+    enviado_em TEXT NOT NULL,
+    CHECK ((conteudo IS NULL) <> (url IS NULL))
 );
 
 -- Um anexo por aula, garantido pelo BANCO. Indice unico em vez de UNIQUE na
@@ -854,6 +859,52 @@ def _migrar_tabela_lembretes(conn):
     )
 
 
+def _migrar_anexo_da_aula_com_link(conn):
+    """Deixa aula_anexos aceitar LINK (29/08/2026). Irma de
+    _migrar_anexo_da_agenda_com_link — mesma tecnica, mesma razao.
+
+    As duas tabelas guardam material do professor e nasceram com `conteudo BLOB
+    NOT NULL`. Corrigir so' uma deixaria a agenda aceitando link e a aula nao,
+    pela mesma tela.
+    """
+    colunas = {
+        linha["name"]
+        for linha in conn.execute("PRAGMA table_info(aula_anexos)").fetchall()
+    }
+    if not colunas or "url" in colunas:
+        return
+
+    conn.execute(
+        """
+        CREATE TABLE aula_anexos_novo (
+            id         INTEGER PRIMARY KEY AUTOINCREMENT,
+            aula_id    INTEGER NOT NULL REFERENCES aulas(id) ON DELETE CASCADE,
+            nome       TEXT NOT NULL,
+            tipo       TEXT NOT NULL,
+            tamanho    INTEGER NOT NULL,
+            conteudo   BLOB,
+            url        TEXT,
+            enviado_em TEXT NOT NULL,
+            CHECK ((conteudo IS NULL) <> (url IS NULL))
+        )
+        """
+    )
+    conn.execute(
+        """INSERT INTO aula_anexos_novo
+               (id, aula_id, nome, tipo, tamanho, conteudo, url, enviado_em)
+           SELECT id, aula_id, nome, tipo, tamanho, conteudo, NULL, enviado_em
+             FROM aula_anexos"""
+    )
+    conn.execute("DROP TABLE aula_anexos")
+    conn.execute("ALTER TABLE aula_anexos_novo RENAME TO aula_anexos")
+    # O indice UNICO morre junto com a tabela velha. Recriar aqui, e nao contar
+    # com o SCHEMA: ele ja' rodou antes desta migracao. Sem ele, "um anexo por
+    # aula" deixaria de ser garantido pelo banco.
+    conn.execute(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_aula_anexos_aula ON aula_anexos (aula_id)"
+    )
+
+
 def _migrar_anexo_da_agenda_com_link(conn):
     """Deixa agenda_anexos aceitar LINK, e nao so' arquivo (29/08/2026).
 
@@ -1166,6 +1217,7 @@ def inicializar_banco(forcar=False):
         # Depois de _migrar_tabelas_agenda: ela cria a tabela em banco que
         # ainda nao a tinha, e esta aqui conserta a que ja' existia.
         _migrar_anexo_da_agenda_com_link(conn)
+        _migrar_anexo_da_aula_com_link(conn)
         # Por ULTIMO, e nao em qualquer ordem: _migrar_turma_aula recria a
         # tabela turmas (DROP + RENAME), e indice criado antes dela morreria
         # junto com a tabela velha, sem erro nenhum pra avisar.
