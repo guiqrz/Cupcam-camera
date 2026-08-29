@@ -68,6 +68,11 @@ TIPOS_DE_APOIO = (
 # curto o bastante pra desencorajar historico clinico.
 LIMITE_ADAPTACOES = 2000
 
+# Teto da descricao livre do aluno (29/08/2026). Menor que o das adaptacoes de
+# proposito: aqui e' pra caracterizar o aluno em poucas linhas ("chega sempre
+# adiantado, trava quando a sala fica barulhenta"), nao pra narrar historico.
+LIMITE_DESCRICAO = 1000
+
 
 class AlunoInexistenteError(ValueError):
     """Aluno nao encontrado. Vira 404 na camada web."""
@@ -113,33 +118,40 @@ def _validar_tipos(tipos):
     return limpos
 
 
-def definir_ficha(ra, tipos_de_apoio=None, adaptacoes=None):
+def definir_ficha(ra, tipos_de_apoio=None, adaptacoes=None, descricao=None):
     """Cria ou atualiza a ficha de apoio de um aluno.
 
-    Ficha sem tipo e sem adaptacao e' apagada em vez de gravada vazia: o
-    professor que limpa os dois campos esta dizendo "este aluno nao precisa de
-    ficha", e guardar a linha vazia deixaria um rastro de que um dia precisou.
-    Em dado sensivel, a ausencia tambem e' informacao.
+    Os TRES campos sao opcionais e independentes: da' pra ter so' a descricao
+    ("trava quando a sala fica barulhenta") sem nenhum tipo de apoio, que e' o
+    caso do aluno sem laudo mas com uma particularidade que ajuda a ensinar.
+
+    Ficha com os tres vazios e' apagada em vez de gravada vazia: o professor que
+    limpa tudo esta dizendo "este aluno nao precisa de ficha", e guardar a linha
+    vazia deixaria um rastro de que um dia precisou. Em dado sensivel, a
+    ausencia tambem e' informacao.
     """
     _preparar_banco()
     tipos = _validar_tipos(tipos_de_apoio)
     texto = (adaptacoes or "").strip()[:LIMITE_ADAPTACOES]
+    sobre = (descricao or "").strip()[:LIMITE_DESCRICAO]
 
     with get_connection() as conn:
         _garantir_que_o_aluno_existe(conn, ra)
 
-        if not tipos and not texto:
+        if not tipos and not texto and not sobre:
             conn.execute("DELETE FROM fichas_aluno WHERE aluno_ra = ?", (ra,))
             return None
 
         conn.execute(
-            """INSERT INTO fichas_aluno (aluno_ra, tipos_json, adaptacoes, atualizada_em)
-               VALUES (?, ?, ?, datetime('now', 'localtime'))
+            """INSERT INTO fichas_aluno
+                   (aluno_ra, tipos_json, descricao, adaptacoes, atualizada_em)
+               VALUES (?, ?, ?, ?, datetime('now', 'localtime'))
                ON CONFLICT(aluno_ra) DO UPDATE SET
                    tipos_json = excluded.tipos_json,
+                   descricao = excluded.descricao,
                    adaptacoes = excluded.adaptacoes,
                    atualizada_em = excluded.atualizada_em""",
-            (ra, _serializar(tipos), texto),
+            (ra, _serializar(tipos), sobre, texto),
         )
 
     return buscar_ficha(ra)
@@ -170,7 +182,7 @@ def buscar_ficha(ra):
     _preparar_banco()
     with get_connection() as conn:
         linha = conn.execute(
-            "SELECT aluno_ra, tipos_json, adaptacoes, atualizada_em "
+            "SELECT aluno_ra, tipos_json, descricao, adaptacoes, atualizada_em "
             "FROM fichas_aluno WHERE aluno_ra = ?",
             (ra,),
         ).fetchone()
@@ -180,6 +192,7 @@ def buscar_ficha(ra):
     return {
         "aluno_ra": linha["aluno_ra"],
         "tipos_de_apoio": _desserializar(linha["tipos_json"]),
+        "descricao": linha["descricao"] or "",
         "adaptacoes": linha["adaptacoes"] or "",
         "atualizada_em": linha["atualizada_em"],
     }
@@ -196,7 +209,8 @@ def listar_fichas_da_turma(turma_id):
     _preparar_banco()
     with get_connection() as conn:
         linhas = conn.execute(
-            """SELECT f.aluno_ra, a.nome, f.tipos_json, f.adaptacoes, f.atualizada_em
+            """SELECT f.aluno_ra, a.nome, f.tipos_json, f.descricao,
+                      f.adaptacoes, f.atualizada_em
                  FROM fichas_aluno f
                  JOIN alunos a ON a.ra = f.aluno_ra
                 WHERE a.turma_id = ?
@@ -209,6 +223,7 @@ def listar_fichas_da_turma(turma_id):
             "aluno_ra": linha["aluno_ra"],
             "nome": linha["nome"],
             "tipos_de_apoio": _desserializar(linha["tipos_json"]),
+            "descricao": linha["descricao"] or "",
             "adaptacoes": linha["adaptacoes"] or "",
             "atualizada_em": linha["atualizada_em"],
         }

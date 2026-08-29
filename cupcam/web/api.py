@@ -483,12 +483,14 @@ class MudancaTurma(BaseModel):
 class FichaDoAluno(BaseModel):
     """Corpo do PUT da ficha de apoio (F8).
 
-    Lista de tipos + texto livre de adaptacoes. Nao ha campo pra diagnostico
+    Tres campos, todos opcionais: uma descricao livre do aluno, a lista de tipos
+    de apoio e o texto do que funciona com ele. Nao ha campo pra diagnostico
     clinico, medicacao nem historico medico DE PROPOSITO — isso e' prontuario,
     vive na secretaria da escola, e o professor nao precisa ver pra dar aula.
     """
 
     tipos_de_apoio: list[str] = []
+    descricao: str = ""
     adaptacoes: str = ""
 
 
@@ -1172,7 +1174,7 @@ def ficha_do_aluno(ra: str, resposta: Response):
 def definir_ficha_do_aluno(ra: str, corpo: FichaDoAluno, resposta: Response):
     """Cria ou atualiza a ficha de apoio.
 
-    Enviar os dois campos vazios APAGA a ficha: o professor que limpa tudo esta
+    Enviar os TRES campos vazios APAGA a ficha: o professor que limpa tudo esta
     dizendo "este aluno nao precisa de ficha", e guardar a linha vazia deixaria
     rastro de que um dia precisou.
 
@@ -1181,7 +1183,10 @@ def definir_ficha_do_aluno(ra: str, corpo: FichaDoAluno, resposta: Response):
     resposta.headers["Cache-Control"] = "no-store"
     try:
         ficha = fichas.definir_ficha(
-            ra, tipos_de_apoio=corpo.tipos_de_apoio, adaptacoes=corpo.adaptacoes
+            ra,
+            tipos_de_apoio=corpo.tipos_de_apoio,
+            adaptacoes=corpo.adaptacoes,
+            descricao=corpo.descricao,
         )
     except fichas.AlunoInexistenteError as erro:
         raise HTTPException(status_code=404, detail=str(erro)) from erro

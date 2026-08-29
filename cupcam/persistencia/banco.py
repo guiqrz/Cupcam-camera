@@ -711,6 +711,31 @@ def _migrar_tabelas_cronograma(conn):
     )
 
 
+def _migrar_coluna_descricao_da_ficha(conn):
+    """Adiciona fichas_aluno.descricao num banco que ainda nao a tenha.
+
+    Terceiro campo da ficha (29/08/2026): o professor descreve o aluno em texto
+    livre, alem do tipo de apoio e do que funciona com ele.
+
+    ADD COLUMN basta aqui — diferente das migracoes de anexo, nao ha' NOT NULL
+    pra relaxar nem CHECK pra acrescentar. O DEFAULT '' faz as fichas existentes
+    nascerem com descricao vazia, que e' o estado correto: ninguem escreveu uma
+    ainda.
+
+    O QUE ESTE CAMPO NAO E': espaco pra diagnostico clinico, medicacao ou
+    historico medico. Vale aqui a mesma regra do resto da ficha (ver o docstring
+    de gestao/fichas.py) — isso e' prontuario e vive na secretaria da escola.
+    """
+    colunas = {
+        linha["name"]
+        for linha in conn.execute("PRAGMA table_info(fichas_aluno)").fetchall()
+    }
+    if colunas and "descricao" not in colunas:
+        conn.execute(
+            "ALTER TABLE fichas_aluno ADD COLUMN descricao TEXT NOT NULL DEFAULT ''"
+        )
+
+
 def _migrar_tabela_fichas_aluno(conn):
     """Cria fichas_aluno num banco que nao a tenha (feature F8).
 
@@ -738,6 +763,7 @@ def _migrar_tabela_fichas_aluno(conn):
             aluno_ra      TEXT PRIMARY KEY
                           REFERENCES alunos(ra) ON DELETE CASCADE,
             tipos_json    TEXT NOT NULL DEFAULT '[]',
+            descricao     TEXT NOT NULL DEFAULT '',
             adaptacoes    TEXT NOT NULL DEFAULT '',
             atualizada_em TEXT
         )
@@ -1208,6 +1234,9 @@ def inicializar_banco(forcar=False):
         _migrar_coluna_gravacao_iniciada(conn)
         _migrar_colunas_tempo_da_chamada(conn)
         _migrar_tabela_fichas_aluno(conn)
+        # Depois de _migrar_tabela_fichas_aluno: ela cria a tabela onde nao
+        # havia, e esta acrescenta a coluna na que ja' existia.
+        _migrar_coluna_descricao_da_ficha(conn)
         _migrar_tabelas_cronograma(conn)
         _migrar_coluna_anexos(conn)
         _migrar_coluna_plano_aula(conn)

@@ -177,7 +177,10 @@ def test_a_ficha_nao_entra_no_diario_de_classe(banco_temporario):
     turma_id = _turma_com_alunos()
     sessao_id = banco.iniciar_sessao(turma_id)
     fichas.definir_ficha(
-        "32TB-01", tipos_de_apoio=["tea"], adaptacoes="linguagem literal"
+        "32TB-01",
+        tipos_de_apoio=["tea"],
+        adaptacoes="linguagem literal",
+        descricao="trava com barulho na sala",
     )
     banco.encerrar_sessao(sessao_id)
 
@@ -186,6 +189,9 @@ def test_a_ficha_nao_entra_no_diario_de_classe(banco_temporario):
     texto = str(diario)
     assert "tea" not in texto.lower()
     assert "linguagem literal" not in texto
+    # A descricao (29/08/2026) e' tao sensivel quanto o resto da ficha: sem esta
+    # linha, um vazamento pelo campo novo passaria despercebido.
+    assert "trava com barulho" not in texto
 
 
 def test_a_ficha_nao_entra_no_prompt_do_conselho(banco_temporario, monkeypatch):
@@ -201,7 +207,10 @@ def test_a_ficha_nao_entra_no_prompt_do_conselho(banco_temporario, monkeypatch):
             (turma_id, "2026-08-05 10:00:00", "2026-08-05 11:00:00"),
         )
     fichas.definir_ficha(
-        "32TB-01", tipos_de_apoio=["tdah"], adaptacoes="blocos curtos"
+        "32TB-01",
+        tipos_de_apoio=["tdah"],
+        adaptacoes="blocos curtos",
+        descricao="chega sempre adiantado",
     )
 
     capturado = {}
@@ -216,6 +225,7 @@ def test_a_ficha_nao_entra_no_prompt_do_conselho(banco_temporario, monkeypatch):
 
     assert "tdah" not in capturado["prompt"].lower()
     assert "blocos curtos" not in capturado["prompt"]
+    assert "chega sempre adiantado" not in capturado["prompt"]
 
 
 def test_nao_existe_funcao_que_cruze_ficha_com_engajamento(banco_temporario):
@@ -236,3 +246,96 @@ def test_nao_existe_funcao_que_cruze_ficha_com_engajamento(banco_temporario):
     assert suspeitos == [], (
         f"fichas.py nao pode ter funcao que junte ficha com comportamento: {suspeitos}"
     )
+
+
+# --- a descricao livre do aluno (29/08/2026) --------------------------------
+#
+# Terceiro campo da ficha. Vale a mesma regra dos outros dois: e' pra ajudar a
+# ENSINAR, nao pra guardar prontuario.
+
+
+def test_descricao_e_gravada_e_lida(banco_temporario):
+    _turma_com_alunos()
+    fichas.definir_ficha("32TB-01", descricao="chega adiantado, trava com barulho")
+
+    ficha = fichas.buscar_ficha("32TB-01")
+    assert ficha["descricao"] == "chega adiantado, trava com barulho"
+
+
+def test_so_a_descricao_ja_faz_uma_ficha(banco_temporario):
+    """O aluno SEM laudo mas com uma particularidade que ajuda a ensinar: os
+    tres campos sao independentes, e um deles basta."""
+    _turma_com_alunos()
+    ficha = fichas.definir_ficha("32TB-01", descricao="senta na frente por escolha")
+
+    assert ficha is not None
+    assert ficha["descricao"] == "senta na frente por escolha"
+    assert ficha["tipos_de_apoio"] == []
+    assert ficha["adaptacoes"] == ""
+
+
+def test_limpar_os_TRES_campos_apaga_a_ficha(banco_temporario):
+    """A regra do "esvaziar apaga" tem que contar o campo novo: se ela olhasse
+    so' os dois antigos, uma ficha com descricao sobreviveria a uma limpeza que
+    o professor achou que tinha feito."""
+    _turma_com_alunos()
+    fichas.definir_ficha(
+        "32TB-01", tipos_de_apoio=["tdah"], adaptacoes="x", descricao="y"
+    )
+    assert fichas.buscar_ficha("32TB-01") is not None
+
+    assert fichas.definir_ficha("32TB-01") is None
+    assert fichas.buscar_ficha("32TB-01") is None
+
+
+def test_ficha_com_so_descricao_nao_e_apagada(banco_temporario):
+    """O reverso do teste acima: limpar tipo e adaptacao mas MANTER a descricao
+    tem que preservar a ficha."""
+    _turma_com_alunos()
+    fichas.definir_ficha("32TB-01", tipos_de_apoio=["tea"], adaptacoes="x")
+
+    ficha = fichas.definir_ficha("32TB-01", descricao="gosta de trabalhar em dupla")
+    assert ficha is not None
+    assert ficha["tipos_de_apoio"] == []
+    assert ficha["descricao"] == "gosta de trabalhar em dupla"
+
+
+def test_descricao_longa_demais_e_cortada(banco_temporario):
+    _turma_com_alunos()
+    ficha = fichas.definir_ficha("32TB-01", descricao="a" * 5000)
+    assert len(ficha["descricao"]) == fichas.LIMITE_DESCRICAO
+
+
+def test_descricao_aparece_na_lista_da_turma(banco_temporario):
+    turma_id = _turma_com_alunos()
+    fichas.definir_ficha("32TB-01", descricao="precisa de tempo extra")
+
+    (linha,) = fichas.listar_fichas_da_turma(turma_id)
+    assert linha["descricao"] == "precisa de tempo extra"
+
+
+def test_rota_da_ficha_aceita_descricao(banco_temporario, monkeypatch):
+    """Contra a API, nao so' o modulo: e' o caminho que a tela usa."""
+    from fastapi.testclient import TestClient
+
+    import cupcam.web.api as api
+
+    monkeypatch.setattr(api, "API_KEY", "chave-de-teste")
+    cliente = TestClient(api.app)
+    cabecalho = {"X-API-Key": "chave-de-teste"}
+
+    _turma_com_alunos()
+    resposta = cliente.put(
+        "/admin/alunos/32TB-01/ficha",
+        json={
+            "tipos_de_apoio": ["tdah"],
+            "descricao": "conversa muito, produz bem em dupla",
+            "adaptacoes": "blocos curtos",
+        },
+        headers=cabecalho,
+    )
+    assert resposta.status_code == 200, resposta.text
+    assert resposta.json()["descricao"] == "conversa muito, produz bem em dupla"
+
+    lida = cliente.get("/admin/alunos/32TB-01/ficha", headers=cabecalho)
+    assert lida.json()["descricao"] == "conversa muito, produz bem em dupla"
