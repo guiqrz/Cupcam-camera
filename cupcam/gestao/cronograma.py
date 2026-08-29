@@ -98,6 +98,11 @@ def datas_das_aulas(turma_id, inicio, fim, excecoes=()):
     ser menor que "semanas x aulas por semana", que e' a conta que o professor
     faz de cabeca.
 
+    As aulas marcadas como CANCELADAS na agenda tambem somem, e essa e' a
+    ligacao entre as duas telas: o que o professor risca na agenda deixa de
+    contar no plano. A diferenca e' o alcance — a excecao desliga o dia
+    inteiro, o cancelamento desliga uma aula numa data.
+
     Devolve lista de dicts com data, aula_id, horario e materia, em ordem
     cronologica. Turma sem grade devolve lista vazia — nao e' erro: turma pode
     nascer sem grade, e o cronograma dela simplesmente nao tem onde encaixar.
@@ -121,6 +126,30 @@ def datas_das_aulas(turma_id, inicio, fim, excecoes=()):
             (turma_id,),
         ).fetchall()
 
+        # As aulas canceladas na AGENDA (gestao/agenda.py) tambem nao contam.
+        #
+        # POR QUE ISSO E' SEPARADO DE `excecoes`: a excecao desliga o DIA
+        # inteiro (feriado, semana de prova) e o professor a digita ao montar o
+        # cronograma. Isto aqui e' por AULA numa data — ele marcou na agenda
+        # que a aula de terca 14h nao aconteceu, e o cronograma nao pode
+        # continuar contando com ela.
+        #
+        # Sem esta juncao, cancelar uma aula na agenda nao mexeria no plano: o
+        # professor veria a aula riscada na tela e o cronograma seguiria
+        # dizendo que o conteudo dela foi dado — que e' justamente o "nao
+        # conectado com a agenda" que a agenda existe pra resolver.
+        canceladas = conn.execute(
+            """SELECT aula_id, data
+                 FROM agenda_eventos
+                WHERE tipo = 'cancelada'
+                  AND aula_id IS NOT NULL
+                  AND data BETWEEN ? AND ?""",
+            (data_inicio.isoformat(), data_fim.isoformat()),
+        ).fetchall()
+
+    # (aula_id, data): a mesma aula segue acontecendo nas outras datas.
+    aulas_canceladas = {(linha["aula_id"], linha["data"]) for linha in canceladas}
+
     if not grade:
         return []
 
@@ -135,6 +164,8 @@ def datas_das_aulas(turma_id, inicio, fim, excecoes=()):
         texto = dia.isoformat()
         if texto not in fora:
             for linha in por_dia.get(_dia_semana_do_projeto(dia), []):
+                if (linha["id"], texto) in aulas_canceladas:
+                    continue
                 datas.append(
                     {
                         "data": texto,

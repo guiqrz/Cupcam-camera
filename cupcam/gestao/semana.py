@@ -31,6 +31,7 @@ economiza o domingo a noite. Sem isso, ele so' descobre na hora da aula.
 
 import datetime
 
+from cupcam.gestao import agenda
 from cupcam.gestao.cronograma import _dia_semana_do_projeto
 from cupcam.persistencia.banco import get_connection, inicializar_banco
 
@@ -102,6 +103,29 @@ def montar_semana(turma_id=None, referencia=None):
         for linha in previstos
     }
 
+    # Os eventos COM DATA (gestao/agenda.py). Sao eles que fazem esta semana ser
+    # diferente da proxima: a grade sozinha se repete pra sempre.
+    #
+    # Uma consulta pro periodo inteiro, pelo mesmo motivo do cronograma acima.
+    eventos = agenda.listar_eventos(
+        segunda.isoformat(), domingo.isoformat(), turma_id=turma_id
+    )
+
+    eventos_por_data = {}
+    for evento in eventos:
+        eventos_por_data.setdefault(evento["data"], []).append(evento)
+
+    # Aulas riscadas: (aula_id, data) que tem um evento 'cancelada'.
+    #
+    # Guardado como conjunto, e nao lido do dicionario acima, porque a pergunta
+    # "esta aula acontece neste dia?" e' feita uma vez por aula por dia — o
+    # `in` de conjunto responde direto.
+    canceladas = {
+        (evento["aula_id"], evento["data"])
+        for evento in eventos
+        if evento["tipo"] == "cancelada" and evento["aula_id"] is not None
+    }
+
     dias = []
     for deslocamento in range(7):
         data = segunda + datetime.timedelta(days=deslocamento)
@@ -112,6 +136,7 @@ def montar_semana(turma_id=None, referencia=None):
                 continue
             plano = (aula["plano"] or "").strip()
             previsto = por_aula_e_data.get((aula["id"], data.isoformat()))
+            cancelada = (aula["id"], data.isoformat()) in canceladas
             do_dia.append(
                 {
                     "aula_id": aula["id"],
@@ -123,11 +148,25 @@ def montar_semana(turma_id=None, referencia=None):
                     "conteudo_previsto": previsto,
                     "tem_plano": bool(plano),
                     "anexos": aula["anexos"],
+                    # A aula esta na grade mas NAO acontece neste dia (feriado,
+                    # reuniao). Ela continua aparecendo, riscada: sumir faria o
+                    # professor achar que errou o dia.
+                    "cancelada": cancelada,
                     # O buraco que a feature existe pra apontar: ha conteudo
                     # planejado e nada preparado pra ele.
-                    "falta_material": bool(previsto) and not aula["anexos"] and not plano,
+                    #
+                    # Aula cancelada nao entra: cobrar material de uma aula que
+                    # nao vai acontecer e' ruido puro.
+                    "falta_material": (
+                        bool(previsto)
+                        and not aula["anexos"]
+                        and not plano
+                        and not cancelada
+                    ),
                 }
             )
+
+        do_dia_eventos = eventos_por_data.get(data.isoformat(), [])
 
         dias.append(
             {
@@ -136,10 +175,19 @@ def montar_semana(turma_id=None, referencia=None):
                 "rotulo": DIAS_EM_PORTUGUES[dia_projeto],
                 "e_hoje": data == hoje,
                 "aulas": do_dia,
+                # Tudo que tem data neste dia: nota, prova, reuniao pessoal, e
+                # tambem o 'cancelada' que riscou a aula acima (a tela mostra o
+                # motivo ao lado do bloco riscado).
+                "eventos": do_dia_eventos,
             }
         )
 
-    total = sum(len(dia["aulas"]) for dia in dias)
+    # Aula cancelada nao conta no total: a pergunta que o numero responde e'
+    # "quantas aulas eu dou nesta semana", e uma aula de feriado nao e' uma
+    # delas.
+    total = sum(
+        1 for dia in dias for aula in dia["aulas"] if not aula["cancelada"]
+    )
     pendencias = [
         aula for dia in dias for aula in dia["aulas"] if aula["falta_material"]
     ]
@@ -152,4 +200,5 @@ def montar_semana(turma_id=None, referencia=None):
         "total_de_aulas": total,
         "aulas_sem_material": len(pendencias),
         "pendencias": pendencias,
+        "total_de_eventos": len(eventos),
     }

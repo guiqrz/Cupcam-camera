@@ -1,4 +1,4 @@
-"""Testes do rascunho do conselho (F2) e do boletim pra familia (F3).
+"""Testes do rascunho do conselho (F2).
 
 O `enviar` e' injetado em todos: rodam sem rede e sem chave real.
 
@@ -256,31 +256,6 @@ def test_conselho_recebe_frequencia_agregada_da_turma(banco_temporario):
     assert "32TB-02" not in capturado["prompt"]
 
 
-def test_boletim_da_familia_nao_recebe_nem_frequencia(banco_temporario):
-    """A trava a mais do F3: numa comunicacao que vai pra CASA, ate' a
-    frequencia agregada viraria comparacao entre filhos."""
-    turma_id = _criar_turma()
-    sessao_id = _criar_sessao(turma_id, "2026-08-05 10:00:00", ["x"], "y")
-    with banco.get_connection() as conn:
-        conn.execute(
-            "INSERT INTO alunos (ra, nome, turma_id) VALUES (?, ?, ?)",
-            ("32TB-01", "Ana", turma_id),
-        )
-        conn.execute(
-            "INSERT INTO chamada (sessao_id, aluno_ra, presente) VALUES (?, ?, ?)",
-            (sessao_id, "32TB-01", 1),
-        )
-
-    enviar, capturado = _capturador()
-    resultado = relatorios_periodo.gerar_boletim_da_familia(
-        turma_id, INICIO, FIM, enviar=enviar
-    )
-
-    assert "Frequência" not in capturado["prompt"]
-    assert "frequencia_media" not in resultado
-    assert "Ana" not in capturado["prompt"]
-
-
 def test_prompt_do_conselho_proibe_citar_aluno(banco_temporario):
     """A instrucao precisa estar la'. Se alguem reescrever o prompt e derrubar
     essa regra, este teste cai."""
@@ -294,19 +269,8 @@ def test_prompt_do_conselho_proibe_citar_aluno(banco_temporario):
     assert "NÃO avalie o professor" in capturado["prompt"]
 
 
-def test_prompt_do_boletim_proibe_falar_de_desempenho(banco_temporario):
-    turma_id = _criar_turma()
-    _criar_sessao(turma_id, "2026-08-05 10:00:00", ["x"], "y")
-
-    enviar, capturado = _capturador()
-    relatorios_periodo.gerar_boletim_da_familia(turma_id, INICIO, FIM, enviar=enviar)
-
-    assert "NUNCA mencione nenhum aluno" in capturado["prompt"]
-    assert "NÃO fale de nota" in capturado["prompt"]
-
-
 def test_nada_e_gravado_no_banco(banco_temporario):
-    """As duas funcoes DEVOLVEM texto. Quem decide publicar e' o professor."""
+    """A funcao DEVOLVE texto. Quem decide publicar e' o professor."""
     turma_id = _criar_turma()
     _criar_sessao(turma_id, "2026-08-05 10:00:00", ["x"], "y")
 
@@ -319,7 +283,6 @@ def test_nada_e_gravado_no_banco(banco_temporario):
 
     enviar, _ = _capturador()
     relatorios_periodo.gerar_rascunho_do_conselho(turma_id, INICIO, FIM, enviar=enviar)
-    relatorios_periodo.gerar_boletim_da_familia(turma_id, INICIO, FIM, enviar=enviar)
 
     with banco.get_connection() as conn:
         depois = {

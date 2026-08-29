@@ -65,6 +65,8 @@ ORDEM_DAS_TABELAS = (
     "turmas",
     "alunos",
     "aulas",
+    "agenda_eventos",
+    "agenda_anexos",
     "continuidade_cache",
     "conversa_mensagens",
     "aula_anexos",
