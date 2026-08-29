@@ -54,14 +54,12 @@ from cupcam.ia import ferramentas as ferramentas_ia
 from cupcam.ia import chat as chat_ia
 from cupcam.ia import continuidade as ia_continuidade
 from cupcam.ia import conversas as ia_conversas
-from cupcam.ia import proxima_aula as ia_proxima_aula
 from cupcam.ia import relatorios_periodo
 from cupcam.ia import resumo_do_aluno
 from cupcam.ia import lousa as lousa_ia
 from cupcam.ia import modelos as ia_modelos
 from cupcam.ia import preferencias as ia_preferencias
 from cupcam.gestao import aulas as gestao_aulas
-from cupcam.gestao import cronograma as gestao_cronograma
 from cupcam.gestao import fichas
 from cupcam.gestao import agenda as gestao_agenda
 from cupcam.gestao import semana as gestao_semana
@@ -81,7 +79,6 @@ from cupcam.gestao.alunos import (
 from cupcam.gestao.aulas import ConflitoDeHorario
 from cupcam.gestao.materias import MateriaEmUso
 from cupcam.gestao.turmas import TurmaComAlunos, TurmaComHistorico
-from cupcam.analytics import atraso as analytics_atraso
 from cupcam.analytics import tempo_aula
 from cupcam.persistencia import banco, consultas
 from cupcam.persistencia.banco import ESTADO_TRANSCREVENDO
@@ -492,30 +489,6 @@ class FichaDoAluno(BaseModel):
     tipos_de_apoio: list[str] = []
     descricao: str = ""
     adaptacoes: str = ""
-
-
-class CronogramaDoBimestre(BaseModel):
-    """Corpo das rotas de cronograma (F9).
-
-    `itens` sao os conteudos que a escola entrega prontos (o curriculo), na
-    ordem em que o professor quer dar. `excecoes` sao as datas que nao contam:
-    feriado, semana de prova, conselho.
-    """
-
-    inicio: str
-    fim: str
-    itens: list[str]
-    excecoes: list[str] = []
-    periodo: str | None = None
-
-    @field_validator("inicio", "fim")
-    @classmethod
-    def _data_no_formato_certo(cls, valor):
-        try:
-            datetime.date.fromisoformat(valor)
-        except (TypeError, ValueError):
-            raise ValueError("data precisa estar no formato AAAA-MM-DD") from None
-        return valor
 
 
 class FormatoDoResumo(BaseModel):
@@ -2104,130 +2077,13 @@ def diario_da_aula(sessao_id: int):
     return resultado
 
 
-@app.post("/turmas/{turma_id}/cronograma/previa")
-def previa_do_cronograma(turma_id: int, corpo: CronogramaDoBimestre):
-    """Feature F9: como o bimestre ficaria, SEM gravar.
-
-    E' aqui que o professor descobre que planejou 14 conteudos e so' tem 11
-    aulas — porque teve feriado, semana de prova e conselho. A resposta traz
-    `cabe` e `conteudos_sem_data`, que sao o par de numeros que muda a decisao
-    dele.
-
-    POST e nao GET porque o corpo carrega a lista de conteudos, que nao cabe
-    numa query string. Nao grava nada.
-    """
-    try:
-        return gestao_cronograma.montar_cronograma(
-            turma_id,
-            corpo.inicio,
-            corpo.fim,
-            corpo.itens,
-            excecoes=corpo.excecoes,
-            periodo=corpo.periodo,
-        )
-    except gestao_cronograma.TurmaInexistenteError as erro:
-        raise HTTPException(status_code=404, detail=str(erro)) from erro
-    except gestao_cronograma.CronogramaInvalidoError as erro:
-        raise HTTPException(status_code=422, detail=str(erro)) from erro
-
-
-@app.put("/turmas/{turma_id}/cronograma")
-def salvar_cronograma_da_turma(turma_id: int, corpo: CronogramaDoBimestre):
-    """Feature F9: grava o cronograma do periodo.
-
-    Substitui o do MESMO periodo, se houver: o professor que refaz o cronograma
-    do 3o bimestre esta corrigindo o mesmo plano, nao criando um segundo. Dois
-    ativos fariam o alerta de atraso (F10) nao saber contra qual comparar.
-    """
-    try:
-        return gestao_cronograma.salvar_cronograma(
-            turma_id,
-            corpo.inicio,
-            corpo.fim,
-            corpo.itens,
-            excecoes=corpo.excecoes,
-            periodo=corpo.periodo,
-        )
-    except gestao_cronograma.TurmaInexistenteError as erro:
-        raise HTTPException(status_code=404, detail=str(erro)) from erro
-    except gestao_cronograma.CronogramaInvalidoError as erro:
-        raise HTTPException(status_code=422, detail=str(erro)) from erro
-
-
-@app.get("/turmas/{turma_id}/cronograma")
-def cronograma_da_turma(turma_id: int, inicio: str | None = None, fim: str | None = None):
-    """Feature F9: o cronograma da turma. Sem periodo, traz o mais recente.
-
-    Devolve `{"tem_cronograma": false}` quando a turma nao tem nenhum — e' o
-    caso normal antes de o professor montar o primeiro, nao um erro.
-    """
-    if banco.buscar_turma_por_id(turma_id) is None:
-        raise HTTPException(status_code=404, detail=f"turma {turma_id} nao encontrada")
-    encontrado = gestao_cronograma.buscar_cronograma(turma_id, inicio, fim)
-    if encontrado is None:
-        return {"turma_id": turma_id, "tem_cronograma": False}
-    return {"tem_cronograma": True, **encontrado}
-
-
-@app.delete("/turmas/{turma_id}/cronograma", status_code=204)
-def remover_cronograma_da_turma(turma_id: int, inicio: str, fim: str):
-    """Feature F9: apaga o cronograma daquele periodo.
-
-    204 mesmo quando nao havia nenhum: o estado final e' o pedido.
-    """
-    gestao_cronograma.remover_cronograma(turma_id, inicio, fim)
-    return Response(status_code=204)
-
-
-@app.get("/turmas/{turma_id}/atraso")
-def atraso_da_turma(turma_id: int):
-    """Feature F10: o cronograma esta em dia?
-
-    Devolve `{"tem_cronograma": false}` quando nao ha plano contra o que
-    comparar. A tela NAO pode ler isso como "em dia" — sao coisas diferentes.
-
-    RECADO DO APP PRO PROFESSOR, e so'. Nunca vai pra coordenacao, nunca vira
-    ranking, nunca compara turmas. O PRODUCT.md proibe usar dado individual pra
-    pressionar professores, e "professor atrasado" numa tela de coordenacao e'
-    exatamente isso — foi por essa razao que a F5 foi cortada deste lote.
-    """
-    if banco.buscar_turma_por_id(turma_id) is None:
-        raise HTTPException(status_code=404, detail=f"turma {turma_id} nao encontrada")
-    avaliacao = analytics_atraso.avaliar_atraso(turma_id)
-    if avaliacao is None:
-        return {"turma_id": turma_id, "tem_cronograma": False}
-    return {"tem_cronograma": True, **avaliacao}
-
-
-@app.post("/turmas/{turma_id}/proxima-aula")
-def sugestao_da_proxima_aula(turma_id: int):
-    """Feature F11: o que vem na proxima aula, e o que vale considerar.
-
-    POST porque GASTA chamada de IA.
-
-    Devolve `{"tem_cronograma": false}` sem plano: gerar sugestao sem
-    cronograma faria o modelo ADIVINHAR a sequencia pedagogica, que e'
-    exatamente o que a trava do ia/continuidade.py existe pra impedir. A F11 so'
-    e' segura porque LE o que o professor escreveu.
-    """
-    if banco.buscar_turma_por_id(turma_id) is None:
-        raise HTTPException(status_code=404, detail=f"turma {turma_id} nao encontrada")
-    try:
-        sugestao = ia_proxima_aula.sugerir_proxima_aula(turma_id)
-    except ia_proxima_aula.ErroDeSugestao as erro:
-        raise HTTPException(status_code=502, detail=str(erro)) from erro
-    if sugestao is None:
-        return {"turma_id": turma_id, "tem_cronograma": False}
-    return {"tem_cronograma": True, **sugestao}
-
-
 @app.get("/semana")
 def preparacao_da_semana(turma_id: int | None = None, data: str | None = None):
     """Feature F12: o que me espera nesta semana.
 
-    Junta grade, cronograma, plano e anexos numa tela so'. `turma_id` opcional
-    filtra uma turma; sem ele traz todas — e' a visao de quem da' aula em
-    varias.
+    Junta grade, plano, anexos, lembretes e os eventos da agenda numa tela so'.
+    `turma_id` opcional filtra uma turma; sem ele traz todas — e' a visao de
+    quem da' aula em varias.
 
     `data` e' qualquer dia da semana desejada (default: hoje). A semana comeca
     na SEGUNDA: quem abre no domingo a noite quer ver a semana que COMECA.

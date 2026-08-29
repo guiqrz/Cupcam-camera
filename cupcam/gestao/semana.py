@@ -14,26 +14,37 @@ Esta tela responde "o que me espera" de uma vez so'.
 O QUE ELA JUNTA — TUDO QUE JA' EXISTE
 -------------------------------------
 - a grade (aulas da semana, por dia)
-- o cronograma (F9): o conteudo previsto pra cada aula
 - os anexos e o plano de cada aula (gestao/planos.py)
 - os lembretes soltos (gestao/lembretes.py)
+- os eventos com data da agenda (gestao/agenda.py): prova, feriado, reuniao,
+  e as aulas riscadas
 
 Nao ha dado novo aqui. O valor e' inteiramente de JUNCAO — e' por isso que a
 feature e' barata e mesmo assim util.
 
 O QUE ELA APONTA
 ----------------
-"Quarta, 9ª B: você planejou exercício de revisão e não tem material anexado."
+"Quarta, 9ª B: aula na grade e nada preparado — sem plano, sem anexo."
 
-O buraco entre o que foi planejado e o que esta pronto e' a informacao que
-economiza o domingo a noite. Sem isso, ele so' descobre na hora da aula.
+O buraco entre a aula que vem e o que esta pronto e' a informacao que economiza
+o domingo a noite. Sem isso, ele so' descobre na hora da aula.
 """
 
 import datetime
 
 from cupcam.gestao import agenda
-from cupcam.gestao.cronograma import _dia_semana_do_projeto
 from cupcam.persistencia.banco import get_connection, inicializar_banco
+
+
+def _dia_semana_do_projeto(data):
+    """Converte um `date` do Python pra convencao do projeto (0 = domingo).
+
+    `date.weekday()` devolve 0 pra SEGUNDA; o banco guarda 0 pra DOMINGO,
+    seguindo `strftime('%w')` do SQLite. A conversao vive num lugar so':
+    espalhada, um esquecimento deslocaria a semana inteira em um dia, e o erro
+    so' apareceria quando alguem conferisse a data de uma aula na mao.
+    """
+    return (data.weekday() + 1) % 7
 
 DIAS_EM_PORTUGUES = {
     0: "domingo",
@@ -87,26 +98,10 @@ def montar_semana(turma_id=None, referencia=None):
             parametros,
         ).fetchall()
 
-        # O cronograma entra por DATA: cada aula da semana pode ter um conteudo
-        # previsto. Uma consulta so' pra semana inteira, em vez de uma por aula.
-        previstos = conn.execute(
-            """SELECT i.data_prevista, i.aula_id, i.titulo
-                 FROM cronograma_itens i
-                 JOIN cronogramas c ON c.id = i.cronograma_id
-                WHERE i.data_prevista BETWEEN ? AND ?
-                  AND (? IS NULL OR c.turma_id = ?)""",
-            (segunda.isoformat(), domingo.isoformat(), turma_id, turma_id),
-        ).fetchall()
-
-    por_aula_e_data = {
-        (linha["aula_id"], linha["data_prevista"]): linha["titulo"]
-        for linha in previstos
-    }
-
     # Os eventos COM DATA (gestao/agenda.py). Sao eles que fazem esta semana ser
     # diferente da proxima: a grade sozinha se repete pra sempre.
     #
-    # Uma consulta pro periodo inteiro, pelo mesmo motivo do cronograma acima.
+    # Uma consulta pro periodo inteiro, em vez de uma por dia.
     eventos = agenda.listar_eventos(
         segunda.isoformat(), domingo.isoformat(), turma_id=turma_id
     )
@@ -135,7 +130,6 @@ def montar_semana(turma_id=None, referencia=None):
             if aula["dia_semana"] != dia_projeto:
                 continue
             plano = (aula["plano"] or "").strip()
-            previsto = por_aula_e_data.get((aula["id"], data.isoformat()))
             cancelada = (aula["id"], data.isoformat()) in canceladas
             do_dia.append(
                 {
@@ -145,23 +139,19 @@ def montar_semana(turma_id=None, referencia=None):
                     "materia": aula["materia"],
                     "hora_inicio": aula["hora_inicio"],
                     "hora_fim": aula["hora_fim"],
-                    "conteudo_previsto": previsto,
                     "tem_plano": bool(plano),
                     "anexos": aula["anexos"],
                     # A aula esta na grade mas NAO acontece neste dia (feriado,
                     # reuniao). Ela continua aparecendo, riscada: sumir faria o
                     # professor achar que errou o dia.
                     "cancelada": cancelada,
-                    # O buraco que a feature existe pra apontar: ha conteudo
-                    # planejado e nada preparado pra ele.
+                    # O buraco que a feature existe pra apontar: uma aula real da
+                    # semana sem NADA preparado — nem plano escrito, nem anexo.
                     #
                     # Aula cancelada nao entra: cobrar material de uma aula que
                     # nao vai acontecer e' ruido puro.
                     "falta_material": (
-                        bool(previsto)
-                        and not aula["anexos"]
-                        and not plano
-                        and not cancelada
+                        not aula["anexos"] and not plano and not cancelada
                     ),
                 }
             )

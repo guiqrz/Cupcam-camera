@@ -373,8 +373,8 @@ CREATE TABLE IF NOT EXISTS continuidade_cache (
 -- POR QUE ESTA TABELA EXISTE: a tabela `aulas` nao tem data. Ela guarda dia da
 -- semana (0-6), hora e materia -- e' um horario que SE REPETE, nao um
 -- calendario. Sem esta camada, navegar entre semanas mostraria o mesmo dado
--- toda semana, a visao de mes repetiria a mesma grade em todo dia
--- correspondente, e o cronograma nao teria datas reais em que se apoiar.
+-- toda semana e a visao de mes repetiria a mesma grade em todo dia
+-- correspondente.
 --
 -- AS DUAS CAMADAS, E POR QUE A GRADE NAO VIRA EVENTO:
 --
@@ -659,56 +659,6 @@ def _migrar_coluna_gravacao_iniciada(conn):
     }
     if "gravacao_iniciada_em" not in colunas:
         conn.execute("ALTER TABLE transcricoes ADD COLUMN gravacao_iniciada_em TEXT")
-
-
-def _migrar_tabelas_cronograma(conn):
-    """Cria cronogramas e cronograma_itens (feature F9).
-
-    Duas tabelas e nao uma: o cabecalho guarda o PERIODO (com as datas
-    excluidas — feriado, semana de prova), e os itens guardam o que vai em cada
-    aula. Um JSON unico na turma nao daria pra consultar "o que estava previsto
-    pra esta aula", que e' exatamente o que a F10 (alerta de atraso) e a F11
-    (sugestao da proxima aula) precisam perguntar.
-
-    `aula_id` referencia a GRADE (dia da semana + horario), nao uma sessao
-    gravada: o cronograma existe antes de a camera ligar. ON DELETE SET NULL
-    porque apagar uma aula da grade nao pode levar o conteudo planejado junto —
-    ele precisa reaparecer como "sem data" pro professor remanejar.
-
-    UNIQUE(turma_id, inicio, fim): um cronograma por turma por periodo. Dois
-    ativos fariam a F10 nao saber contra qual comparar o atraso.
-    """
-    conn.execute(
-        """
-        CREATE TABLE IF NOT EXISTS cronogramas (
-            id            INTEGER PRIMARY KEY AUTOINCREMENT,
-            turma_id      INTEGER NOT NULL REFERENCES turmas(id) ON DELETE CASCADE,
-            periodo       TEXT,
-            inicio        TEXT NOT NULL,
-            fim           TEXT NOT NULL,
-            excecoes_json TEXT NOT NULL DEFAULT '[]',
-            criado_em     TEXT,
-            UNIQUE (turma_id, inicio, fim)
-        )
-        """
-    )
-    conn.execute(
-        """
-        CREATE TABLE IF NOT EXISTS cronograma_itens (
-            id            INTEGER PRIMARY KEY AUTOINCREMENT,
-            cronograma_id INTEGER NOT NULL
-                          REFERENCES cronogramas(id) ON DELETE CASCADE,
-            ordem         INTEGER NOT NULL,
-            titulo        TEXT NOT NULL,
-            data_prevista TEXT,
-            aula_id       INTEGER REFERENCES aulas(id) ON DELETE SET NULL
-        )
-        """
-    )
-    conn.execute(
-        "CREATE INDEX IF NOT EXISTS idx_cronograma_itens_data "
-        "ON cronograma_itens (data_prevista)"
-    )
 
 
 def _migrar_coluna_descricao_da_ficha(conn):
@@ -1237,7 +1187,6 @@ def inicializar_banco(forcar=False):
         # Depois de _migrar_tabela_fichas_aluno: ela cria a tabela onde nao
         # havia, e esta acrescenta a coluna na que ja' existia.
         _migrar_coluna_descricao_da_ficha(conn)
-        _migrar_tabelas_cronograma(conn)
         _migrar_coluna_anexos(conn)
         _migrar_coluna_plano_aula(conn)
         _migrar_tabela_aula_anexos(conn)

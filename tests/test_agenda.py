@@ -9,7 +9,7 @@ import datetime
 
 import pytest
 
-from cupcam.gestao import agenda, cronograma, semana
+from cupcam.gestao import agenda, semana
 from cupcam.persistencia.banco import get_connection
 
 # Segunda-feira. Serve de ancora pras semanas dos testes.
@@ -272,22 +272,13 @@ def test_cancelamento_vale_so_naquela_data(banco_temporario):
 
 
 def test_aula_cancelada_nao_cobra_material(banco_temporario):
-    """Cobrar material de uma aula que nao vai acontecer e' ruido puro."""
-    turma_id = _criar_turma()
-    aula_id = _criar_aula(turma_id, dia_semana=1)
+    """Cobrar material de uma aula que nao vai acontecer e' ruido puro.
 
-    with get_connection() as conn:
-        cronograma = conn.execute(
-            """INSERT INTO cronogramas (turma_id, periodo, inicio, fim, criado_em)
-               VALUES (?, ?, ?, ?, ?)""",
-            (turma_id, "3o bimestre", "2026-08-01", "2026-09-30", "2026-08-25"),
-        ).lastrowid
-        conn.execute(
-            """INSERT INTO cronograma_itens
-                   (cronograma_id, ordem, titulo, aula_id, data_prevista)
-               VALUES (?, ?, ?, ?, ?)""",
-            (cronograma, 0, "Fotossintese", aula_id, SEGUNDA),
-        )
+    Uma aula sem plano nem anexo entraria em `aulas_sem_material` — mas nao se
+    ela estiver cancelada na agenda.
+    """
+    turma_id = _criar_turma()
+    aula_id = _criar_aula(turma_id, dia_semana=1)  # segunda, sem plano nem anexo
 
     agenda.criar_evento(
         SEGUNDA, "cancelada", "Feriado", turma_id=turma_id, aula_id=aula_id
@@ -327,47 +318,27 @@ def test_semana_sem_evento_nenhum_continua_funcionando(banco_temporario):
     assert all(dia["eventos"] == [] for dia in resultado["dias"])
 
 
-# --- a ligacao com o cronograma (etapa 5) ---------------------------------
+# --- a ligacao com a semana ----------------------------------------------------
 
 
-def test_cronograma_pula_aula_cancelada_na_agenda(banco_temporario):
-    """A ligacao entre as duas telas: o que o professor risca na agenda deixa
-    de contar no plano.
-
-    Sem isto, ele veria a aula riscada na agenda e o cronograma continuaria
-    dizendo que o conteudo dela foi dado.
-    """
-    turma_id = _criar_turma()
-    aula_id = _criar_aula(turma_id, dia_semana=1)  # toda segunda
-
-    antes = cronograma.datas_das_aulas(turma_id, SEGUNDA, "2026-09-30")
-    assert len(antes) > 1, "a turma precisa ter varias datas pro teste valer"
-
-    agenda.criar_evento(
-        SEGUNDA, "cancelada", "Feriado", turma_id=turma_id, aula_id=aula_id
-    )
-
-    depois = cronograma.datas_das_aulas(turma_id, SEGUNDA, "2026-09-30")
-
-    assert len(depois) == len(antes) - 1
-    assert SEGUNDA not in [d["data"] for d in depois]
-    # A MESMA aula segue acontecendo nas outras segundas.
-    assert len(depois) > 0
-
-
-def test_cancelamento_de_outra_turma_nao_afeta_o_cronograma(banco_temporario):
+def test_cancelamento_de_outra_turma_nao_risca_a_aula(banco_temporario):
+    """Cancelar a aula de uma turma nao pode riscar a aula de outra no mesmo
+    horario."""
     turma_a = _criar_turma("12A", "sala_a")
     turma_b = _criar_turma("12B", "sala_b")
     _criar_aula(turma_a, dia_semana=1)
     aula_de_b = _criar_aula(turma_b, dia_semana=1)
 
-    antes = cronograma.datas_das_aulas(turma_a, SEGUNDA, "2026-09-30")
     agenda.criar_evento(
         SEGUNDA, "cancelada", "Feriado", turma_id=turma_b, aula_id=aula_de_b
     )
-    depois = cronograma.datas_das_aulas(turma_a, SEGUNDA, "2026-09-30")
 
-    assert len(depois) == len(antes)
+    resultado = semana.montar_semana(
+        turma_id=turma_a, referencia=datetime.date.fromisoformat(SEGUNDA)
+    )
+    aulas = [aula for dia in resultado["dias"] for aula in dia["aulas"]]
+    assert all(aula["cancelada"] is False for aula in aulas)
+    assert resultado["total_de_aulas"] == 1
 
 
 # --- anexos: arquivo OU link ------------------------------------------------
