@@ -362,6 +362,84 @@ CREATE TABLE IF NOT EXISTS continuidade_cache (
     chave_conteudo TEXT NOT NULL,
     gerado_em      TEXT NOT NULL
 );
+
+-- Eventos com DATA da agenda do professor.
+--
+-- POR QUE ESTA TABELA EXISTE: a tabela `aulas` nao tem data. Ela guarda dia da
+-- semana (0-6), hora e materia -- e' um horario que SE REPETE, nao um
+-- calendario. Sem esta camada, navegar entre semanas mostraria o mesmo dado
+-- toda semana, a visao de mes repetiria a mesma grade em todo dia
+-- correspondente, e o cronograma nao teria datas reais em que se apoiar.
+--
+-- AS DUAS CAMADAS, E POR QUE A GRADE NAO VIRA EVENTO:
+--
+--   aulas           a REGRA  -- "toda segunda, 14h, Biologia"
+--   agenda_eventos  a EXCECAO -- "nesta segunda (12/09) tem prova"
+--
+-- Materializar a grade aqui (uma linha por aula por data) foi rejeitado de
+-- proposito: um bimestre viraria centenas de linhas, e mudar o horario da
+-- turma obrigaria a reescrever todas elas. A grade continua sendo uma regra
+-- que se aplica; esta tabela guarda so' o que FOGE dela num dia especifico.
+--
+-- OS QUATRO TIPOS:
+--   'nota'       aparece no dia, nao mexe na grade      ("trazer o projetor")
+--   'prova'      destaca o dia                          ("prova do 3o bimestre")
+--   'cancelada'  risca a aula da grade naquele dia      (feriado, reuniao)
+--   'extra'      acrescenta aula que nao esta na grade   (reposicao)
+--
+-- turma_id NULL = evento PESSOAL do professor ("reuniao 16h"), que nao
+-- pertence a turma nenhuma e aparece na visao consolidada.
+--
+-- aula_id NULL = o evento e' sobre o DIA, nao sobre uma aula especifica. Vale
+-- pra nota e pra evento pessoal; 'cancelada' precisa dele pra saber qual aula
+-- riscar.
+CREATE TABLE IF NOT EXISTS agenda_eventos (
+    id        INTEGER PRIMARY KEY AUTOINCREMENT,
+    turma_id  INTEGER REFERENCES turmas(id) ON DELETE CASCADE,
+    aula_id   INTEGER REFERENCES aulas(id) ON DELETE CASCADE,
+    data      TEXT NOT NULL,
+    tipo      TEXT NOT NULL,
+    titulo    TEXT NOT NULL,
+    descricao TEXT NOT NULL DEFAULT '',
+    criado_em TEXT NOT NULL
+);
+
+-- A agenda SEMPRE le por periodo (uma semana, um mes), nunca por id. Sem este
+-- indice, cada abertura da tela varreria a tabela inteira -- e contra o Turso,
+-- onde cada comando custa ~1,8s, varredura e' o que transforma uma tela em
+-- espera.
+CREATE INDEX IF NOT EXISTS idx_agenda_eventos_data
+    ON agenda_eventos (data);
+
+-- Arquivos anexados a um evento da agenda.
+--
+-- TABELA SEPARADA, e nao uma coluna BLOB em agenda_eventos: listar a semana le'
+-- todos os eventos do periodo, e um BLOB na mesma linha faria cada leitura da
+-- agenda arrastar os arquivos junto pela rede. Separado, a tela le' so' texto e
+-- o arquivo so' viaja quando alguem clica pra baixar.
+--
+-- Um anexo e' UM ARQUIVO OU UM LINK, nunca os dois (decisao de 29/08). O
+-- arquivo vive como BLOB no SQLite e nunca toca o disco, igual a aula_anexos
+-- (ver _migrar_tabela_aula_anexos); o link guarda so' a URL.
+--
+-- O CHECK e' o que sustenta o "ou": sem ele nada impediria uma linha com os
+-- dois preenchidos (e a tela nao saberia o que abrir no clique) nem uma com
+-- nenhum dos dois. A regra mora no banco, e nao so' na rota que grava, porque
+-- e' invariante do dado — nao da requisicao.
+CREATE TABLE IF NOT EXISTS agenda_anexos (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    evento_id  INTEGER NOT NULL REFERENCES agenda_eventos(id) ON DELETE CASCADE,
+    nome       TEXT NOT NULL,
+    tipo       TEXT NOT NULL,
+    tamanho    INTEGER NOT NULL,
+    conteudo   BLOB,
+    url        TEXT,
+    enviado_em TEXT NOT NULL,
+    CHECK ((conteudo IS NULL) <> (url IS NULL))
+);
+
+CREATE INDEX IF NOT EXISTS idx_agenda_anexos_evento
+    ON agenda_anexos (evento_id);
 """
 
 
@@ -776,6 +854,106 @@ def _migrar_tabela_lembretes(conn):
     )
 
 
+def _migrar_anexo_da_agenda_com_link(conn):
+    """Deixa agenda_anexos aceitar LINK, e nao so' arquivo (29/08/2026).
+
+    A tabela nasceu com `conteudo BLOB NOT NULL`: todo anexo era obrigatoriamente
+    um arquivo. Pra guardar link faltam duas mudancas — a coluna `url` e o
+    relaxamento daquele NOT NULL.
+
+    POR QUE RECRIAR A TABELA: o SQLite adiciona coluna com ALTER, mas nao
+    remove um NOT NULL nem acrescenta um CHECK depois. A unica forma e' criar a
+    tabela nova, copiar as linhas e trocar os nomes — a mesma tecnica de
+    _migrar_turma_aula.
+
+    Idempotente: se `url` ja' existe, nao ha o que fazer. Os anexos que ja'
+    estavam gravados viram linhas de arquivo (url NULL), que e' o que sempre
+    foram.
+    """
+    colunas = {
+        linha["name"]
+        for linha in conn.execute("PRAGMA table_info(agenda_anexos)").fetchall()
+    }
+    # Tabela ainda nao existe: o CREATE do SCHEMA ja' cria na forma nova.
+    if not colunas or "url" in colunas:
+        return
+
+    conn.execute(
+        """
+        CREATE TABLE agenda_anexos_novo (
+            id         INTEGER PRIMARY KEY AUTOINCREMENT,
+            evento_id  INTEGER NOT NULL REFERENCES agenda_eventos(id) ON DELETE CASCADE,
+            nome       TEXT NOT NULL,
+            tipo       TEXT NOT NULL,
+            tamanho    INTEGER NOT NULL,
+            conteudo   BLOB,
+            url        TEXT,
+            enviado_em TEXT NOT NULL,
+            CHECK ((conteudo IS NULL) <> (url IS NULL))
+        )
+        """
+    )
+    conn.execute(
+        """INSERT INTO agenda_anexos_novo
+               (id, evento_id, nome, tipo, tamanho, conteudo, url, enviado_em)
+           SELECT id, evento_id, nome, tipo, tamanho, conteudo, NULL, enviado_em
+             FROM agenda_anexos"""
+    )
+    conn.execute("DROP TABLE agenda_anexos")
+    conn.execute("ALTER TABLE agenda_anexos_novo RENAME TO agenda_anexos")
+    # O indice morreu junto com a tabela velha: recriar aqui, e nao confiar no
+    # SCHEMA, porque ele ja' rodou antes desta migracao.
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_agenda_anexos_evento ON agenda_anexos (evento_id)"
+    )
+
+
+def _migrar_tabelas_agenda(conn):
+    """Cria as tabelas da agenda num banco que ainda nao as tenha. Idempotente.
+
+    Ver o comentario de agenda_eventos no SCHEMA pra o desenho das duas camadas
+    (a grade que se repete e os eventos com data).
+
+    Os indices vem junto e nao depois: a agenda le' SEMPRE por periodo, e sem
+    idx_agenda_eventos_data cada abertura da tela varre a tabela inteira.
+    """
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS agenda_eventos (
+            id        INTEGER PRIMARY KEY AUTOINCREMENT,
+            turma_id  INTEGER REFERENCES turmas(id) ON DELETE CASCADE,
+            aula_id   INTEGER REFERENCES aulas(id) ON DELETE CASCADE,
+            data      TEXT NOT NULL,
+            tipo      TEXT NOT NULL,
+            titulo    TEXT NOT NULL,
+            descricao TEXT NOT NULL DEFAULT '',
+            criado_em TEXT NOT NULL
+        )
+        """
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_agenda_eventos_data ON agenda_eventos (data)"
+    )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS agenda_anexos (
+            id         INTEGER PRIMARY KEY AUTOINCREMENT,
+            evento_id  INTEGER NOT NULL REFERENCES agenda_eventos(id) ON DELETE CASCADE,
+            nome       TEXT NOT NULL,
+            tipo       TEXT NOT NULL,
+            tamanho    INTEGER NOT NULL,
+            conteudo   BLOB,
+            url        TEXT,
+            enviado_em TEXT NOT NULL,
+            CHECK ((conteudo IS NULL) <> (url IS NULL))
+        )
+        """
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_agenda_anexos_evento ON agenda_anexos (evento_id)"
+    )
+
+
 # Normaliza 'H:MM' -> 'HH:MM' em SQL puro, pra migracao copiar horario antigo ja'
 # arrumado. O printf('%02d:%02d') poe o zero a' esquerda que faltava; o substr/
 # instr parte a string no ':' e o CAST joga fora zero a mais ou espaco em volta.
@@ -984,6 +1162,10 @@ def inicializar_banco(forcar=False):
         _migrar_coluna_plano_aula(conn)
         _migrar_tabela_aula_anexos(conn)
         _migrar_tabela_lembretes(conn)
+        _migrar_tabelas_agenda(conn)
+        # Depois de _migrar_tabelas_agenda: ela cria a tabela em banco que
+        # ainda nao a tinha, e esta aqui conserta a que ja' existia.
+        _migrar_anexo_da_agenda_com_link(conn)
         # Por ULTIMO, e nao em qualquer ordem: _migrar_turma_aula recria a
         # tabela turmas (DROP + RENAME), e indice criado antes dela morreria
         # junto com a tabela velha, sem erro nenhum pra avisar.

@@ -63,6 +63,7 @@ from cupcam.ia import preferencias as ia_preferencias
 from cupcam.gestao import aulas as gestao_aulas
 from cupcam.gestao import cronograma as gestao_cronograma
 from cupcam.gestao import fichas
+from cupcam.gestao import agenda as gestao_agenda
 from cupcam.gestao import semana as gestao_semana
 from cupcam.gestao import lembretes as gestao_lembretes
 from cupcam.gestao import materias as gestao_materias
@@ -525,8 +526,39 @@ class FormatoDoResumo(BaseModel):
     formato: str = "padrao"
 
 
+class EventoDaAgenda(BaseModel):
+    """Corpo das rotas de evento da agenda.
+
+    `turma_id` ausente e' evento PESSOAL (a reuniao das 16h). `aula_id` so'
+    importa quando o evento fala de uma aula da grade — obrigatorio pro tipo
+    'cancelada', que precisa saber qual aula riscar.
+
+    A validacao de verdade (tipo conhecido, data no formato, coerencia entre
+    turma e aula) mora em gestao/agenda.py, nao aqui: e' regra de negocio, e
+    tem que valer tambem pra quem chamar o modulo sem passar pela API.
+    """
+
+    data: str
+    tipo: str
+    titulo: str
+    descricao: str = ""
+    turma_id: int | None = None
+    aula_id: int | None = None
+
+
+class LinkDoAnexo(BaseModel):
+    """Corpo de POST /agenda/eventos/{id}/links.
+
+    A validacao (esquema http(s), limites) mora em gestao/agenda.py, junto das
+    outras regras da agenda — nao aqui.
+    """
+
+    url: str
+    nome: str = ""
+
+
 class PeriodoDoRelatorio(BaseModel):
-    """Corpo das rotas de conselho (F2) e boletim (F3).
+    """Corpo da rota de conselho (F2).
 
     `inicio` e `fim` sao datas "AAAA-MM-DD", com o fim INCLUSIVO. `periodo` e' o
     rotulo que o professor ve ("3o bimestre") — entra so' no prompt, nunca no
@@ -2177,6 +2209,198 @@ def preparacao_da_semana(turma_id: int | None = None, data: str | None = None):
     return gestao_semana.montar_semana(turma_id=turma_id, referencia=referencia)
 
 
+# --- Agenda: eventos com DATA ------------------------------------------------
+#
+# A tabela `aulas` guarda dia da semana, nunca data: e' uma grade que se repete.
+# Estas rotas sao a camada que faz cada semana ter a sua propria historia — ver
+# o cabecalho de gestao/agenda.py.
+
+
+@app.get("/agenda")
+def listar_agenda(
+    inicio: str, fim: str, turma_id: int | None = None, incluir_pessoais: bool = True
+):
+    """Eventos entre `inicio` e `fim` (inclusive), em ordem de data.
+
+    Por PERIODO e nao por dia, de proposito: contra o Turso cada comando custa
+    ~1,8s, e sete consultas pra desenhar uma semana seriam 12s de espera.
+
+    `incluir_pessoais` traz junto os eventos sem turma.
+    """
+    try:
+        return gestao_agenda.listar_eventos(
+            inicio, fim, turma_id=turma_id, incluir_pessoais=incluir_pessoais
+        )
+    except gestao_agenda.ErroDeAgenda as erro:
+        raise HTTPException(status_code=422, detail=str(erro)) from erro
+
+
+@app.post("/agenda/eventos", status_code=201)
+def criar_evento_da_agenda(corpo: EventoDaAgenda):
+    """Cria um evento. Validacao -> 422 com a mensagem no detail."""
+    try:
+        evento_id = gestao_agenda.criar_evento(
+            corpo.data,
+            corpo.tipo,
+            corpo.titulo,
+            turma_id=corpo.turma_id,
+            aula_id=corpo.aula_id,
+            descricao=corpo.descricao,
+        )
+    except gestao_agenda.ErroDeAgenda as erro:
+        raise HTTPException(status_code=422, detail=str(erro)) from erro
+    return {"id": evento_id}
+
+
+@app.put("/agenda/eventos/{evento_id}")
+def editar_evento_da_agenda(evento_id: int, corpo: EventoDaAgenda):
+    """Substitui os campos do evento. Inexistente -> 404.
+
+    Substituicao TOTAL, como os outros PUT do projeto: omitir um campo o limpa.
+    """
+    try:
+        achou = gestao_agenda.editar_evento(
+            evento_id,
+            corpo.data,
+            corpo.tipo,
+            corpo.titulo,
+            turma_id=corpo.turma_id,
+            aula_id=corpo.aula_id,
+            descricao=corpo.descricao,
+        )
+    except gestao_agenda.ErroDeAgenda as erro:
+        raise HTTPException(status_code=422, detail=str(erro)) from erro
+    if not achou:
+        raise HTTPException(
+            status_code=404, detail=f"evento {evento_id} nao encontrado"
+        )
+    return {"ok": True}
+
+
+@app.delete("/agenda/eventos/{evento_id}")
+def apagar_evento_da_agenda(evento_id: int):
+    """Apaga o evento e os anexos dele. Inexistente -> 404."""
+    if not gestao_agenda.apagar_evento(evento_id):
+        raise HTTPException(
+            status_code=404, detail=f"evento {evento_id} nao encontrado"
+        )
+    return {"ok": True}
+
+
+@app.post("/agenda/eventos/{evento_id}/anexos", status_code=201)
+async def anexar_na_agenda(evento_id: int, arquivo: UploadFile = File(...)):
+    """Anexa um arquivo ao evento. Evento inexistente -> 404.
+
+    O arquivo vira BLOB no SQLite e nunca toca o disco — mesma forma do anexo
+    da aula (ver salvar_anexo_da_aula). O limite de tamanho e' o do corpo da
+    requisicao, aplicado pelo middleware.
+    """
+    if gestao_agenda.buscar_evento(evento_id) is None:
+        raise HTTPException(
+            status_code=404, detail=f"evento {evento_id} nao encontrado"
+        )
+
+    conteudo = await arquivo.read()
+    if not conteudo:
+        raise HTTPException(status_code=422, detail="arquivo vazio")
+
+    with banco.get_connection() as conn:
+        cursor = conn.execute(
+            """INSERT INTO agenda_anexos
+                   (evento_id, nome, tipo, tamanho, conteudo, enviado_em)
+               VALUES (?, ?, ?, ?, ?, ?)""",
+            (
+                evento_id,
+                arquivo.filename or NOME_PADRAO_DO_ANEXO,
+                arquivo.content_type or "application/octet-stream",
+                len(conteudo),
+                conteudo,
+                datetime.datetime.now().isoformat(timespec="seconds"),
+            ),
+        )
+    return {"id": cursor.lastrowid, "tamanho": len(conteudo)}
+
+
+@app.post("/agenda/eventos/{evento_id}/links", status_code=201)
+def anexar_link_na_agenda(evento_id: int, corpo: LinkDoAnexo):
+    """Anexa um LINK ao evento. Evento inexistente -> 404, link invalido -> 422.
+
+    Rota separada do upload de arquivo de proposito: uma recebe multipart e a
+    outra JSON, e juntar as duas num endpoint so' obrigaria a tela a montar um
+    multipart pra mandar uma string.
+    """
+    try:
+        anexo_id = gestao_agenda.anexar_link(evento_id, corpo.url, corpo.nome)
+    except gestao_agenda.ErroDeAgenda as erro:
+        raise HTTPException(status_code=422, detail=str(erro)) from erro
+
+    if anexo_id is None:
+        raise HTTPException(
+            status_code=404, detail=f"evento {evento_id} nao encontrado"
+        )
+    return {"id": anexo_id}
+
+
+@app.get("/agenda/eventos/{evento_id}/anexos")
+def listar_anexos_da_agenda(evento_id: int):
+    """Anexos do evento — arquivos e links juntos. Evento inexistente -> 404.
+
+    Nao devolve o BLOB: `eh_link` diz a' tela se o clique abre o endereco ou
+    baixa o arquivo por /agenda/anexos/{id}.
+    """
+    if gestao_agenda.buscar_evento(evento_id) is None:
+        raise HTTPException(
+            status_code=404, detail=f"evento {evento_id} nao encontrado"
+        )
+    return gestao_agenda.listar_anexos(evento_id)
+
+
+@app.get("/agenda/anexos/{anexo_id}")
+def baixar_anexo_da_agenda(anexo_id: int):
+    """Baixa um anexo. Inexistente -> 404, anexo que e' LINK -> 409.
+
+    Link nao tem bytes pra devolver: quem tenta baixar um esta usando a rota
+    errada, e 409 diz isso — 404 mentiria que o anexo nao existe.
+    """
+    with banco.get_connection() as conn:
+        linha = conn.execute(
+            "SELECT nome, tipo, conteudo, url FROM agenda_anexos WHERE id = ?",
+            (anexo_id,),
+        ).fetchone()
+
+    if linha is None:
+        raise HTTPException(status_code=404, detail=f"anexo {anexo_id} nao encontrado")
+
+    if linha["url"] is not None:
+        raise HTTPException(
+            status_code=409,
+            detail="este anexo e' um link; use o endereco em vez de baixar",
+        )
+
+    return Response(
+        content=linha["conteudo"],
+        media_type=linha["tipo"],
+        headers={
+            "Content-Disposition": f'attachment; filename="{_nome_do_anexo(linha["nome"])}"'
+        },
+    )
+
+
+@app.delete("/agenda/anexos/{anexo_id}")
+def apagar_anexo_da_agenda(anexo_id: int):
+    """Apaga um anexo. Inexistente -> 404."""
+    with banco.get_connection() as conn:
+        existe = conn.execute(
+            "SELECT 1 FROM agenda_anexos WHERE id = ?", (anexo_id,)
+        ).fetchone()
+        if not existe:
+            raise HTTPException(
+                status_code=404, detail=f"anexo {anexo_id} nao encontrado"
+            )
+        conn.execute("DELETE FROM agenda_anexos WHERE id = ?", (anexo_id,))
+    return {"ok": True}
+
+
 @app.get("/resumo-aluno/formatos")
 def formatos_do_resumo():
     """Feature F7: formatos disponiveis do resumo pro aluno.
@@ -2229,26 +2453,6 @@ def rascunho_do_conselho(turma_id: int, corpo: PeriodoDoRelatorio):
         raise HTTPException(status_code=404, detail=f"turma {turma_id} nao encontrada")
     try:
         return relatorios_periodo.gerar_rascunho_do_conselho(
-            turma_id, corpo.inicio, corpo.fim, periodo=corpo.periodo
-        )
-    except relatorios_periodo.ErroDeRelatorio as erro:
-        raise HTTPException(status_code=502, detail=str(erro)) from erro
-
-
-@app.post("/turmas/{turma_id}/boletim")
-def boletim_da_familia(turma_id: int, corpo: PeriodoDoRelatorio):
-    """Feature F3: boletim pedagogico da turma pra familia.
-
-    Mesmo material do conselho, outro leitor e outro tom. NENHUM dado de aluno
-    atravessa — nem a frequencia agregada que o conselho recebe.
-
-    POST pela mesma razao da rota acima. Tambem nao grava nem envia: quem manda
-    pra familia e' a escola, depois de ler.
-    """
-    if banco.buscar_turma_por_id(turma_id) is None:
-        raise HTTPException(status_code=404, detail=f"turma {turma_id} nao encontrada")
-    try:
-        return relatorios_periodo.gerar_boletim_da_familia(
             turma_id, corpo.inicio, corpo.fim, periodo=corpo.periodo
         )
     except relatorios_periodo.ErroDeRelatorio as erro:
