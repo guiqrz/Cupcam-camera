@@ -283,9 +283,14 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_conteudos_aula_sessao
 -- Como agenda_anexos: o material e' UM ARQUIVO OU UM LINK, nunca os dois
 -- (29/08/2026). O CHECK e' o que sustenta o "ou" — sem ele nada impediria uma
 -- linha com os dois preenchidos, e a tela nao saberia o que abrir no clique.
+-- `data` e' o ENCONTRO que este anexo acompanha ("AAAA-MM-DD"), nao a aula da
+-- grade (01/09/2026). Ver o comentario de `aula_conteudos` logo abaixo: a mesma
+-- razao vale aqui, e o par (aula_id, data) e' o que permite que a prova anexada
+-- numa terca nao apareca em todas as tercas do semestre.
 CREATE TABLE IF NOT EXISTS aula_anexos (
     id         INTEGER PRIMARY KEY AUTOINCREMENT,
     aula_id    INTEGER NOT NULL REFERENCES aulas(id) ON DELETE CASCADE,
+    data       TEXT NOT NULL DEFAULT '',
     nome       TEXT NOT NULL,
     tipo       TEXT NOT NULL,
     tamanho    INTEGER NOT NULL,
@@ -295,12 +300,42 @@ CREATE TABLE IF NOT EXISTS aula_anexos (
     CHECK ((conteudo IS NULL) <> (url IS NULL))
 );
 
--- Um anexo por aula, garantido pelo BANCO. Indice unico em vez de UNIQUE na
--- coluna pelo mesmo motivo de idx_conteudos_aula_sessao: o CREATE TABLE ja'
--- rodou nas maquinas que atualizaram, e o SQLite nao adiciona constraint
--- depois. O indice e' criado igual nas duas situacoes.
-CREATE UNIQUE INDEX IF NOT EXISTS idx_aula_anexos_aula
-    ON aula_anexos (aula_id);
+-- O INDICE UNICO DE aula_anexos NAO MORA AQUI, de proposito — mesma armadilha
+-- do UNIQUE de turmas.nome, comentada la' em cima.
+--
+-- Ele e' `(aula_id, data)` desde 01/09/2026 (era so' `(aula_id)`, e por isso
+-- anexar material numa terca APAGAVA o da terca anterior). Mas o SCHEMA roda em
+-- TODO boot, inclusive num banco antigo cuja `aula_anexos` ainda nao tem a
+-- coluna `data` — o CREATE TABLE acima e' IF NOT EXISTS e nao a acrescenta.
+-- Criar o indice aqui estouraria com "no such column: data" e travaria o
+-- sistema inteiro de iniciar, ANTES de a migracao ter chance de rodar.
+--
+-- Quem cria os dois casos e' _migrar_data_do_anexo_da_aula, que confere a
+-- coluna antes.
+
+-- Plano de aula POR ENCONTRO (01/09/2026).
+--
+-- POR QUE ESTA TABELA EXISTE: `aulas` e' a GRADE — "toda terca 14h tem
+-- Biologia" —, uma linha so' que se repete a semana toda. O plano morava nela
+-- (`aulas.plano`), entao o que o professor escrevia numa terca reaparecia em
+-- todas as outras: nao era defeito de tela, era o formato do dado. Cada
+-- encontro precisa do seu proprio conteudo, e encontro e' (aula da grade, data).
+--
+-- `aulas.plano` CONTINUA existindo e nao foi removida: o SQLite nao tem DROP
+-- COLUMN limpo em versao antiga, e ela e' o que sustenta as rotas sem `data`
+-- (ver gestao/planos.py) enquanto front e backend nao sobem juntos.
+--
+-- Sem `expira_em`, pelo mesmo motivo ja' escrito em `aula_anexos`: e' material
+-- do PROPRIO professor, nao dado captado por sensor.
+CREATE TABLE IF NOT EXISTS aula_conteudos (
+    id      INTEGER PRIMARY KEY AUTOINCREMENT,
+    aula_id INTEGER NOT NULL REFERENCES aulas(id) ON DELETE CASCADE,
+    data    TEXT NOT NULL,
+    plano   TEXT NOT NULL DEFAULT ''
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_aula_conteudos_aula_data
+    ON aula_conteudos (aula_id, data);
 
 -- Lembretes soltos do professor pra ele mesmo. Parte do "organizador" da tela
 -- Minhas Aulas.
@@ -881,6 +916,175 @@ def _migrar_anexo_da_aula_com_link(conn):
     )
 
 
+# Marca da migracao de conteudo-por-data, gravada em `PRAGMA user_version`.
+#
+# `user_version` e' um inteiro que o SQLite guarda no cabecalho do arquivo e
+# nunca usa por conta propria — existe justamente pra isto. Ele estava em 0
+# (nenhuma migracao deste projeto o usava) e vira 1 quando a migracao de
+# 01/09/2026 termina.
+#
+# POR QUE UMA MARCA: a migracao MOVE dado, e mover duas vezes ressuscita o que o
+# professor apagou. Nenhuma condicao sobre os dados serve de trava, porque os
+# dados mudam depois — ver a docstring de _migrar_tabela_aula_conteudos.
+#
+# Migracao futura que precise rodar uma vez so' incrementa este numero e confere
+# `>=` na sua propria versao.
+_VERSAO_CONTEUDO_POR_DATA = 1
+
+
+def data_do_encontro_na_semana(dia_semana, hoje=None):
+    """Data "AAAA-MM-DD" em que `dia_semana` cai na semana de `hoje`.
+
+    A semana comeca no DOMINGO, igual a' agenda do site (ver datasDaSemana em
+    agenda-semana.tsx): o domingo e' a ancora, e somar o dia da semana a ele cai
+    sempre no dia certo.
+
+    `dia_semana` e' a convencao do projeto, 0=domingo..6=sabado — a mesma da
+    coluna `aulas.dia_semana` e a mesma do getDay() do JavaScript. NAO e' a do
+    datetime do Python, onde weekday() devolve 0=segunda; por isso o calculo usa
+    isoweekday() % 7, que converte domingo (7) de volta pra 0.
+    """
+    hoje = hoje or datetime.date.today()
+    domingo = hoje - datetime.timedelta(days=hoje.isoweekday() % 7)
+    return (domingo + datetime.timedelta(days=dia_semana)).isoformat()
+
+
+def _migrar_tabela_aula_conteudos(conn):
+    """Cria aula_conteudos e MOVE `aulas.plano` pra semana atual (01/09/2026).
+
+    O plano morava na aula da GRADE, que se repete toda semana — o que o
+    professor escrevia numa terca reaparecia em todas as tercas. Aqui ele passa
+    a pertencer a UM encontro (aula_id, data).
+
+    PRA QUAL DATA VAI o que ja' estava gravado: o encontro daquela aula dentro
+    da SEMANA EM QUE A MIGRACAO RODA (escolha do usuario em 01/09/2026). As
+    outras semanas nascem vazias, que e' o comportamento pedido.
+
+    RODA UMA VEZ SO' NA VIDA DO BANCO, marcada em `PRAGMA user_version`.
+
+    POR QUE UMA MARCA, e nao uma condicao sobre os dados (as duas tentativas
+    anteriores, as duas furadas em 01/09/2026):
+
+    1. "so' copia com aula_conteudos vazia" — o professor apaga o plano que a
+       migracao trouxe, a tabela fica vazia, e o boot seguinte RESSUSCITA o
+       texto num encontro novo.
+    2. "esvazia aulas.plano depois de copiar" — parecia resolver, mas
+       definir_plano REESCREVE aquela coluna a cada gravacao (ela e' mantida pra
+       quem le' sem saber de datas). Bastava o professor editar um plano pra
+       coluna voltar a ter texto e o item 1 renascer.
+
+    Qualquer condicao derivada dos dados falha pelo mesmo motivo: os dados
+    mudam depois. `user_version` nao — e' um contador do arquivo, invisivel pro
+    resto do sistema, e o SQLite o carrega junto do banco.
+
+    A COLUNA `aulas.plano` FICA: o SQLite nao tem DROP COLUMN confiavel em
+    versao antiga, e ela e' o que sustenta as rotas sem `data`. Depois desta
+    migracao ela vira espelho do ultimo encontro editado, nao mais a fonte.
+    """
+    # A TABELA e' criada em toda passada (IF NOT EXISTS, barato e idempotente):
+    # ela precisa existir mesmo num banco que ja' carrega a marca. So' a COPIA
+    # abaixo e' que roda uma vez.
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS aula_conteudos (
+            id      INTEGER PRIMARY KEY AUTOINCREMENT,
+            aula_id INTEGER NOT NULL REFERENCES aulas(id) ON DELETE CASCADE,
+            data    TEXT NOT NULL,
+            plano   TEXT NOT NULL DEFAULT ''
+        )
+        """
+    )
+    conn.execute(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_aula_conteudos_aula_data "
+        "ON aula_conteudos (aula_id, data)"
+    )
+
+    if conn.execute("PRAGMA user_version").fetchone()[0] >= _VERSAO_CONTEUDO_POR_DATA:
+        return
+
+    colunas = {
+        linha["name"] for linha in conn.execute("PRAGMA table_info(aulas)").fetchall()
+    }
+    if "plano" in colunas:
+        # So' aulas COM plano escrito: criar linha vazia pra cada aula da grade
+        # encheria a tabela de nada e nao mudaria o que a tela mostra.
+        pendentes = conn.execute(
+            "SELECT id, dia_semana, plano FROM aulas "
+            "WHERE plano IS NOT NULL AND TRIM(plano) <> ''"
+        ).fetchall()
+        for aula in pendentes:
+            # OR IGNORE: se aquele encontro ja' tem plano, o que o professor
+            # escreveu la' vale mais que o texto da grade — e' mais novo.
+            conn.execute(
+                "INSERT OR IGNORE INTO aula_conteudos (aula_id, data, plano) "
+                "VALUES (?, ?, ?)",
+                (
+                    aula["id"],
+                    data_do_encontro_na_semana(aula["dia_semana"]),
+                    aula["plano"],
+                ),
+            )
+
+    # A marca vai por ULTIMO: uma excecao no meio deixa o banco meio migrado com
+    # a versao ja' carimbada, e a proxima passada pularia o que faltou. Mesma
+    # logica do _MIGRACAO_APLICADA em inicializar_banco.
+    #
+    # PRAGMA nao aceita parametro ligado (`?`) — dai o f-string. O valor e' uma
+    # constante inteira deste modulo, nunca entrada de fora.
+    conn.execute(f"PRAGMA user_version = {_VERSAO_CONTEUDO_POR_DATA}")
+
+
+def _migrar_data_do_anexo_da_aula(conn):
+    """Poe `data` em aula_anexos e troca o indice unico (01/09/2026).
+
+    Irma de _migrar_tabela_aula_conteudos: mesma razao, mesma data de destino.
+    O anexo tambem morava na aula da grade, entao a prova anexada numa terca
+    aparecia em todas as tercas — e, pior que aparecer, o indice unico em
+    (aula_id) fazia o anexo da terca seguinte APAGAR o da anterior.
+
+    Duas mudancas, nesta ordem: a coluna (ALTER basta — ha' DEFAULT, nao ha'
+    NOT NULL sem valor a resolver), e o indice, que sai de (aula_id) pra
+    (aula_id, data). O indice velho tem que MORRER: mantido, continuaria
+    proibindo dois encontros da mesma aula.
+
+    CRIA O INDICE NOS DOIS CASOS — banco novo (a coluna ja' veio do CREATE
+    TABLE do SCHEMA) e antigo (o ALTER acabou de acrescenta-la). O indice nao
+    pode morar no SCHEMA: ele roda em todo boot, e num banco antigo o CREATE
+    INDEX estouraria com "no such column: data" antes de esta funcao existir.
+    Mesma armadilha do UNIQUE de turmas.nome — ver o comentario no SCHEMA.
+
+    Idempotente: sem a tabela, nao faz nada; com a coluna ja' no lugar, pula
+    direto pro indice, que e' IF NOT EXISTS.
+    """
+    colunas = {
+        linha["name"]
+        for linha in conn.execute("PRAGMA table_info(aula_anexos)").fetchall()
+    }
+    if not colunas:
+        return
+
+    if "data" not in colunas:
+        conn.execute("ALTER TABLE aula_anexos ADD COLUMN data TEXT NOT NULL DEFAULT ''")
+
+        # Os anexos que ja' estavam gravados vao pro mesmo encontro que o plano
+        # (semana atual), pra que plano e material do professor nao se separem.
+        anexos = conn.execute(
+            "SELECT an.id AS anexo_id, a.dia_semana AS dia_semana "
+            "FROM aula_anexos an JOIN aulas a ON a.id = an.aula_id"
+        ).fetchall()
+        for anexo in anexos:
+            conn.execute(
+                "UPDATE aula_anexos SET data = ? WHERE id = ?",
+                (data_do_encontro_na_semana(anexo["dia_semana"]), anexo["anexo_id"]),
+            )
+
+    conn.execute("DROP INDEX IF EXISTS idx_aula_anexos_aula")
+    conn.execute(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_aula_anexos_aula_data "
+        "ON aula_anexos (aula_id, data)"
+    )
+
+
 def _migrar_anexo_da_agenda_com_link(conn):
     """Deixa agenda_anexos aceitar LINK, e nao so' arquivo (29/08/2026).
 
@@ -1196,6 +1400,11 @@ def inicializar_banco(forcar=False):
         # ainda nao a tinha, e esta aqui conserta a que ja' existia.
         _migrar_anexo_da_agenda_com_link(conn)
         _migrar_anexo_da_aula_com_link(conn)
+        # Depois de _migrar_anexo_da_aula_com_link, e nao antes: aquela RECRIA
+        # aula_anexos (DROP + RENAME), e uma coluna adicionada antes morreria
+        # junto com a tabela velha — sem erro nenhum pra avisar.
+        _migrar_data_do_anexo_da_aula(conn)
+        _migrar_tabela_aula_conteudos(conn)
         # Por ULTIMO, e nao em qualquer ordem: _migrar_turma_aula recria a
         # tabela turmas (DROP + RENAME), e indice criado antes dela morreria
         # junto com a tabela velha, sem erro nenhum pra avisar.

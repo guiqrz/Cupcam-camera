@@ -87,9 +87,7 @@ def montar_semana(turma_id=None, referencia=None):
         parametros = (turma_id,) if turma_id else ()
         aulas = conn.execute(
             f"""SELECT a.id, a.turma_id, a.dia_semana, a.hora_inicio, a.hora_fim,
-                       a.plano, t.nome AS turma, m.nome AS materia,
-                       (SELECT COUNT(*) FROM aula_anexos an WHERE an.aula_id = a.id)
-                           AS anexos
+                       t.nome AS turma, m.nome AS materia
                   FROM aulas a
                   JOIN turmas t ON t.id = a.turma_id
                   LEFT JOIN materias m ON m.id = a.materia_id
@@ -97,6 +95,33 @@ def montar_semana(turma_id=None, referencia=None):
               ORDER BY a.dia_semana, a.hora_inicio""",
             parametros,
         ).fetchall()
+
+        # Plano e anexo do PERIODO, indexados por (aula_id, data) — nao mais
+        # colados na aula da grade (01/09/2026).
+        #
+        # A grade se repete toda semana; o que o professor preparou nao. Ate
+        # esta data o plano vinha de `a.plano` e o anexo de um COUNT sem data,
+        # entao o material de uma terca aparecia em todas as tercas do
+        # semestre. Ver o cabecalho de gestao/planos.py.
+        #
+        # Duas consultas pro periodo inteiro, e nao uma por dia: sao 7 dias x N
+        # aulas, e contra o Turso cada ida custa ~1,8s (ver a nota de latencia
+        # em banco.py).
+        planos = {
+            (linha["aula_id"], linha["data"]): (linha["plano"] or "").strip()
+            for linha in conn.execute(
+                "SELECT aula_id, data, plano FROM aula_conteudos "
+                "WHERE data BETWEEN ? AND ?",
+                (segunda.isoformat(), domingo.isoformat()),
+            ).fetchall()
+        }
+        encontros_com_anexo = {
+            (linha["aula_id"], linha["data"])
+            for linha in conn.execute(
+                "SELECT aula_id, data FROM aula_anexos WHERE data BETWEEN ? AND ?",
+                (segunda.isoformat(), domingo.isoformat()),
+            ).fetchall()
+        }
 
     # Os eventos COM DATA (gestao/agenda.py). Sao eles que fazem esta semana ser
     # diferente da proxima: a grade sozinha se repete pra sempre.
@@ -129,8 +154,12 @@ def montar_semana(turma_id=None, referencia=None):
         for aula in aulas:
             if aula["dia_semana"] != dia_projeto:
                 continue
-            plano = (aula["plano"] or "").strip()
-            cancelada = (aula["id"], data.isoformat()) in canceladas
+            # A chave e' (aula, DIA) — e' o que faz a semana que vem nascer
+            # vazia em vez de repetir o que foi preparado nesta.
+            encontro = (aula["id"], data.isoformat())
+            plano = planos.get(encontro, "")
+            anexos = 1 if encontro in encontros_com_anexo else 0
+            cancelada = encontro in canceladas
             do_dia.append(
                 {
                     "aula_id": aula["id"],
@@ -140,7 +169,7 @@ def montar_semana(turma_id=None, referencia=None):
                     "hora_inicio": aula["hora_inicio"],
                     "hora_fim": aula["hora_fim"],
                     "tem_plano": bool(plano),
-                    "anexos": aula["anexos"],
+                    "anexos": anexos,
                     # A aula esta na grade mas NAO acontece neste dia (feriado,
                     # reuniao). Ela continua aparecendo, riscada: sumir faria o
                     # professor achar que errou o dia.
@@ -151,7 +180,7 @@ def montar_semana(turma_id=None, referencia=None):
                     # Aula cancelada nao entra: cobrar material de uma aula que
                     # nao vai acontecer e' ruido puro.
                     "falta_material": (
-                        not aula["anexos"] and not plano and not cancelada
+                        not anexos and not plano and not cancelada
                     ),
                 }
             )

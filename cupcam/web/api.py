@@ -695,8 +695,12 @@ def turmas():
 
 
 @app.get("/visao-geral")
-def visao_geral():
+def visao_geral(semana: str | None = None):
     """Tela 'Minhas Aulas', estado 'Todas as turmas' — numeros + semana + lembretes.
+
+    `semana` ("AAAA-MM-DD", default hoje) so' escolhe de qual ENCONTRO vem plano
+    e anexo dentro do bloco da semana — ver /turmas/{id}/semana. Os numeros do
+    topo sao historicos e nao dependem dela.
 
     Rota gorda (ver o docstring do modulo): a tela pinta tres blocos e faz UMA
     requisicao. Os lembretes vem da gestao, nao de consultas.py, porque
@@ -716,23 +720,29 @@ def visao_geral():
     # banco, e montar_visao_geral le' tabelas que a migracao pode acabar de criar.
     with banco.get_connection() as conn:
         lembretes = gestao_lembretes.listar(conn=conn)
-        dados = consultas.montar_visao_geral(conn=conn)
+        dados = consultas.montar_visao_geral(conn=conn, semana=semana)
     dados["lembretes"] = lembretes
     return dados
 
 
 @app.get("/turmas/{turma_id}/semana")
-def semana_da_turma(turma_id: int):
+def semana_da_turma(turma_id: int, semana: str | None = None):
     """Grade da semana de UMA turma, pro mesmo bloco 'Sua semana' no estado turma.
 
     Turma sem grade devolve os 7 dias com listas vazias (nao e' 404): a turma
     pode existir antes de a grade ser montada, igual em /admin/turmas/{id}/aulas.
 
+    `semana` e' qualquer dia da semana desejada ("AAAA-MM-DD"; default hoje) e
+    decide de qual ENCONTRO vem plano e anexo — a grade em si e' a mesma toda
+    semana, o que o professor preparou nao (01/09/2026). Texto invalido cai na
+    semana corrente, sem erro: e' leitura de tela, e derrubar a agenda por causa
+    de um parametro digitado errado troca um defeito pequeno por um grande.
+
     banco.inicializar_banco() antes de ler pelo mesmo motivo de /visao-geral: a
     grade agora traz plano e anexo, que nao existem em banco antigo.
     """
     banco.inicializar_banco()
-    return consultas.montar_semana_do_professor(turma_id)
+    return consultas.montar_semana_do_professor(turma_id, semana=semana)
 
 
 @app.get("/turmas/{turma_id}/aulas")
@@ -1309,17 +1319,20 @@ def excluir_materia(id_materia: int):
 
 
 @app.get("/admin/turmas/{id_turma}/aulas")
-def listar_aulas_rota(id_turma: int):
+def listar_aulas_rota(id_turma: int, semana: str | None = None):
     """Aulas (grade) de uma turma pra tela Coordenacao.
 
     Turma sem aula devolve lista vazia (nao e' 404): a turma pode existir sem
     grade montada ainda.
 
+    `semana` ("AAAA-MM-DD", default hoje) escolhe de qual ENCONTRO vem plano e
+    anexo — ver /turmas/{id}/semana.
+
     inicializar_banco() antes de ler: desde 13/08/2026 esta consulta traz plano e
     anexo, que nao existem em banco criado antes disso. A API nao migra ao subir.
     """
     banco.inicializar_banco()
-    return consultas.listar_aulas_da_turma(id_turma)
+    return consultas.listar_aulas_da_turma(id_turma, semana=semana)
 
 
 @app.post("/admin/turmas/{id_turma}/aulas", status_code=201)
@@ -1389,23 +1402,33 @@ def excluir_aula(id_aula: int):
 
 
 @app.put("/admin/aulas/{id_aula}/plano")
-def definir_plano_da_aula(id_aula: int, corpo: PlanoDaAula):
-    """Grava o plano da aula. Texto vazio LIMPA o plano. Aula inexistente -> 404."""
+def definir_plano_da_aula(id_aula: int, corpo: PlanoDaAula, data: str | None = None):
+    """Grava o plano de UM ENCONTRO. Texto vazio LIMPA o plano.
+
+    Aula inexistente -> 404; `data` fora de AAAA-MM-DD -> 422. Sem `data`, o
+    encontro da semana corrente — e' o que mantem um cliente antigo funcionando
+    (ver o cabecalho de gestao/planos.py).
+    """
     try:
-        gestao_planos.definir_plano(id_aula, corpo.texto)
+        gestao_planos.definir_plano(id_aula, corpo.texto, data=data)
+    except gestao_planos.DataInvalidaError as erro:
+        raise HTTPException(status_code=422, detail=str(erro)) from erro
     except gestao_planos.AulaInexistenteError as erro:
         raise HTTPException(status_code=404, detail=str(erro))
     return {"id": id_aula}
 
 
 @app.put("/admin/aulas/{id_aula}/anexo")
-async def salvar_anexo_da_aula(id_aula: int, arquivo: UploadFile = File(...)):
-    """Guarda (ou SUBSTITUI) o anexo da aula. Aula inexistente -> 404; arquivo
-    grande demais -> 422.
+async def salvar_anexo_da_aula(
+    id_aula: int, arquivo: UploadFile = File(...), data: str | None = None
+):
+    """Guarda (ou SUBSTITUI) o anexo de UM ENCONTRO. Aula inexistente -> 404;
+    arquivo grande demais -> 422.
 
-    PUT e nao POST porque o indice unico em aula_id permite UM anexo por aula:
-    enviar outro troca o que estava la', nao acumula. Substituicao e' o
-    comportamento certo aqui, nao efeito colateral (ver gestao/planos.py).
+    PUT e nao POST porque o indice unico em (aula_id, data) permite UM anexo por
+    ENCONTRO: enviar outro NO MESMO DIA troca o que estava la', nao acumula.
+    Substituicao e' o comportamento certo aqui, nao efeito colateral (ver
+    gestao/planos.py). Um dia diferente nao encosta no anterior.
 
     Sem lista de content-type permitido: o professor pendura o material que ele
     tem — slide, PDF, planilha, foto do livro —, e adivinhar a lista fechada
@@ -1422,38 +1445,79 @@ async def salvar_anexo_da_aula(id_aula: int, arquivo: UploadFile = File(...)):
 
     try:
         gestao_planos.salvar_anexo(
-            id_aula, arquivo.filename, arquivo.content_type, dados
+            id_aula, arquivo.filename, arquivo.content_type, dados, data=data
         )
+    except gestao_planos.DataInvalidaError as erro:
+        raise HTTPException(status_code=422, detail=str(erro)) from erro
     except gestao_planos.AulaInexistenteError as erro:
         raise HTTPException(status_code=404, detail=str(erro))
     return {"id": id_aula, "nome": arquivo.filename, "tamanho": len(dados)}
 
 
 @app.put("/admin/aulas/{id_aula}/link")
-def salvar_link_da_aula(id_aula: int, corpo: LinkDoMaterial):
-    """Guarda (ou SUBSTITUI) o material da aula como LINK.
+def salvar_link_da_aula(id_aula: int, corpo: LinkDoMaterial, data: str | None = None):
+    """Guarda (ou SUBSTITUI) o material de UM ENCONTRO como LINK.
 
-    Aula inexistente -> 404; link invalido -> 422. Substitui o que estava la',
-    arquivo ou link, pelo mesmo motivo do PUT do anexo: e' UM material por aula.
+    Aula inexistente -> 404; link invalido ou data fora de AAAA-MM-DD -> 422.
+    Substitui o que estava naquele dia, arquivo ou link, pelo mesmo motivo do
+    PUT do anexo: e' UM material por encontro.
     """
     try:
-        gestao_planos.salvar_link(id_aula, corpo.url, corpo.nome)
-    except gestao_planos.LinkInvalidoError as erro:
+        gestao_planos.salvar_link(id_aula, corpo.url, corpo.nome, data=data)
+    except (gestao_planos.LinkInvalidoError, gestao_planos.DataInvalidaError) as erro:
         raise HTTPException(status_code=422, detail=str(erro)) from erro
     except gestao_planos.AulaInexistenteError as erro:
         raise HTTPException(status_code=404, detail=str(erro)) from erro
     return {"id": id_aula}
 
 
-@app.get("/admin/aulas/{id_aula}/anexo")
-def baixar_anexo_da_aula(id_aula: int):
-    """Devolve o arquivo anexado a aula. Sem anexo -> 404; material LINK -> 409.
+# Tipos que o navegador pode RENDERIZAR sem risco de executar codigo. PDF e
+# imagens raster nao carregam script; HTML e SVG carregam (SVG aceita
+# <script>), por isso ficam de fora — um anexo desses continua baixando mesmo
+# com ?inline=1. A lista e' fechada de proposito: o que nao esta' aqui e'
+# attachment, que e' o lado seguro do erro.
+_TIPOS_QUE_ABREM_INLINE = frozenset(
+    {
+        "application/pdf",
+        "image/png",
+        "image/jpeg",
+        "image/gif",
+        "image/webp",
+    }
+)
 
-    Content-Disposition attachment (nao inline): o anexo e' arquivo qualquer
-    enviado pelo professor, e deixar o navegador RENDERIZAR um HTML/SVG vindo
-    de upload no dominio da API seria XSS de graca. Attachment manda baixar.
+
+@app.get("/admin/aulas/{id_aula}/anexo")
+def baixar_anexo_da_aula(
+    id_aula: int, inline: bool = False, data: str | None = None
+):
+    """Devolve o arquivo anexado a um ENCONTRO. Sem anexo -> 404; material LINK -> 409.
+
+    `data` escolhe o encontro. Sem ela, o da semana corrente e, se aquele dia
+    nao tiver anexo, o mais recente da aula — a busca de reserva existe pro link
+    sem `?data=` que ja' esta na mao do professor nao virar 404 quando a semana
+    vira. Ver buscar_anexo em gestao/planos.py.
+
+    Content-Disposition:
+
+    - attachment (o padrao): manda o navegador BAIXAR o arquivo. O anexo e'
+      arquivo qualquer enviado pelo professor, e deixar o navegador renderizar
+      um HTML/SVG vindo de upload no dominio da API seria XSS de graca.
+    - inline (so' com ?inline=1 E tipo em _TIPOS_QUE_ABREM_INLINE): abre o
+      arquivo numa aba, pro professor VER o PDF ou a imagem sem baixar. Tipo
+      fora da lista ignora o ?inline=1 e cai no attachment.
+
+    `X-Content-Type-Options: nosniff` fecha a brecha do "MIME sniffing": sem
+    ele, um arquivo salvo com tipo image/png mas conteudo HTML poderia ser
+    renderizado como pagina. Com ele, o navegador respeita o media_type e nada
+    mais.
     """
-    anexo = gestao_planos.buscar_anexo(id_aula)
+    try:
+        anexo = gestao_planos.buscar_anexo(id_aula, data=data)
+    except gestao_planos.DataInvalidaError as erro:
+        raise HTTPException(status_code=422, detail=str(erro)) from erro
+    except gestao_planos.AulaInexistenteError as erro:
+        raise HTTPException(status_code=404, detail=str(erro)) from erro
     if anexo is None:
         raise HTTPException(status_code=404, detail="aula sem anexo.")
     if anexo.get("url") is not None:
@@ -1462,19 +1526,36 @@ def baixar_anexo_da_aula(id_aula: int):
             status_code=409,
             detail="o material desta aula e' um link; use o endereco",
         )
+
+    tipo = anexo["tipo"] or "application/octet-stream"
+    abrir_na_aba = inline and tipo in _TIPOS_QUE_ABREM_INLINE
+    disposicao = "inline" if abrir_na_aba else "attachment"
     return Response(
         content=anexo["conteudo"],
-        media_type=anexo["tipo"] or "application/octet-stream",
+        media_type=tipo,
         headers={
-            "Content-Disposition": f'attachment; filename="{_nome_do_anexo(anexo["nome"])}"'
+            "Content-Disposition": (
+                f'{disposicao}; filename="{_nome_do_anexo(anexo["nome"])}"'
+            ),
+            "X-Content-Type-Options": "nosniff",
         },
     )
 
 
 @app.delete("/admin/aulas/{id_aula}/anexo")
-def remover_anexo_da_aula(id_aula: int):
-    """Apaga o anexo da aula. Aula sem anexo -> 404."""
-    if not gestao_planos.remover_anexo(id_aula):
+def remover_anexo_da_aula(id_aula: int, data: str | None = None):
+    """Apaga o anexo de UM ENCONTRO. Encontro sem anexo -> 404.
+
+    Sem `data`, so' o da semana corrente — nunca os outros encontros. Um DELETE
+    sem data apagaria o semestre inteiro de material por causa de um clique.
+    """
+    try:
+        apagou = gestao_planos.remover_anexo(id_aula, data=data)
+    except gestao_planos.DataInvalidaError as erro:
+        raise HTTPException(status_code=422, detail=str(erro)) from erro
+    except gestao_planos.AulaInexistenteError as erro:
+        raise HTTPException(status_code=404, detail=str(erro)) from erro
+    if not apagou:
         raise HTTPException(status_code=404, detail="aula sem anexo.")
     return {"id": id_aula}
 

@@ -3418,6 +3418,69 @@ def test_anexo_baixa_como_attachment_nunca_inline(cliente):
     assert baixado.headers["content-disposition"].startswith("attachment;")
 
 
+def test_html_ignora_inline_e_continua_attachment(cliente):
+    """?inline=1 num tipo que executa codigo (HTML, SVG) NAO abre inline —
+    a lista de tipos que abrem e' fechada, e esses ficam de fora de proposito."""
+    turma_id = _criar_turma()
+    aula_id = _criar_aula(turma_id)
+    cliente.put(
+        f"/admin/aulas/{aula_id}/anexo",
+        files={"arquivo": ("mapa.svg", b"<svg><script>alert(1)</script></svg>", "image/svg+xml")},
+        headers=HEADERS,
+    )
+
+    baixado = cliente.get(f"/admin/aulas/{aula_id}/anexo?inline=1", headers=HEADERS)
+
+    assert baixado.headers["content-disposition"].startswith("attachment;")
+
+
+def test_pdf_com_inline_abre_na_aba(cliente):
+    """?inline=1 num PDF manda o navegador ABRIR, nao baixar — o professor
+    quer VER o material sem salvar arquivo."""
+    turma_id = _criar_turma()
+    aula_id = _criar_aula(turma_id)
+    cliente.put(
+        f"/admin/aulas/{aula_id}/anexo",
+        files={"arquivo": ("prova.pdf", b"%PDF-1.4 fake", "application/pdf")},
+        headers=HEADERS,
+    )
+
+    baixado = cliente.get(f"/admin/aulas/{aula_id}/anexo?inline=1", headers=HEADERS)
+
+    assert baixado.status_code == 200
+    assert baixado.headers["content-disposition"].startswith("inline;")
+    assert baixado.headers["x-content-type-options"] == "nosniff"
+
+
+def test_pdf_sem_inline_continua_baixando(cliente):
+    """Sem ?inline=1 o comportamento e' o de sempre: attachment, mesmo pra PDF."""
+    turma_id = _criar_turma()
+    aula_id = _criar_aula(turma_id)
+    cliente.put(
+        f"/admin/aulas/{aula_id}/anexo",
+        files={"arquivo": ("prova.pdf", b"%PDF-1.4 fake", "application/pdf")},
+        headers=HEADERS,
+    )
+
+    baixado = cliente.get(f"/admin/aulas/{aula_id}/anexo", headers=HEADERS)
+
+    assert baixado.headers["content-disposition"].startswith("attachment;")
+
+
+def test_imagem_png_com_inline_abre_na_aba(cliente):
+    turma_id = _criar_turma()
+    aula_id = _criar_aula(turma_id)
+    cliente.put(
+        f"/admin/aulas/{aula_id}/anexo",
+        files={"arquivo": ("foto.png", b"\x89PNG\r\n\x1a\n fake", "image/png")},
+        headers=HEADERS,
+    )
+
+    baixado = cliente.get(f"/admin/aulas/{aula_id}/anexo?inline=1", headers=HEADERS)
+
+    assert baixado.headers["content-disposition"].startswith("inline;")
+
+
 def test_nome_de_anexo_com_quebra_de_linha_nao_injeta_header(cliente):
     """CR/LF no nome do arquivo quebraria o header — header injection e' bug real.
 
@@ -3744,3 +3807,154 @@ def test_visao_geral_com_banco_vazio(cliente):
 def test_visao_geral_e_semana_exigem_chave_de_api(cliente):
     assert cliente.get("/visao-geral").status_code == 401
     assert cliente.get("/turmas/1/semana").status_code == 401
+
+
+# --- Conteudo por ENCONTRO, pelas rotas (01/09/2026) --------------------------
+#
+# A gestao ja' e' coberta em test_planos.py. Aqui o alvo e' o contrato HTTP: o
+# `?data=` chega, o `?semana=` filtra, e o cliente que NAO manda nenhum dos dois
+# continua funcionando (front antigo com backend novo).
+
+
+def test_rota_grava_plano_no_encontro_pedido(cliente):
+    """`?data=` prende o plano ao dia — e as outras semanas ficam limpas."""
+    turma_id = _criar_turma()
+    aula_id = _criar_aula(turma_id)
+
+    resposta = cliente.put(
+        f"/admin/aulas/{aula_id}/plano?data=2026-09-07",
+        json={"texto": "Ciclo da água"},
+        headers=HEADERS,
+    )
+    assert resposta.status_code == 200
+
+    na_semana = cliente.get(
+        f"/admin/turmas/{turma_id}/aulas?semana=2026-09-07", headers=HEADERS
+    ).json()[0]
+    assert na_semana["plano"] == "Ciclo da água"
+
+    na_seguinte = cliente.get(
+        f"/admin/turmas/{turma_id}/aulas?semana=2026-09-14", headers=HEADERS
+    ).json()[0]
+    assert na_seguinte["plano"] == ""
+    # A aula CONTINUA na grade: e' o horario que se repete, nao o material.
+    assert na_seguinte["id"] == aula_id
+
+
+def test_rota_de_anexo_separa_os_encontros(cliente):
+    """Anexar em duas datas nao faz uma apagar a outra (era o defeito ate' 01/09)."""
+    turma_id = _criar_turma()
+    aula_id = _criar_aula(turma_id)
+
+    for data, nome, corpo in (
+        ("2026-09-07", "aula1.pdf", b"um"),
+        ("2026-09-14", "aula2.pdf", b"dois"),
+    ):
+        resposta = cliente.put(
+            f"/admin/aulas/{aula_id}/anexo?data={data}",
+            files={"arquivo": (nome, corpo, "application/pdf")},
+            headers=HEADERS,
+        )
+        assert resposta.status_code == 200, resposta.text
+
+    primeiro = cliente.get(
+        f"/admin/aulas/{aula_id}/anexo?data=2026-09-07", headers=HEADERS
+    )
+    segundo = cliente.get(
+        f"/admin/aulas/{aula_id}/anexo?data=2026-09-14", headers=HEADERS
+    )
+    assert primeiro.content == b"um"
+    assert segundo.content == b"dois"
+
+
+def test_rota_recusa_data_torta(cliente):
+    """Data invalida vira 422 — gravar no dia errado e' silencioso e nao tem volta."""
+    turma_id = _criar_turma()
+    aula_id = _criar_aula(turma_id)
+
+    resposta = cliente.put(
+        f"/admin/aulas/{aula_id}/plano?data=07-09-2026",
+        json={"texto": "x"},
+        headers=HEADERS,
+    )
+    assert resposta.status_code == 422
+
+
+def test_rota_sem_data_continua_funcionando(cliente):
+    """Compatibilidade: cliente antigo (sem `?data=`) grava e le' o mesmo dia.
+
+    E' o que permite subir backend e front em momentos diferentes.
+    """
+    turma_id = _criar_turma()
+    aula_id = _criar_aula(turma_id)
+
+    assert (
+        cliente.put(
+            f"/admin/aulas/{aula_id}/plano",
+            json={"texto": "sem data"},
+            headers=HEADERS,
+        ).status_code
+        == 200
+    )
+
+    # Leitura tambem sem parametro: as duas pontas caem na semana corrente.
+    aula = cliente.get(f"/admin/turmas/{turma_id}/aulas", headers=HEADERS).json()[0]
+    assert aula["plano"] == "sem data"
+
+
+def test_delete_de_um_encontro_preserva_o_outro(cliente):
+    """DELETE e' cirurgico: apagar a semana errada custaria o semestre inteiro."""
+    turma_id = _criar_turma()
+    aula_id = _criar_aula(turma_id)
+
+    for data in ("2026-09-07", "2026-09-14"):
+        cliente.put(
+            f"/admin/aulas/{aula_id}/anexo?data={data}",
+            files={"arquivo": ("x.pdf", b"x", "application/pdf")},
+            headers=HEADERS,
+        )
+
+    assert (
+        cliente.delete(
+            f"/admin/aulas/{aula_id}/anexo?data=2026-09-07", headers=HEADERS
+        ).status_code
+        == 200
+    )
+
+    assert (
+        cliente.get(
+            f"/admin/aulas/{aula_id}/anexo?data=2026-09-07", headers=HEADERS
+        ).status_code
+        == 404
+    )
+    assert (
+        cliente.get(
+            f"/admin/aulas/{aula_id}/anexo?data=2026-09-14", headers=HEADERS
+        ).status_code
+        == 200
+    )
+
+
+def test_semana_do_professor_respeita_o_encontro(cliente):
+    """A rota /visao-geral (a agenda consolidada) tambem filtra por semana.
+
+    Era o caminho que escapou no fix de 31/08 — a tela de turma funcionava e a
+    consolidada nao. Ver [[validar-contra-api-real]].
+    """
+    turma_id = _criar_turma()
+    aula_id = _criar_aula(turma_id)
+    cliente.put(
+        f"/admin/aulas/{aula_id}/plano?data=2026-09-07",
+        json={"texto": "Ciclo da água"},
+        headers=HEADERS,
+    )
+
+    def plano_da_semana(semana):
+        dias = cliente.get(f"/visao-geral?semana={semana}", headers=HEADERS).json()[
+            "semana"
+        ]
+        aulas = [aula for dia in dias for aula in dia["aulas"]]
+        return aulas[0]["plano"] if aulas else None
+
+    assert plano_da_semana("2026-09-07") == "Ciclo da água"
+    assert plano_da_semana("2026-09-14") == ""

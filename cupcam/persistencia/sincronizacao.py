@@ -70,6 +70,8 @@ ORDEM_DAS_TABELAS = (
     "continuidade_cache",
     "conversa_mensagens",
     "aula_anexos",
+    # Depois de "aulas", que e' quem ela referencia.
+    "aula_conteudos",
     "faces_cadastradas",
     "sessoes",
     "chamada",

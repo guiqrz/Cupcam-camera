@@ -91,32 +91,87 @@ def listar_materias():
 # SELECT base da grade, compartilhado por listar_aulas_da_turma (uma turma) e
 # montar_semana_do_professor (todas). O WHERE e' colado por quem chama.
 #
-# Dois LEFT JOIN, os dois de proposito:
+# O `?` inicial e' a DATA DO ENCONTRO — nao um filtro, e sim o dia que os dois
+# JOIN de conteudo usam pra escolher a linha certa. Ele vem PRIMEIRO na lista de
+# parametros de toda consulta que usa este SELECT.
+#
+# POR QUE A DATA ENTROU AQUI (01/09/2026): plano e anexo passaram a pertencer ao
+# ENCONTRO (aula, data), nao a' aula da grade — ver o cabecalho de
+# gestao/planos.py. Sem a data no ON, o JOIN traria TODOS os encontros daquela
+# aula e a mesma aula apareceria uma vez por semana ja' preparada.
+#
+# Tres LEFT JOIN, os tres de proposito:
 # - materias: aula sem materia (materia_id NULL) CONTINUA na lista, so' sem
 #   nome/cor. Um INNER JOIN a esconderia da grade.
-# - aula_anexos: aula sem anexo continua na lista, com anexo_nome None.
+# - aula_conteudos: encontro sem plano continua na lista, com plano NULL — que
+#   o _montar_aula_da_grade normaliza pra "".
+# - aula_anexos: encontro sem anexo continua na lista, com anexo_nome None.
 #
 # `an.conteudo` NUNCA entra aqui: e' o BLOB do arquivo, e a agenda so' precisa do
 # NOME pra escrever "ciclo-agua.pdf" na linha. Selecionar o binario carregaria
 # cada anexo da turma inteira em memoria pra desenhar uma legenda — o docstring
 # de buscar_anexo em gestao/planos.py ja avisa disso.
+#
+# A data e' calculada em SQL (`date(?, '+N days')`) e nao em Python porque a
+# aula so' sabe o DIA DA SEMANA: o encontro e' o domingo da semana exibida mais
+# o dia_semana da aula.
 _SELECT_DA_GRADE = """
     SELECT a.id, a.turma_id, t.nome AS turma_nome, a.dia_semana,
-           a.hora_inicio, a.hora_fim, a.plano,
+           a.hora_inicio, a.hora_fim, ac.plano AS plano,
            a.materia_id, m.nome AS materia_nome, m.cor AS materia_cor,
            an.nome AS anexo_nome, an.tipo AS anexo_tipo, an.tamanho AS anexo_tamanho,
            an.url AS anexo_url
     FROM aulas a
     JOIN turmas t ON t.id = a.turma_id
     LEFT JOIN materias m ON m.id = a.materia_id
-    LEFT JOIN aula_anexos an ON an.aula_id = a.id
+    LEFT JOIN aula_conteudos ac
+           ON ac.aula_id = a.id
+          AND ac.data = date(?, '+' || a.dia_semana || ' days')
+    LEFT JOIN aula_anexos an
+           ON an.aula_id = a.id
+          AND an.data = date(?, '+' || a.dia_semana || ' days')
 """
+
+
+def _como_data(valor):
+    """Aceita date, "AAAA-MM-DD" ou None e devolve um date (None vira None).
+
+    A semana chega da rota como texto e dos testes como date. Normalizar num
+    lugar so' evita que cada chamador lembre de converter.
+
+    Texto invalido vira None — ou seja, semana corrente — em vez de estourar:
+    esta funcao serve LEITURA de tela, e derrubar a agenda inteira por causa de
+    um `?semana=` digitado errado troca um defeito pequeno por um grande. A
+    ESCRITA e' outra historia: la' _validar_data recusa, porque gravar no dia
+    errado e' silencioso e nao tem volta.
+    """
+    if valor is None or isinstance(valor, datetime.date):
+        return valor
+    try:
+        return datetime.date.fromisoformat(str(valor).strip())
+    except ValueError:
+        return None
+
+
+def domingo_da_semana(referencia=None):
+    """Domingo "AAAA-MM-DD" da semana em que `referencia` cai.
+
+    E' a ancora que _SELECT_DA_GRADE soma ao `dia_semana` de cada aula pra
+    chegar na data do encontro. Domingo, e nao segunda, porque `dia_semana` e'
+    0=domingo na convencao do projeto — a soma so' fecha a partir dele.
+    """
+    referencia = referencia or datetime.date.today()
+    return (referencia - datetime.timedelta(days=referencia.isoweekday() % 7)).isoformat()
 
 
 def _montar_aula_da_grade(linha):
     """Traduz uma linha de _SELECT_DA_GRADE no dict que o site consome."""
     aula = dict(linha)
     aula["dia_semana_nome"] = DIAS_SEMANA[aula["dia_semana"]]
+    # Encontro sem plano vem NULL do LEFT JOIN. A tela espera string — "sem
+    # plano" e' "" desde sempre, e mudar pra None faria cada consumidor
+    # aprender um segundo jeito de dizer a mesma coisa.
+    aula["plano"] = aula["plano"] or ""
     # `tem_anexo` poupa o site de deduzir presenca a partir de um nome nulo — a
     # agenda desenha "Sem anexo" quando e' False, e o nome quando e' True.
     aula["tem_anexo"] = aula["anexo_nome"] is not None
@@ -127,13 +182,19 @@ def _montar_aula_da_grade(linha):
     return aula
 
 
-def listar_aulas_da_turma(turma_id):
+def listar_aulas_da_turma(turma_id, semana=None):
     """Aulas da turma, ordenadas por dia e horario.
 
     Devolve lista de dicts {id, turma_id, turma_nome, dia_semana,
     dia_semana_nome, hora_inicio, hora_fim, plano, materia_id, materia_nome,
     materia_cor, anexo_nome, anexo_tipo, anexo_tamanho, anexo_url, tem_anexo,
     anexo_eh_link}.
+
+    `semana` e' qualquer dia da semana desejada ("AAAA-MM-DD" ou date); default
+    e' hoje. Ela decide DE QUAL ENCONTRO vem o plano e o anexo — a grade em si
+    (horario, materia) e' a mesma toda semana, o que foi preparado nao. Sem o
+    parametro, o comportamento e' o da semana corrente, que e' o que a tela
+    mostrava antes de 01/09/2026.
 
     materia_cor e' None tanto quando a aula nao tem materia quanto quando a
     materia existe sem cor definida: os dois casos aparecem sem grifo na grade.
@@ -144,10 +205,11 @@ def listar_aulas_da_turma(turma_id):
     Aulas — a tela Coordenacao, que ja consumia esta funcao, simplesmente ignora
     os campos novos. Nenhum campo antigo mudou de nome nem de significado.
     """
+    domingo = domingo_da_semana(_como_data(semana))
     with get_connection() as conn:
         linhas = conn.execute(
             _SELECT_DA_GRADE + " WHERE a.turma_id = ? ORDER BY a.dia_semana, a.hora_inicio",
-            (turma_id,),
+            (domingo, domingo, turma_id),
         ).fetchall()
     return [_montar_aula_da_grade(linha) for linha in linhas]
 
@@ -769,7 +831,7 @@ def montar_aulas_da_turma(turma_id):
     }
 
 
-def montar_semana_do_professor(turma_id=None, conn=None):
+def montar_semana_do_professor(turma_id=None, conn=None, semana=None):
     """Grade agrupada por dia da semana, pro bloco "Sua semana" da tela Minhas Aulas.
 
     turma_id None = todas as turmas (estado "Todas as turmas"); com um id, so' a
@@ -780,12 +842,16 @@ def montar_semana_do_professor(turma_id=None, conn=None):
     vazia em vez de sumir — a tela precisa desenhar a coluna "Sem aula", e um dia
     ausente faria a grade encolher e as colunas desalinharem entre semanas.
 
-    NAO devolve data de calendario ("Seg 10"), so' o dia da semana. A tabela
-    `aulas` e' uma GRADE que se repete toda semana: ela guarda dia_semana 0-6, nao
-    data. Mapear dia -> data e' decisao de apresentacao (depende de qual semana a
-    tela esta mostrando, e a tela e' quem sabe disso); cravar aqui obrigaria esta
-    funcao a receber um parametro de semana so' pra formatar texto.
+    `semana` e' qualquer dia da semana desejada ("AAAA-MM-DD" ou date; default
+    hoje) e decide de qual ENCONTRO vem plano e anexo — ver
+    listar_aulas_da_turma.
+
+    Continua NAO devolvendo data de calendario ("Seg 10"), so' o dia da semana:
+    `semana` escolhe o conteudo, nao vira texto de tela. A tabela `aulas` e' uma
+    GRADE que se repete — ela guarda dia_semana 0-6 —, e formatar "Seg 10" segue
+    sendo decisao de apresentacao, de quem sabe qual semana esta na tela.
     """
+    domingo = domingo_da_semana(_como_data(semana))
     # conn de fora reusa a conexao de quem chamou (ver montar_visao_geral). Com o
     # banco na nuvem cada conexao e' uma viagem de rede — medida em ~2s — e esta
     # funcao roda DENTRO do `with` de la'. contextlib.nullcontext deixa o mesmo
@@ -794,13 +860,14 @@ def montar_semana_do_professor(turma_id=None, conn=None):
     with gerenciador as conn:
         if turma_id is None:
             linhas = conn.execute(
-                _SELECT_DA_GRADE + " ORDER BY a.dia_semana, a.hora_inicio, t.nome"
+                _SELECT_DA_GRADE + " ORDER BY a.dia_semana, a.hora_inicio, t.nome",
+                (domingo, domingo),
             ).fetchall()
         else:
             linhas = conn.execute(
                 _SELECT_DA_GRADE
                 + " WHERE a.turma_id = ? ORDER BY a.dia_semana, a.hora_inicio",
-                (turma_id,),
+                (domingo, domingo, turma_id),
             ).fetchall()
 
     por_dia = {dia: [] for dia in range(7)}
@@ -820,10 +887,14 @@ def montar_semana_do_professor(turma_id=None, conn=None):
 MATERIA_NAO_INFORMADA = "sem materia"
 
 
-def montar_visao_geral(conn=None):
+def montar_visao_geral(conn=None, semana=None):
     """Estado "Todas as turmas" da tela Minhas Aulas — os numeros do topo.
 
     Rota gorda: devolve tudo numa requisicao (numeros + semana + lembretes).
+
+    `semana` so' atravessa daqui pra montar_semana_do_professor, pra escolher de
+    qual encontro vem plano e anexo. Os NUMEROS do topo (horas em sala, aulas
+    por materia) sao historicos e nao olham semana nenhuma.
 
     Duas armadilhas do banco real tratadas aqui, as duas com o mesmo principio —
     o numero exibido nunca pode ser inventado nem silenciosamente incompleto:
@@ -888,7 +959,7 @@ def montar_visao_geral(conn=None):
         "horas_em_sala": round(segundos_totais / 3600, 1),
         "sessoes_em_aberto": sessoes_em_aberto,
         # A MESMA conexao, e nao uma nova: esta linha roda dentro do `with` acima.
-        "semana": montar_semana_do_professor(conn=conn),
+        "semana": montar_semana_do_professor(conn=conn, semana=semana),
     }
 
 
