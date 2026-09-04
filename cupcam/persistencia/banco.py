@@ -830,12 +830,21 @@ def _migrar_coluna_plano_aula(conn):
 
 
 def _migrar_tabela_aula_anexos(conn):
-    """Cria aula_anexos e seu indice unico num banco que ainda nao os tenha.
+    """Cria aula_anexos num banco que ainda nao a tenha.
 
     O CREATE ... IF NOT EXISTS do SCHEMA ja' cobre banco novo; esta funcao
     existe pra banco ANTIGO, que roda o SCHEMA inteiro na inicializacao mas
     pode ter sido criado antes desta tabela existir. Idempotente nos dois
     casos.
+
+    NAO CRIA INDICE (03/09/2026): o unico em (aula_id) que morava aqui proibia
+    dois encontros da mesma aula, que e' justamente o que a migracao de
+    01/09/2026 passou a permitir. Ele rodava ANTES de
+    _migrar_data_do_anexo_da_aula, quem o substitui por (aula_id, data), entao
+    num banco que ja' tinha anexos em datas diferentes esta linha estourava com
+    "UNIQUE constraint failed: aula_anexos.aula_id" antes de o DROP acontecer —
+    18 testes de tests/test_agenda.py caiam assim. Quem cuida do indice e'
+    _migrar_data_do_anexo_da_aula, e so' ela.
     """
     conn.execute(
         """
@@ -849,9 +858,6 @@ def _migrar_tabela_aula_anexos(conn):
             enviado_em TEXT NOT NULL
         )
         """
-    )
-    conn.execute(
-        "CREATE UNIQUE INDEX IF NOT EXISTS idx_aula_anexos_aula ON aula_anexos (aula_id)"
     )
 
 
@@ -908,12 +914,11 @@ def _migrar_anexo_da_aula_com_link(conn):
     )
     conn.execute("DROP TABLE aula_anexos")
     conn.execute("ALTER TABLE aula_anexos_novo RENAME TO aula_anexos")
-    # O indice UNICO morre junto com a tabela velha. Recriar aqui, e nao contar
-    # com o SCHEMA: ele ja' rodou antes desta migracao. Sem ele, "um anexo por
-    # aula" deixaria de ser garantido pelo banco.
-    conn.execute(
-        "CREATE UNIQUE INDEX IF NOT EXISTS idx_aula_anexos_aula ON aula_anexos (aula_id)"
-    )
+    # O indice UNICO morre junto com a tabela velha e NAO e' recriado aqui
+    # (03/09/2026): quem o recria e' _migrar_data_do_anexo_da_aula, logo abaixo
+    # na sequencia, ja' na forma nova (aula_id, data). Recriar a forma velha
+    # aqui estourava num banco com dois encontros da mesma aula — a regra que
+    # a migracao de 01/09/2026 aposentou.
 
 
 # Marca da migracao de conteudo-por-data, gravada em `PRAGMA user_version`.
