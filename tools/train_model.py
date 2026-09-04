@@ -50,7 +50,9 @@ def _validar_por_pessoa(dados_por_arquivo):
             print(f"  {nome_teste}: pulado (menos de 2 classes de um dos lados)")
             continue
 
-        modelo = RandomForestClassifier(min_samples_leaf=5, random_state=42)
+        modelo = RandomForestClassifier(
+            min_samples_leaf=5, random_state=42, class_weight="balanced"
+        )
         modelo.fit(calcular_features_dataframe(treino), treino["classe"])
         previsoes = modelo.predict(calcular_features_dataframe(teste))
         pontuacao = balanced_accuracy_score(teste["classe"], previsoes)
@@ -101,8 +103,18 @@ def main():
     # min_samples_leaf evita que as arvores decorem casos bem especificos de uma
     # sessao de coleta unica — forca splits menos especificos, generalizando melhor
     # pra condicoes ao vivo diferentes da sessao de treino.
+    #
+    # class_weight="balanced" compensa o desbalanceamento da coleta: em 03/09/2026
+    # havia 5.930 frames de "atento" contra ~9.800 de "desatento", e sem peso o
+    # modelo virava pessimista — chamava metade dos atentos de desatento (recall de
+    # atento 0,462 na rodada 2 e 0,485 na rodada em sala). Medido na validacao por
+    # pessoa: 81,8% -> 83,4%, com ganho em 4 dos 5 arquivos e piora em nenhum.
+    # Precisa estar nos DOIS RandomForest deste arquivo (aqui e na validacao), senao
+    # a validacao mede um modelo diferente do que vai pro .pkl.
     print("\nTreinando o modelo final com todos os arquivos...")
-    modelo = RandomForestClassifier(min_samples_leaf=5, random_state=42)
+    modelo = RandomForestClassifier(
+        min_samples_leaf=5, random_state=42, class_weight="balanced"
+    )
     modelo.fit(calcular_features_dataframe(dados), dados["classe"])
 
     MODELO_PATH.parent.mkdir(parents=True, exist_ok=True)
