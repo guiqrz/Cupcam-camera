@@ -1,5 +1,6 @@
 import datetime
 import json
+import re
 import sqlite3
 
 import pytest
@@ -1307,3 +1308,230 @@ def test_ler_inicio_de_sessao_inexistente_devolve_none(banco_temporario):
     """Estado ao vivo apontando pra uma sessao que sumiu nao pode estourar a
     captura: devolve None e a tela simplesmente nao mostra duracao."""
     assert banco.ler_inicio_da_sessao(999999) is None
+
+
+# ---------------------------------------------------------------------------
+# A marca de schema completo: a migracao inteira roda UMA vez por banco.
+#
+# POR QUE (medido em 05/09/2026): contra o Turso, um banco JA' migrado ainda
+# pagava 56 viagens de rede em toda primeira requisicao de um processo novo —
+# 27 comandos do SCHEMA mais 29 PRAGMA/CREATE das migracoes, todos no-op. O
+# Render hiberna, e a primeira visita depois disso pagava a conta inteira.
+# ---------------------------------------------------------------------------
+
+
+class _ConexaoQueConta:
+    """Envolve uma conexao e conta as viagens que o Turso cobraria.
+
+    Contra o Turso cada `execute` e' um request HTTP, e `executescript` custa um
+    por comando do script — por isso os dois entram na conta de formas
+    diferentes. Local isso e' instantaneo e invisivel; e' justamente o que
+    escondeu o problema ate' agora.
+    """
+
+    def __init__(self, real):
+        self._real = real
+        self.viagens = 0
+
+    def execute(self, sql, *args, **kwargs):
+        self.viagens += 1
+        return self._real.execute(sql, *args, **kwargs)
+
+    def executescript(self, sql, *args, **kwargs):
+        # Os comentarios saem antes do corte: um `;` dentro de comentario nao e'
+        # comando nenhum, e contaria viagem que o Turso nunca faria.
+        limpo = "\n".join(re.sub(r"--.*$", "", linha) for linha in sql.splitlines())
+        self.viagens += len([c for c in limpo.split(";") if c.strip()])
+        return self._real.executescript(sql, *args, **kwargs)
+
+    def __getattr__(self, nome):
+        return getattr(self._real, nome)
+
+
+@pytest.fixture
+def contador_de_viagens(monkeypatch, banco_temporario):
+    """Conta os comandos que inicializar_banco() manda ao banco."""
+    import contextlib
+
+    contadores = []
+
+    @contextlib.contextmanager
+    def get_connection_contada():
+        conn = sqlite3.connect(str(banco_temporario))
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA foreign_keys = ON")
+        espiao = _ConexaoQueConta(conn)
+        contadores.append(espiao)
+        try:
+            with conn:
+                yield espiao
+        finally:
+            conn.close()
+
+    monkeypatch.setattr(banco, "get_connection", get_connection_contada)
+    return contadores
+
+
+def test_banco_ja_migrado_nao_repete_a_migracao_num_processo_novo(contador_de_viagens):
+    """O caso da producao: processo novo, banco que ja' migrou.
+
+    banco_temporario ja' rodou inicializar_banco(). A fixture autouse
+    migracao_do_zero apaga a marca de processo — e' exatamente o que acontece
+    quando o Render acorda um processo novo sobre o mesmo banco na nuvem.
+
+    Uma unica viagem: a leitura da marca. As outras 56 nao tem o que fazer.
+    """
+    banco.esquecer_migracao_aplicada()
+
+    banco.inicializar_banco()
+
+    total = sum(c.viagens for c in contador_de_viagens)
+    assert total == 1, (
+        "banco ja' migrado deveria custar 1 viagem (ler a marca), custou {}".format(total)
+    )
+
+
+def test_banco_novo_roda_a_migracao_inteira(contador_de_viagens, tmp_path, monkeypatch):
+    """A economia nao pode valer pra banco vazio: la' a migracao TEM que rodar."""
+    monkeypatch.setattr(banco, "DB_PATH", str(tmp_path / "novo.db"))
+    banco.esquecer_migracao_aplicada()
+
+    banco.inicializar_banco()
+
+    with banco.get_connection() as conn:
+        tabelas = {
+            r["name"] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")
+        }
+    assert {"turmas", "alunos", "aulas", "agenda_eventos"} <= tabelas
+
+
+def test_schema_desatualizado_migra_de_novo(contador_de_viagens):
+    """A marca velha nao pode congelar um banco que ficou pra tras.
+
+    Simula o deploy que acrescenta migracao: a marca no banco fica menor que a
+    versao do codigo, e a migracao inteira precisa rodar de novo. Sem isto, uma
+    coluna nova nunca nasceria em producao e a tela quebraria com
+    "no such column".
+    """
+    with banco.get_connection() as conn:
+        conn.execute(
+            "UPDATE schema_versao SET versao = versao - 1 WHERE chave = ?",
+            (banco._CHAVE_SCHEMA_COMPLETO,),
+        )
+    for contador in contador_de_viagens:
+        contador.viagens = 0
+    banco.esquecer_migracao_aplicada()
+
+    banco.inicializar_banco()
+
+    total = sum(c.viagens for c in contador_de_viagens)
+    assert total > 1, "schema desatualizado tem que migrar de novo, nao pular"
+
+
+def test_a_versao_do_schema_e_contada_das_migracoes_registradas():
+    """A versao sai do tamanho da lista, nao de um numero escrito a mao.
+
+    E' o que impede o erro que a marca introduz: acrescentar migracao sem
+    lembrar de subir o numero deixaria producao com a coluna faltando. Contando
+    a lista, o numero sobe junto com a migracao, sem ninguem lembrar de nada.
+    """
+    assert banco._VERSAO_DO_SCHEMA == len(banco._MIGRACOES)
+    assert banco._VERSAO_DO_SCHEMA > 1
+
+
+def test_forcar_migra_mesmo_com_a_marca_no_banco(contador_de_viagens):
+    """forcar=True existe pra preparar_banco_na_nuvem, que cria o schema num
+    destino recem-criado. Se a marca do banco o fizesse sair sem fazer nada, o
+    schema nunca nasceria la'."""
+    for contador in contador_de_viagens:
+        contador.viagens = 0
+
+    banco.inicializar_banco(forcar=True)
+
+    total = sum(c.viagens for c in contador_de_viagens)
+    assert total > 1, "forcar=True tem que migrar mesmo com a marca gravada"
+
+
+def test_migracao_que_falha_no_meio_nao_carimba_a_versao(tmp_path, monkeypatch):
+    """Banco meio migrado nao pode sair marcado como pronto.
+
+    E' o risco que a marca por banco introduz: antes dela, toda chamada
+    retomava a migracao do zero, entao uma falha se resolvia sozinha no boot
+    seguinte. Com a marca, um carimbo indevido congelaria o banco pela metade
+    PRA SEMPRE — as chamadas seguintes leriam "ja' esta na versao" e pulariam,
+    e a coluna que faltou nunca nasceria.
+    """
+    monkeypatch.setattr(banco, "DB_PATH", str(tmp_path / "meio_migrado.db"))
+    banco.esquecer_migracao_aplicada()
+
+    def _migracao_que_explode(conn):
+        raise sqlite3.OperationalError("falha simulada no meio da migracao")
+
+    sadias = banco._MIGRACOES
+    quebradas = sadias[:2] + (_migracao_que_explode,) + sadias[2:]
+    monkeypatch.setattr(banco, "_MIGRACOES", quebradas)
+
+    with pytest.raises(sqlite3.OperationalError):
+        banco.inicializar_banco()
+
+    # Devolve SO' as migracoes. monkeypatch.undo() aqui seria um tiro no pe':
+    # desfaria tambem o DB_PATH temporario e a trava de banco local da fixture
+    # autouse, e a verificacao abaixo iria ler a marca do banco de PRODUCAO.
+    monkeypatch.setattr(banco, "_MIGRACOES", sadias)
+
+    # A versao nao pode ter sido carimbada — nem pela tabela, nem por engano.
+    banco.esquecer_migracao_aplicada()
+    with banco.get_connection() as conn:
+        assert banco._ler_versao_do_schema(conn, banco._CHAVE_SCHEMA_COMPLETO) == 0
+
+    # E o boot seguinte, com o codigo sao, termina a migracao.
+    banco.esquecer_migracao_aplicada()
+    banco.inicializar_banco()
+    with banco.get_connection() as conn:
+        assert (
+            banco._ler_versao_do_schema(conn, banco._CHAVE_SCHEMA_COMPLETO)
+            == banco._VERSAO_DO_SCHEMA
+        )
+
+
+def test_a_marca_nova_nao_herda_o_pragma_do_banco_antigo(banco_temporario):
+    """Um banco migrado antes de 04/09/2026 tem `PRAGMA user_version = 1`.
+
+    Essa marca era da migracao de conteudo-por-data, e so' dela. Se a chave nova
+    a lesse, um banco antigo se declararia na versao 1 de um schema que tem
+    dezenas de migracoes — e todas seriam puladas.
+    """
+    with banco.get_connection() as conn:
+        conn.execute("DELETE FROM schema_versao")
+        conn.execute("PRAGMA user_version = 1")
+
+    with banco.get_connection() as conn:
+        assert banco._ler_versao_do_schema(conn, banco._CHAVE_SCHEMA_COMPLETO) == 0
+        # A chave que o pragma REALMENTE marcava continua enxergando a marca.
+        assert banco._ler_versao_do_schema(conn, banco._CHAVE_CONTEUDO_POR_DATA) == 1
+
+def test_nenhum_teste_fala_com_o_banco_na_nuvem(monkeypatch):
+    """A suite roda no arquivo local, mesmo com CUPCAM_TURSO_URL no ambiente.
+
+    Sem esta trava (fixture nunca_o_banco_de_producao, em conftest.py) o destino
+    do banco num teste vira acidente do ambiente: verde na CI, na nuvem na
+    maquina do desenvolvedor. Foi assim que o `PRAGMA user_version` passou verde
+    com producao quebrada — ver o commit 5c69b02.
+
+    Testar contra o Turso continua necessario, mas como verificacao manual e
+    deliberada. Nunca como efeito colateral de rodar a suite.
+    """
+    # Sem nuvem pra sincronizacao enxergar: e' o predicado que fez um teste
+    # subir 44 conversas pra producao antes desta trava existir.
+    assert banco.ha_nuvem() is False
+    assert banco.usando_turso() is False
+
+    # E a trava das leituras vence mesmo quando a URL reaparece — sao dois
+    # predicados independentes, e este cobre o outro.
+    monkeypatch.setattr(banco, "TURSO_URL", "libsql://fingindo-que-existe.turso.io")
+    assert banco.usando_turso() is False
+
+    with banco.get_connection() as conn:
+        assert isinstance(conn, sqlite3.Connection), (
+            "a suite abriu conexao com a NUVEM: {}".format(type(conn))
+        )

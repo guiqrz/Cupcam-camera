@@ -953,24 +953,53 @@ _CHAVE_CONTEUDO_POR_DATA = "conteudo_por_data"
 def _ler_versao_do_schema(conn, chave):
     """Versao ja' aplicada pra `chave`, ou 0 se nunca rodou.
 
-    Le TAMBEM o `PRAGMA user_version` antigo: bancos que migraram antes de
-    04/09/2026 carregam a marca la', e ignora-la faria a migracao rodar de novo
-    num banco ja' migrado — exatamente o que a marca existe pra impedir.
+    UMA VIAGEM SO' no caminho normal, e e' por isso que o SELECT vem antes de
+    qualquer CREATE: esta funcao e' a unica coisa que um banco em dia paga por
+    processo (ver inicializar_banco), e contra o Turso cada comando e' uma
+    viagem de rede. Um `CREATE TABLE IF NOT EXISTS` defensivo aqui dobraria o
+    custo permanente pra cobrir um caso que acontece uma vez na vida do banco.
+    Por isso ele mora no caminho de ERRO: a tabela some da conta depois que
+    existe.
     """
-    conn.execute(
-        "CREATE TABLE IF NOT EXISTS schema_versao ("
-        "  chave TEXT PRIMARY KEY,"
-        "  versao INTEGER NOT NULL"
-        ")"
-    )
-    linha = conn.execute(
-        "SELECT versao FROM schema_versao WHERE chave = ?", (chave,)
-    ).fetchone()
+    try:
+        linha = conn.execute(
+            "SELECT versao FROM schema_versao WHERE chave = ?", (chave,)
+        ).fetchone()
+    except Exception:
+        # Banco que ainda nao tem a tabela: e' o primeiro boot deste codigo
+        # sobre ele. Criar e seguir pro fallback do pragma abaixo.
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS schema_versao ("
+            "  chave TEXT PRIMARY KEY,"
+            "  versao INTEGER NOT NULL"
+            ")"
+        )
+        linha = None
+
     if linha is not None:
         return linha["versao"]
 
-    # Sem linha na tabela: pode ser banco novo (0) ou banco que migrou pelo
-    # pragma antes desta mudanca. A leitura do pragma passa nos dois bancos.
+    return _versao_pelo_pragma_antigo(conn, chave)
+
+
+# A unica chave que o `PRAGMA user_version` antigo pode ter marcado: ate'
+# 04/09/2026 ele era a marca da migracao de conteudo-por-data, e so' dela.
+_CHAVES_COM_MARCA_NO_PRAGMA_ANTIGO = ("conteudo_por_data",)
+
+
+def _versao_pelo_pragma_antigo(conn, chave):
+    """A marca que bancos migrados antes de 04/09/2026 deixaram no pragma.
+
+    Ignora-la faria a migracao de conteudo-por-data rodar DE NOVO num banco que
+    ja' a aplicou, ressuscitando plano que o professor apagou — e' exatamente o
+    que a marca existe pra impedir. Ver o commit 5c69b02.
+
+    So' vale pras chaves que o pragma de fato marcava. Uma chave nova lendo esse
+    numero herdaria uma marca que nunca foi dela: `schema_completo` num banco
+    antigo veria 1 e se acharia parcialmente migrado.
+    """
+    if chave not in _CHAVES_COM_MARCA_NO_PRAGMA_ANTIGO:
+        return 0
     try:
         return conn.execute("PRAGMA user_version").fetchone()[0]
     except Exception:
@@ -1397,75 +1426,134 @@ def _migrar_unique_nome_da_turma(conn):
     )
 
 
+# AS MIGRACOES, NA ORDEM EM QUE RODAM.
+#
+# E' uma lista, e nao uma sequencia de chamadas soltas, por um motivo pratico: o
+# TAMANHO dela e' a versao do schema (ver _VERSAO_DO_SCHEMA logo abaixo).
+# Acrescentar uma migracao aqui ja' sobe a versao, e o banco em producao migra
+# de novo sozinho no proximo deploy. Ninguem precisa lembrar de nada.
+#
+# ⚠️ A ORDEM E' PARTE DO CONTRATO. Tres pares dependem dela, e trocar qualquer um
+# quebra em silencio — sem excecao, sem log, so' uma coluna que some:
+_MIGRACOES = (
+    _migrar_coluna_foto_thumb,
+    _migrar_coluna_aula_id,
+    _migrar_coluna_cor_materia,
+    _migrar_turma_aula,
+    _migrar_colunas_transcricao,
+    _migrar_coluna_gravacao_iniciada,
+    _migrar_colunas_tempo_da_chamada,
+    _migrar_tabela_fichas_aluno,
+    # Depois de _migrar_tabela_fichas_aluno: ela cria a tabela onde nao havia, e
+    # esta acrescenta a coluna na que ja' existia.
+    _migrar_coluna_descricao_da_ficha,
+    _migrar_coluna_anexos,
+    _migrar_coluna_plano_aula,
+    _migrar_tabela_aula_anexos,
+    _migrar_tabela_lembretes,
+    _migrar_tabelas_agenda,
+    # Depois de _migrar_tabelas_agenda: ela cria a tabela em banco que ainda nao
+    # a tinha, e esta aqui conserta a que ja' existia.
+    _migrar_anexo_da_agenda_com_link,
+    _migrar_anexo_da_aula_com_link,
+    # Depois de _migrar_anexo_da_aula_com_link, e nao antes: aquela RECRIA
+    # aula_anexos (DROP + RENAME), e uma coluna adicionada antes morreria junto
+    # com a tabela velha — sem erro nenhum pra avisar.
+    _migrar_data_do_anexo_da_aula,
+    _migrar_tabela_aula_conteudos,
+    # Por ULTIMO, e nao em qualquer ordem: _migrar_turma_aula recria a tabela
+    # turmas (DROP + RENAME), e indice criado antes dela morreria junto com a
+    # tabela velha, sem erro nenhum pra avisar.
+    _migrar_unique_nome_da_turma,
+)
+
+# A versao do schema que ESTE codigo sabe montar: uma por migracao registrada.
+#
+# Contada, e nao escrita a mao, de proposito. A marca no banco (ver
+# inicializar_banco) faz a migracao ser PULADA quando os numeros batem — e um
+# numero manual esquecido faria producao pular uma migracao nova, ficando sem a
+# coluna e quebrando a tela com "no such column". Contando a lista, o numero
+# sobe junto com a migracao e o esquecimento deixa de ser possivel.
+_VERSAO_DO_SCHEMA = len(_MIGRACOES)
+
+# A chave dessa marca dentro de `schema_versao`.
+_CHAVE_SCHEMA_COMPLETO = "schema_completo"
+
+
 # Ja' migramos nesta execucao? Ver inicializar_banco.
 _MIGRACAO_APLICADA = False
 
 
 def esquecer_migracao_aplicada():
-    """Faz a proxima inicializar_banco() migrar de novo.
+    """Faz a proxima inicializar_banco() consultar o banco de novo.
 
     Existe pro teste: cada teste monta um banco novo (tmp_path, :memory:), e sem
-    isto o segundo veria a marca deixada pelo primeiro e pularia a criacao do
-    schema. Producao nunca chama — la' o processo migra uma vez e pronto.
+    isto o segundo veria a marca de processo deixada pelo primeiro e pularia a
+    criacao do schema. Producao nunca chama.
+
+    So' apaga a marca de PROCESSO. A do banco vive no proprio banco, e como cada
+    teste tem banco novo, ela nasce zerada junto.
     """
     global _MIGRACAO_APLICADA
     _MIGRACAO_APLICADA = False
 
 
-def inicializar_banco(forcar=False):
-    """Cria o schema e aplica as migracoes pendentes. Uma vez por processo.
+def _migrar_tudo(conn):
+    """Cria o schema, roda as migracoes na ordem e carimba a versao."""
+    conn.executescript(SCHEMA)
+    for migrar in _MIGRACOES:
+        migrar(conn)
+    _marcar_versao_do_schema(conn, _CHAVE_SCHEMA_COMPLETO, _VERSAO_DO_SCHEMA)
 
-    POR QUE A MARCA (21/08/2026): as funcoes de gestao chamam isto ANTES de toda
-    leitura — lembretes.listar() e' o caso vivo, e a razao e' boa (a API nao
+
+def inicializar_banco(forcar=False):
+    """Cria o schema e aplica as migracoes pendentes. Uma vez por BANCO.
+
+    POR QUE HA' TRAVA (21/08/2026): as funcoes de gestao chamam isto ANTES de
+    toda leitura — lembretes.listar() e' o caso vivo, e a razao e' boa (a API nao
     migra ao subir, e um banco antigo quebraria com "no such table"). Com o
     arquivo local isso custava ~0ms e ninguem via.
-    
-    Contra o Turso o mesmo codigo virou o gargalo do site: sao 11 migracoes, e
-    cada `PRAGMA table_info` / `ALTER TABLE` e' uma viagem de rede completa. Foi
-    medido em 21/08/2026: /visao-geral abria 4 conexoes (~8s pela rede) e
-    /aulas, que soma /turmas + /visao-geral, levava 6s no site no ar.
-    
-    Migrar e' idempotente por natureza — a segunda passada no mesmo processo nao
-    tem o que fazer. A marca so' evita PERGUNTAR de novo pela rede.
-    
-    forcar=True refaz mesmo assim, pra quem precisa garantir (preparar_banco_na_
-    nuvem, que cria o schema num destino recem-criado).
+
+    Contra o Turso o mesmo codigo virou o gargalo do site: cada `PRAGMA
+    table_info` / `ALTER TABLE` / `CREATE TABLE IF NOT EXISTS` e' uma viagem de
+    rede completa. Medido em 21/08/2026: /visao-geral abria 4 conexoes (~8s pela
+    rede) e /aulas, que soma /turmas + /visao-geral, levava 6s no site no ar.
+
+    SAO DUAS TRAVAS, e cada uma cobre o furo da outra:
+
+    1. `_MIGRACAO_APLICADA` (por PROCESSO) — a segunda chamada do mesmo processo
+       nao toca no banco. Cobre as varias chamadas de uma mesma requisicao.
+
+    2. `schema_versao` (por BANCO) — a primeira chamada de um processo NOVO
+       tambem nao migra, se o banco ja' esta na versao deste codigo. Custa uma
+       viagem: ler a marca.
+
+    A segunda foi medida em 05/09/2026 e e' a que doi no site no ar: o Render
+    hiberna, e o processo novo que acordava pagava 56 viagens (27 comandos do
+    SCHEMA + 29 das migracoes) so' pra confirmar um banco que ja' estava pronto.
+    Com a marca sao 56 -> 1.
+
+    QUANDO VOLTA A MIGRAR: quando `_VERSAO_DO_SCHEMA` (o tamanho de _MIGRACOES)
+    passa a marca gravada — ou seja, no primeiro boot depois de um deploy que
+    acrescentou migracao. E' automatico: a versao e' CONTADA da lista, nunca
+    escrita a mao.
+
+    forcar=True refaz mesmo assim, pra quem precisa garantir
+    (preparar_banco_na_nuvem, que cria o schema num destino recem-criado onde
+    nao ha marca nenhuma pra ler).
     """
     global _MIGRACAO_APLICADA
     if _MIGRACAO_APLICADA and not forcar:
         return
 
     with get_connection() as conn:
-        conn.executescript(SCHEMA)
-        _migrar_coluna_foto_thumb(conn)
-        _migrar_coluna_aula_id(conn)
-        _migrar_coluna_cor_materia(conn)
-        _migrar_turma_aula(conn)
-        _migrar_colunas_transcricao(conn)
-        _migrar_coluna_gravacao_iniciada(conn)
-        _migrar_colunas_tempo_da_chamada(conn)
-        _migrar_tabela_fichas_aluno(conn)
-        # Depois de _migrar_tabela_fichas_aluno: ela cria a tabela onde nao
-        # havia, e esta acrescenta a coluna na que ja' existia.
-        _migrar_coluna_descricao_da_ficha(conn)
-        _migrar_coluna_anexos(conn)
-        _migrar_coluna_plano_aula(conn)
-        _migrar_tabela_aula_anexos(conn)
-        _migrar_tabela_lembretes(conn)
-        _migrar_tabelas_agenda(conn)
-        # Depois de _migrar_tabelas_agenda: ela cria a tabela em banco que
-        # ainda nao a tinha, e esta aqui conserta a que ja' existia.
-        _migrar_anexo_da_agenda_com_link(conn)
-        _migrar_anexo_da_aula_com_link(conn)
-        # Depois de _migrar_anexo_da_aula_com_link, e nao antes: aquela RECRIA
-        # aula_anexos (DROP + RENAME), e uma coluna adicionada antes morreria
-        # junto com a tabela velha — sem erro nenhum pra avisar.
-        _migrar_data_do_anexo_da_aula(conn)
-        _migrar_tabela_aula_conteudos(conn)
-        # Por ULTIMO, e nao em qualquer ordem: _migrar_turma_aula recria a
-        # tabela turmas (DROP + RENAME), e indice criado antes dela morreria
-        # junto com a tabela velha, sem erro nenhum pra avisar.
-        _migrar_unique_nome_da_turma(conn)
+        if forcar:
+            _migrar_tudo(conn)
+        else:
+            # A leitura ja' cria `schema_versao` se ela nao existir — esta e' a
+            # unica viagem que um banco em dia paga.
+            if _ler_versao_do_schema(conn, _CHAVE_SCHEMA_COMPLETO) < _VERSAO_DO_SCHEMA:
+                _migrar_tudo(conn)
 
     # So' depois de tudo ter passado: uma excecao no meio deixa a marca falsa, e
     # a proxima chamada retomaria de onde parou em vez de pular um banco meio

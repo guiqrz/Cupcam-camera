@@ -575,8 +575,15 @@ def preparar_banco_na_nuvem():
             "CUPCAM_TURSO_URL nao esta definida (ou o banco local esta forcado) — "
             "inicializar_banco() criaria o schema no arquivo LOCAL, nao na nuvem."
         )
-    # forcar=True: o destino na nuvem e' recem-criado e nunca foi migrado, mas a
-    # marca de inicializar_banco e' por PROCESSO — se algo ja' migrou o banco
-    # local nesta execucao, a chamada sairia sem fazer nada e o schema nunca
-    # nasceria la'.
+    # forcar=True porque AS DUAS travas de inicializar_banco erram aqui, e cada
+    # uma por seu motivo:
+    #
+    #   - a de PROCESSO: se algo ja' migrou o banco LOCAL nesta execucao, a
+    #     chamada sairia sem fazer nada e o schema nunca nasceria na nuvem;
+    #   - a de BANCO (`schema_versao`): sozinha ela ate' acertaria — o destino
+    #     recem-criado le' versao 0 e migraria. Mas ela so' e' CONSULTADA depois
+    #     da de processo, que ja' teria devolvido antes.
+    #
+    # forcar=True pula as duas e vai direto criar o schema, que e' o servico
+    # desta funcao.
     inicializar_banco(forcar=True)

@@ -22,6 +22,61 @@ def log_isolado(monkeypatch, tmp_path):
 
 
 @pytest.fixture(autouse=True)
+def nunca_o_banco_de_producao():
+    """Nenhum teste toca no Turso: nem lendo, nem escrevendo, nem sincronizando.
+
+    ⚠️ ISTO E' O QUE FALTAVA EM 04/09/2026. `get_connection()` decide o destino
+    por `CUPCAM_TURSO_URL`, e essa variavel vive no ambiente da maquina de
+    desenvolvimento. Sem esta trava a suite inteira roda contra o banco NA
+    NUVEM: lenta, dependente de rede, capaz de ESCREVER em producao — e, pior,
+    verde ou vermelha por motivos que nada tem a ver com o teste.
+
+    E' o outro lado do bug do `PRAGMA user_version` (commit 5c69b02): la' a
+    suite passou verde com producao quebrada porque rodava em SQLite local; aqui
+    ela quebraria por rodar na nuvem. Nos dois casos a causa e' a mesma — o
+    destino do banco no teste era um acidente do ambiente, nao uma decisao.
+
+    Testar CONTRA o Turso continua valendo e continua necessario (ver
+    [[validar-contra-api-real]]), mas isso e' verificacao manual contra o banco
+    real, deliberada. Nao pode ser o que a suite faz por descuido.
+
+    autouse: vale pra TODO teste, inclusive os que criam banco proprio.
+
+    SAO DUAS COISAS, porque o projeto tem dois predicados diferentes e a trava
+    de uma nao cobre a outra (ver o comentario deles no banco.py):
+
+      - `_FORCAR_BANCO_LOCAL` desvia as LEITURAS/ESCRITAS correntes
+        (`usando_turso`) pro arquivo local;
+      - `TURSO_URL` vazia faz `ha_nuvem()` responder que nao ha destino, e e' o
+        que a SINCRONIZACAO consulta. Ela nao olha a trava de proposito: a
+        camera sobe a aula justamente COM a trava ligada.
+
+    Sem a segunda, `test_sincronizar_sem_falhar_devolve_none_quando_nao_ha_nuvem`
+    SINCRONIZAVA DE VERDADE com a producao nesta maquina — 44 conversas e 4
+    materias subindo pro Turso num teste que deveria nao fazer nada. Falhava na
+    main limpa, antes de qualquer mudanca, sempre que CUPCAM_TURSO_URL estivesse
+    no ambiente.
+
+    Um teste que PRECISE de nuvem continua podendo: e' so' fazer o proprio
+    monkeypatch dos dois, e ai' e' uma decisao escrita no teste, nao um acidente
+    do ambiente de quem roda.
+
+    NAO usa monkeypatch de proposito: um `monkeypatch.undo()` no meio de um
+    teste — legitimo, pra devolver outra coisa — desfaria esta trava junto e o
+    resto do teste iria pra nuvem sem avisar. Aconteceu de verdade em
+    05/09/2026, e o sintoma foi um assert lendo a marca de PRODUCAO. Guardar e
+    restaurar a mao mantem a trava de pe' ate' o fim do teste, sempre.
+    """
+    trava_anterior = banco._FORCAR_BANCO_LOCAL
+    url_anterior = banco.TURSO_URL
+    banco._FORCAR_BANCO_LOCAL = True
+    banco.TURSO_URL = ""
+    yield
+    banco._FORCAR_BANCO_LOCAL = trava_anterior
+    banco.TURSO_URL = url_anterior
+
+
+@pytest.fixture(autouse=True)
 def migracao_do_zero():
     """Cada teste comeca sem a marca de "ja' migrei nesta execucao".
 
