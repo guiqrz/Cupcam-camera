@@ -921,20 +921,70 @@ def _migrar_anexo_da_aula_com_link(conn):
     # a migracao de 01/09/2026 aposentou.
 
 
-# Marca da migracao de conteudo-por-data, gravada em `PRAGMA user_version`.
-#
-# `user_version` e' um inteiro que o SQLite guarda no cabecalho do arquivo e
-# nunca usa por conta propria — existe justamente pra isto. Ele estava em 0
-# (nenhuma migracao deste projeto o usava) e vira 1 quando a migracao de
-# 01/09/2026 termina.
+# Marca da migracao de conteudo-por-data.
 #
 # POR QUE UMA MARCA: a migracao MOVE dado, e mover duas vezes ressuscita o que o
 # professor apagou. Nenhuma condicao sobre os dados serve de trava, porque os
 # dados mudam depois — ver a docstring de _migrar_tabela_aula_conteudos.
 #
+# ⚠️ NAO E' MAIS `PRAGMA user_version` (04/09/2026). Era, e isso derrubou a tela
+# "Minhas Aulas" EM PRODUCAO com HTTP 500 em /visao-geral:
+#
+#     OperationalError: SQL not allowed statement: PRAGMA user_version = 1
+#
+# O Turso (o banco na nuvem) LE o pragma mas proibe ESCREVER nele. Como
+# /visao-geral roda a migracao antes de ler, toda visita a' tela estourava. Em
+# SQLite local a escrita funciona — por isso os 1548 testes passavam verdes
+# enquanto o site no ar estava quebrado. Ver [[validar-contra-api-real]].
+#
+# A marca agora mora numa TABELA nossa, que os dois bancos aceitam igual.
+#
 # Migracao futura que precise rodar uma vez so' incrementa este numero e confere
-# `>=` na sua propria versao.
+# `>=` na sua propria versao — o contrato nao mudou, so' onde o numero e'
+# guardado.
 _VERSAO_CONTEUDO_POR_DATA = 1
+
+# A chave dentro de `schema_versao`. Uma linha por assunto migrado, em vez de um
+# contador unico do banco: assim duas migracoes independentes nao disputam o
+# mesmo numero.
+_CHAVE_CONTEUDO_POR_DATA = "conteudo_por_data"
+
+
+def _ler_versao_do_schema(conn, chave):
+    """Versao ja' aplicada pra `chave`, ou 0 se nunca rodou.
+
+    Le TAMBEM o `PRAGMA user_version` antigo: bancos que migraram antes de
+    04/09/2026 carregam a marca la', e ignora-la faria a migracao rodar de novo
+    num banco ja' migrado — exatamente o que a marca existe pra impedir.
+    """
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS schema_versao ("
+        "  chave TEXT PRIMARY KEY,"
+        "  versao INTEGER NOT NULL"
+        ")"
+    )
+    linha = conn.execute(
+        "SELECT versao FROM schema_versao WHERE chave = ?", (chave,)
+    ).fetchone()
+    if linha is not None:
+        return linha["versao"]
+
+    # Sem linha na tabela: pode ser banco novo (0) ou banco que migrou pelo
+    # pragma antes desta mudanca. A leitura do pragma passa nos dois bancos.
+    try:
+        return conn.execute("PRAGMA user_version").fetchone()[0]
+    except Exception:
+        # Um banco que nem ler o pragma deixe e' banco novo pra este projeto.
+        return 0
+
+
+def _marcar_versao_do_schema(conn, chave, versao):
+    """Carimba `versao` pra `chave`. Substitui o `PRAGMA user_version = N`."""
+    conn.execute(
+        "INSERT INTO schema_versao (chave, versao) VALUES (?, ?) "
+        "ON CONFLICT(chave) DO UPDATE SET versao = excluded.versao",
+        (chave, versao),
+    )
 
 
 def data_do_encontro_na_semana(dia_semana, hoje=None):
@@ -1004,7 +1054,10 @@ def _migrar_tabela_aula_conteudos(conn):
         "ON aula_conteudos (aula_id, data)"
     )
 
-    if conn.execute("PRAGMA user_version").fetchone()[0] >= _VERSAO_CONTEUDO_POR_DATA:
+    if (
+        _ler_versao_do_schema(conn, _CHAVE_CONTEUDO_POR_DATA)
+        >= _VERSAO_CONTEUDO_POR_DATA
+    ):
         return
 
     colunas = {
@@ -1033,10 +1086,9 @@ def _migrar_tabela_aula_conteudos(conn):
     # A marca vai por ULTIMO: uma excecao no meio deixa o banco meio migrado com
     # a versao ja' carimbada, e a proxima passada pularia o que faltou. Mesma
     # logica do _MIGRACAO_APLICADA em inicializar_banco.
-    #
-    # PRAGMA nao aceita parametro ligado (`?`) — dai o f-string. O valor e' uma
-    # constante inteira deste modulo, nunca entrada de fora.
-    conn.execute(f"PRAGMA user_version = {_VERSAO_CONTEUDO_POR_DATA}")
+    _marcar_versao_do_schema(
+        conn, _CHAVE_CONTEUDO_POR_DATA, _VERSAO_CONTEUDO_POR_DATA
+    )
 
 
 def _migrar_data_do_anexo_da_aula(conn):

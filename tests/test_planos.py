@@ -14,6 +14,29 @@ from cupcam.gestao.planos import (
 )
 
 
+
+def _zerar_a_marca(conn):
+    """Devolve o banco ao estado PRE-migracao de conteudo-por-data.
+
+    Zera os DOIS lugares onde a marca pode estar: a tabela `schema_versao`
+    (desde 04/09/2026) e o `PRAGMA user_version` (o mecanismo antigo, que o
+    Turso proibia escrever — ver o comentario de _VERSAO_CONTEUDO_POR_DATA).
+    Deixar qualquer um dos dois faria a migracao ser pulada, e o teste passaria
+    sem exercitar nada.
+    """
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS schema_versao ("
+        "  chave TEXT PRIMARY KEY,"
+        "  versao INTEGER NOT NULL"
+        ")"
+    )
+    conn.execute(
+        "DELETE FROM schema_versao WHERE chave = ?",
+        (banco._CHAVE_CONTEUDO_POR_DATA,),
+    )
+    conn.execute("PRAGMA user_version = 0")
+
+
 def _criar_aula():
     """Turma + aula minimas, o suficiente pras funcoes sob teste."""
     with banco.get_connection() as conn:
@@ -379,7 +402,7 @@ def test_migracao_move_o_plano_antigo_pra_semana_atual(banco_temporario):
     # Volta o banco pro estado antigo: sem a marca, plano na coluna da grade,
     # tabela nova vazia.
     with banco.get_connection() as conn:
-        conn.execute("PRAGMA user_version = 0")
+        _zerar_a_marca(conn)
         conn.execute("UPDATE aulas SET plano = ? WHERE id = ?", ("legado", aula_id))
         conn.execute("DELETE FROM aula_conteudos")
 
@@ -402,7 +425,7 @@ def test_migracao_nao_ressuscita_plano_ao_rodar_de_novo(banco_temporario):
     aula_id = _criar_aula()
 
     with banco.get_connection() as conn:
-        conn.execute("PRAGMA user_version = 0")
+        _zerar_a_marca(conn)
         conn.execute("UPDATE aulas SET plano = ? WHERE id = ?", ("legado", aula_id))
         conn.execute("DELETE FROM aula_conteudos")
         banco._migrar_tabela_aula_conteudos(conn)
@@ -422,10 +445,10 @@ def test_migracao_nao_ressuscita_plano_ao_rodar_de_novo(banco_temporario):
 def test_migracao_marca_a_versao_do_banco(banco_temporario):
     """A marca sobe pra 1 e a tabela continua sendo criada em toda passada."""
     with banco.get_connection() as conn:
-        conn.execute("PRAGMA user_version = 0")
+        _zerar_a_marca(conn)
         banco._migrar_tabela_aula_conteudos(conn)
         assert (
-            conn.execute("PRAGMA user_version").fetchone()[0]
+            banco._ler_versao_do_schema(conn, banco._CHAVE_CONTEUDO_POR_DATA)
             == banco._VERSAO_CONTEUDO_POR_DATA
         )
 
