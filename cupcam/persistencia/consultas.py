@@ -894,10 +894,44 @@ def montar_visao_geral(conn=None, semana=None):
 
     `semana` so' atravessa daqui pra montar_semana_do_professor, pra escolher de
     qual encontro vem plano e anexo. Os NUMEROS do topo (horas em sala, aulas
-    por materia) sao historicos e nao olham semana nenhuma.
+    por materia) sao historicos e nao olham semana nenhuma — e' o que permitiu
+    separa-los em montar_numeros_gerais, que a tela cacheia.
 
-    Duas armadilhas do banco real tratadas aqui, as duas com o mesmo principio —
-    o numero exibido nunca pode ser inventado nem silenciosamente incompleto:
+    Esta funcao CONTINUA existindo, e nao virou soma de duas chamadas do lado do
+    site, porque ela junta as duas leituras numa conexao so'. Contra o Turso,
+    abrir conexao e' uma viagem de rede (~1,1s): quem precisa das duas metades de
+    uma vez paga menos vindo por aqui.
+    """
+    # conn de fora: a rota /visao-geral abre UMA conexao e passa a mesma pra ca'
+    # e pra lembretes.listar. Ver o comentario la'.
+    gerenciador = get_connection() if conn is None else contextlib.nullcontext(conn)
+    with gerenciador as conn:
+        numeros = montar_numeros_gerais(conn=conn)
+        # A MESMA conexao, e nao uma nova: esta linha roda dentro do `with`.
+        numeros["semana"] = montar_semana_do_professor(conn=conn, semana=semana)
+    return numeros
+
+
+def montar_numeros_gerais(conn=None):
+    """Os numeros do topo da tela Minhas Aulas, SEM a grade da semana.
+
+    POR QUE E' UMA FUNCAO SEPARADA (medido em 05/09/2026 contra o Turso real):
+    estes numeros sao HISTORICOS — nenhum deles olha semana nenhuma. Mas a tela
+    os buscava junto com a grade, e trocar de semana nas setas repagava os tres
+    comandos deles pra receber exatamente o mesmo numero:
+
+        COUNT(*) FROM alunos                       1,13s
+        COUNT(*) FROM turmas                       0,93s
+        sessoes + materias (donut, horas em sala)  1,03s
+        ------------------------------------------------
+        a grade, o unico que muda com a semana     0,91s
+
+    3,0s dos 3,9s eram desperdicio por clique. Separados, o front cacheia esta
+    metade (que quase nunca muda) e busca so' a grade a cada semana.
+
+    As duas armadilhas do banco real continuam tratadas aqui, com o mesmo
+    principio — o numero exibido nunca pode ser inventado nem silenciosamente
+    incompleto:
 
     1. HORAS EM SALA so' conta sessao ENCERRADA. Sessao orfa (encerrada_em NULL
        porque o processo morreu) nao vira zero nem "ate' agora": ela SAI da conta.
@@ -909,8 +943,6 @@ def montar_visao_geral(conn=None, semana=None):
        MATERIA_NAO_INFORMADA, nunca a descarta. Descartar faria as fatias somarem
        menos que o total de aulas logo acima, no mesmo cartao.
     """
-    # conn de fora: a rota /visao-geral abre UMA conexao e passa a mesma pra ca'
-    # e pra lembretes.listar. Ver o comentario la'.
     gerenciador = get_connection() if conn is None else contextlib.nullcontext(conn)
     with gerenciador as conn:
         total_alunos = conn.execute("SELECT COUNT(*) AS n FROM alunos").fetchone()["n"]
@@ -958,8 +990,6 @@ def montar_visao_geral(conn=None, semana=None):
         "aulas_por_materia": aulas_por_materia,
         "horas_em_sala": round(segundos_totais / 3600, 1),
         "sessoes_em_aberto": sessoes_em_aberto,
-        # A MESMA conexao, e nao uma nova: esta linha roda dentro do `with` acima.
-        "semana": montar_semana_do_professor(conn=conn, semana=semana),
     }
 
 

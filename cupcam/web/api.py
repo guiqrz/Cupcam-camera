@@ -725,6 +725,60 @@ def visao_geral(semana: str | None = None):
     return dados
 
 
+@app.get("/visao-geral/numeros")
+def visao_geral_numeros():
+    """Os numeros do topo da tela 'Minhas Aulas', SEM a grade da semana.
+
+    POR QUE HA' DUAS ROTAS (medido em 05/09/2026 contra o Turso real):
+    /visao-geral custava 3,9s, e 3,0s deles eram estes numeros — que sao
+    HISTORICOS e nao mudam quando o professor clica nas setas da semana. Cada
+    troca de semana repagava os 3,0s pra receber numero identico.
+
+    Separada, esta metade fica CACHEADA no site e a grade vem sozinha (1,6s).
+    Nao aceita `semana` de proposito: aceitar sugeriria que o resultado depende
+    dela, e a primeira resposta cacheada responderia por todas as outras semanas
+    de qualquer jeito.
+
+    /visao-geral continua existindo e continua devolvendo tudo junto — quem
+    precisa das duas metades de uma vez paga uma conexao em vez de duas.
+    """
+    # A ordem e a conexao unica valem aqui pelo mesmo motivo de /visao-geral:
+    # listar() migra o banco antes de ler, e montar_numeros_gerais le' tabelas
+    # que a migracao pode acabar de criar.
+    with banco.get_connection() as conn:
+        lembretes = gestao_lembretes.listar(conn=conn)
+        dados = consultas.montar_numeros_gerais(conn=conn)
+    dados["lembretes"] = lembretes
+    return dados
+
+
+@app.get("/visao-geral/semana")
+def visao_geral_semana(semana: str | None = None):
+    """A grade consolidada de TODAS as turmas — o par de /visao-geral/numeros.
+
+    E' o unico pedaco da tela "Minhas Aulas" que muda quando o professor clica
+    nas setas, e por isso o unico que precisa vir sem cache. Medida em
+    05/09/2026 contra o Turso real: 1,6s, contra os 3,9s de /visao-geral.
+
+    Ate' aqui a tela consolidada so' podia obter esta grade por /visao-geral,
+    pagando junto os numeros historicos que nao mudam com a semana —
+    /turmas/{id}/semana atende UMA turma, nunca todas.
+
+    Devolve os 7 dias SEMPRE, domingo a sabado, mesmo vazios: dia ausente faria
+    a grade encolher e as colunas desalinharem entre as semanas.
+    """
+    # ANTES de abrir a conexao de leitura, e nao dentro dela: a API nao migra ao
+    # subir, e a grade le' aulas.plano e aula_anexos — que num banco anterior a
+    # 13/08/2026 ainda nao existem. Migrar com a conexao ja' aberta deixaria a
+    # leitura enxergar um schema meio criado.
+    #
+    # Desde 05/09/2026 isto custa UM comando quando o banco ja' esta na versao
+    # deste codigo (a marca em `schema_versao`), e nao as 56 viagens de antes.
+    banco.inicializar_banco()
+    with banco.get_connection() as conn:
+        return consultas.montar_semana_do_professor(conn=conn, semana=semana)
+
+
 @app.get("/turmas/{turma_id}/semana")
 def semana_da_turma(turma_id: int, semana: str | None = None):
     """Grade da semana de UMA turma, pro mesmo bloco 'Sua semana' no estado turma.

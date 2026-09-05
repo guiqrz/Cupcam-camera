@@ -140,7 +140,14 @@ def test_chave_da_camera_NAO_abre_o_banco(cliente, monkeypatch):
 
 @pytest.mark.parametrize(
     "rota",
-    ["/turmas", "/visao-geral", "/admin/visao", "/lembretes", "/ia/conversas"],
+    [
+        "/turmas",
+        "/visao-geral",
+        "/visao-geral/numeros",
+        "/admin/visao",
+        "/lembretes",
+        "/ia/conversas",
+    ],
 )
 def test_chave_da_camera_nao_abre_nenhuma_rota_de_dado(cliente, monkeypatch, rota):
     """Varre rotas de familias diferentes — o limite nao pode valer so' pra uma."""
@@ -3958,3 +3965,166 @@ def test_semana_do_professor_respeita_o_encontro(cliente):
 
     assert plano_da_semana("2026-09-07") == "Ciclo da água"
     assert plano_da_semana("2026-09-14") == ""
+
+
+# ---------------------------------------------------------------------------
+# /visao-geral/numeros — a metade que NAO muda com a semana.
+#
+# POR QUE EXISTE (medido em 05/09/2026 contra o Turso real): /visao-geral faz 4
+# consultas e custa 3,9s, mas 3,0s deles sao numeros HISTORICOS que nao olham
+# semana nenhuma. Trocar de semana nas setas repagava esses 3,0s pra receber
+# exatamente o mesmo numero. Separadas, a grade sozinha custa 1,6s e os numeros
+# ficam cacheados no front.
+# ---------------------------------------------------------------------------
+
+
+def test_numeros_gerais_traz_os_totais_sem_a_semana(cliente):
+    """A rota nova devolve os numeros do topo — e NAO a grade.
+
+    A grade fora daqui e' o ponto da separacao: ela e' o unico pedaco que muda
+    quando o professor clica nas setas, e o unico que precisa vir sem cache.
+    """
+    turma_a = _criar_turma("12A", "sala_A")
+    _criar_turma("8B", "sala_B")
+    _criar_aula(turma_a, dia_semana=1)
+
+    resposta = cliente.get("/visao-geral/numeros", headers=HEADERS)
+
+    assert resposta.status_code == 200
+    dados = resposta.json()
+    assert dados["total_turmas"] == 2
+    assert "semana" not in dados, "a grade nao pode vir junto: ela e' o que muda"
+
+
+def test_numeros_gerais_bate_com_a_visao_geral_inteira(cliente):
+    """Os mesmos numeros nas duas rotas.
+
+    A tela pinta um numero so'; se as duas rotas divergirem, ele muda sozinho
+    conforme o cache de uma expira antes da outra.
+    """
+    turma_id = _criar_turma()
+    _criar_aula(turma_id, dia_semana=1)
+    _criar_sessao(turma_id, "2026-07-10 08:00:00", "2026-07-10 10:00:00")
+
+    inteira = cliente.get("/visao-geral", headers=HEADERS).json()
+    numeros = cliente.get("/visao-geral/numeros", headers=HEADERS).json()
+
+    for campo in (
+        "total_aulas",
+        "total_alunos",
+        "total_turmas",
+        "total_materias",
+        "aulas_por_materia",
+        "horas_em_sala",
+        "sessoes_em_aberto",
+        "lembretes",
+    ):
+        assert numeros[campo] == inteira[campo], "divergiu em {}".format(campo)
+
+
+def test_numeros_gerais_ignora_a_semana_pedida(cliente):
+    """Nenhum numero do topo muda com a semana — e' o que justifica o cache.
+
+    Se algum mudasse, cachear a rota mostraria numero de outra semana.
+    """
+    turma_id = _criar_turma()
+    _criar_aula(turma_id, dia_semana=1)
+    _criar_sessao(turma_id, "2026-07-10 08:00:00", "2026-07-10 10:00:00")
+
+    desta = cliente.get("/visao-geral/numeros", headers=HEADERS).json()
+    de_outra = cliente.get(
+        "/visao-geral/numeros?semana=2020-01-06", headers=HEADERS
+    ).json()
+
+    assert desta == de_outra
+
+
+def test_numeros_gerais_com_banco_vazio(cliente):
+    """Banco sem nada devolve zeros, nunca 404 — a tela existe antes do dado."""
+    dados = cliente.get("/visao-geral/numeros", headers=HEADERS).json()
+
+    assert dados["total_turmas"] == 0
+    assert dados["total_alunos"] == 0
+    assert dados["horas_em_sala"] == 0
+    assert dados["lembretes"] == []
+
+
+def test_numeros_gerais_exige_chave_de_api(cliente):
+    """Total de alunos e' dado de escola: sem chave, nao sai."""
+    assert cliente.get("/visao-geral/numeros").status_code == 401
+
+
+def test_semana_consolidada_traz_a_grade_de_todas_as_turmas(cliente):
+    """A grade sem os numeros do topo — o unico pedaco que muda com as setas.
+
+    Ate' 05/09/2026 so' havia /turmas/{id}/semana (uma turma) e /visao-geral
+    (grade + numeros). A tela "Todas as turmas" precisava da grade consolidada e
+    so' podia obte-la pagando os numeros junto.
+    """
+    turma_a = _criar_turma("12A", "sala_A")
+    turma_b = _criar_turma("8B", "sala_B")
+    _criar_aula(turma_a, dia_semana=1)
+    _criar_aula(turma_b, dia_semana=1, hora_inicio="10:00", hora_fim="11:00")
+
+    resposta = cliente.get("/visao-geral/semana", headers=HEADERS)
+
+    assert resposta.status_code == 200
+    dias = resposta.json()
+    assert len(dias) == 7, "os 7 dias vem sempre, mesmo vazios"
+    assert len(dias[1]["aulas"]) == 2, "as duas turmas na mesma grade"
+
+
+def test_semana_consolidada_bate_com_a_da_visao_geral(cliente):
+    """A mesma grade nas duas rotas.
+
+    A tela desenha uma grade so'; se divergirem, ela muda conforme o dado venha
+    de uma ou de outra.
+    """
+    turma_id = _criar_turma()
+    _criar_aula(turma_id, dia_semana=1)
+
+    da_rota = cliente.get("/visao-geral/semana?semana=2026-09-02", headers=HEADERS).json()
+    da_visao = cliente.get(
+        "/visao-geral?semana=2026-09-02", headers=HEADERS
+    ).json()["semana"]
+
+    assert da_rota == da_visao
+
+
+def test_semana_consolidada_com_banco_vazio(cliente):
+    """Sem turma nenhuma, os 7 dias vem vazios — nunca 404 nem lista curta.
+
+    Dia ausente faria a grade encolher e as colunas desalinharem entre semanas.
+    """
+    dias = cliente.get("/visao-geral/semana", headers=HEADERS).json()
+
+    assert len(dias) == 7
+    assert all(dia["aulas"] == [] for dia in dias)
+
+
+def test_semana_consolidada_exige_chave_de_api(cliente):
+    """A grade traz nome de turma: sem chave, nao sai."""
+    assert cliente.get("/visao-geral/semana").status_code == 401
+
+
+def test_as_duas_rotas_juntas_cobrem_a_visao_geral_inteira(cliente):
+    """Numeros + semana reconstroem exatamente /visao-geral, sem faltar campo.
+
+    E' a promessa que a separacao faz: a tela larga uma requisicao e passa a
+    fazer duas, entao o que ela recebia antes tem que continuar chegando —
+    inteiro e igual. Um campo novo acrescentado so' na rota gorda quebraria a
+    tela em silencio, mostrando "undefined" onde havia numero.
+    """
+    turma_id = _criar_turma()
+    _criar_aula(turma_id, dia_semana=1)
+    _criar_sessao(turma_id, "2026-07-10 08:00:00", "2026-07-10 10:00:00")
+    gestao_lembretes.criar("Levar as provas")
+
+    inteira = cliente.get("/visao-geral?semana=2026-09-02", headers=HEADERS).json()
+    numeros = cliente.get("/visao-geral/numeros", headers=HEADERS).json()
+    semana = cliente.get(
+        "/visao-geral/semana?semana=2026-09-02", headers=HEADERS
+    ).json()
+
+    remontada = {**numeros, "semana": semana}
+    assert remontada == inteira
