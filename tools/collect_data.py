@@ -60,6 +60,31 @@ def _gerar_cabecalho():
     return cabecalho
 
 
+def _encerrar(csv_path, total_gravado, criou_o_arquivo):
+    """Fecha a coleta dizendo alto quando ela nao gravou nada.
+
+    Apaga o CSV so' quando ESTA execucao o criou e nao gravou linha nenhuma: o
+    arquivo nasce com cabecalho assim que a coleta abre, entao um encerramento
+    vazio deixava pra tras um cadaver de 869 bytes indistinguivel de uma coleta
+    de verdade. Um arquivo que ja' existia antes nunca e' apagado — ele carrega
+    as linhas das rodadas anteriores, e o modo append e' justamente pra isso.
+    """
+    if total_gravado > 0:
+        print(f"Coleta encerrada. Total de linhas gravadas: {total_gravado} em {csv_path}")
+        return
+
+    print("\n" + "!" * 70)
+    print("ATENCAO: a coleta terminou SEM GRAVAR NENHUMA LINHA.")
+    print("Causas comuns: nao apertar 1 ou 2 pra escolher o rotulo, ou o")
+    print("MediaPipe nao ler pose nenhuma nos recortes do YOLO.")
+    if criou_o_arquivo:
+        csv_path.unlink(missing_ok=True)
+        print(f"O arquivo vazio foi apagado: {csv_path}")
+    else:
+        print(f"O arquivo anterior foi preservado: {csv_path}")
+    print("!" * 70)
+
+
 def main():
     csv_path = _obter_csv_path()
 
@@ -69,6 +94,7 @@ def main():
     rotulo_ativo = None
     total_gravado = 0
     frames_com_rotulo = 0
+    criou_o_arquivo = False
 
     try:
         camera = Camera()
@@ -76,6 +102,7 @@ def main():
         extrator = ExtractorLandmarks()
 
         arquivo_existe = csv_path.exists()
+        criou_o_arquivo = not arquivo_existe
         arquivo_csv = open(csv_path, mode="a", newline="")
         escritor = csv.writer(arquivo_csv)
         if not arquivo_existe:
@@ -137,10 +164,23 @@ def main():
                 f"| Pessoas: {com_pose}/{len(boxes)} com pose"
             )
             cv2.putText(frame, texto, (10, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 255), 2)
-            if rotulo_ativo and boxes and com_pose == 0:
+
+            # Dois motivos DIFERENTES pra nada ser gravado, e o segundo era
+            # invisivel ate' 04/09/2026: sem apertar 1 ou 2 o rotulo fica None, o
+            # aviso antigo (preso a `rotulo_ativo`) nunca disparava, e a tela so'
+            # mostrava "Rotulo: - | Gravados: 0" — facil de nao notar enquanto se
+            # posiciona gente na sala. Duas das cinco gravacoes de 02/09/2026 se
+            # perderam assim, e a falha so' apareceu na hora de treinar.
+            if boxes and rotulo_ativo and com_pose == 0:
+                aviso = "NADA SENDO GRAVADO - nenhuma pose lida"
+            elif boxes and not rotulo_ativo:
+                aviso = "NADA SENDO GRAVADO - aperte 1 ou 2 pra escolher o rotulo"
+            else:
+                aviso = None
+            if aviso is not None:
                 cv2.putText(
                     frame,
-                    "NADA SENDO GRAVADO - nenhuma pose lida",
+                    aviso,
                     (10, 60),
                     cv2.FONT_HERSHEY_SIMPLEX,
                     0.7,
@@ -165,7 +205,7 @@ def main():
         if extrator is not None:
             extrator.liberar()
         cv2.destroyAllWindows()
-        print(f"Coleta encerrada. Total de linhas gravadas: {total_gravado} em {csv_path}")
+        _encerrar(csv_path, total_gravado, criou_o_arquivo)
 
 
 if __name__ == "__main__":
