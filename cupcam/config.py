@@ -151,6 +151,38 @@ MQTT_PORT = 1883
 MQTT_QOS = 1  # "at least once" — duplicata de metrica e inofensiva, perda nao
 MODELO_HOLISTIC_PATH = str(RAIZ_PROJETO / "models" / "holistic_landmarker.task")
 MODELO_YOLO_PATH = str(RAIZ_PROJETO / "models" / "yolov8n.pt")
+
+
+def _detectar_device_yolo():
+    """Escolhe onde o YOLO roda: GPU quando ela existe DE VERDADE, senao CPU.
+
+    O YOLO passa por ultralytics/PyTorch, nao pelo onnxruntime — entao quem
+    manda aqui e' `torch.cuda`, e instalar `onnxruntime-gpu` nao mudaria nada
+    (diagnosticado em 18/08/2026).
+
+    A deteccao e' automatica de proposito: a mesma base roda no notebook com
+    RTX 3050 e no servidor da nuvem sem GPU nenhuma, e o segundo caso nao pode
+    quebrar. `YOLO_DEVICE` no ambiente vence a deteccao, pra forcar CPU quando
+    for preciso comparar medicao ou contornar driver problematico.
+
+    Importa torch aqui dentro, e nao no topo: `config` e' importado por TODO
+    ponto de entrada, inclusive a API na nuvem, e o torch custa segundos pra
+    subir. Quem nao usa visao nao paga esse preco.
+    """
+    escolha_manual = os.environ.get("YOLO_DEVICE", "").strip()
+    if escolha_manual:
+        return escolha_manual
+    try:
+        import torch
+
+        return "cuda:0" if torch.cuda.is_available() else "cpu"
+    except Exception:
+        # torch ausente ou quebrado nao pode derrubar o config inteiro: sem ele
+        # o YOLO tambem nao sobe, e o erro certo aparece la, com contexto.
+        return "cpu"
+
+
+YOLO_DEVICE = _detectar_device_yolo()
 MODELO_CLASSIFICADOR_PATH = str(RAIZ_PROJETO / "models" / "body_language_pose.pkl")
 # Calibrado em 19/08/2026, quando o classificador passou de 3 para 2 classes.
 # Com 2 classes a maior probabilidade e' sempre >= 0.5, entao o valor antigo (0.5)
