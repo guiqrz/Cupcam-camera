@@ -34,7 +34,8 @@ para a feature E (material do aluno).
 import logging
 
 from cupcam.ia.ferramentas import (
-    agenda, aluno, consulta, historico, material, planejamento, turma,
+    agenda, aluno, consulta, historico, material, material_adaptado,
+    planejamento, turma,
 )
 from cupcam.ia.ferramentas.material import (
     QUANTIDADE_MAXIMA as QUANTIDADE_MAXIMA_DO_MATERIAL,
@@ -60,6 +61,7 @@ EXECUTORES = {
     "gerenciar_plano": planejamento._gerenciar_plano,
     "gerenciar_lembretes": planejamento._gerenciar_lembretes,
     "consultar_historico": historico._consultar_historico,
+    "gerar_material_adaptado": material_adaptado._gerar_material_adaptado,
 }
 
 # Descricao do parametro `sala`, identica nas 6 ferramentas que resolvem turma
@@ -897,6 +899,50 @@ def declaracoes():
                     },
                 },
                 "required": ["tipo", "turma"],
+            },
+        },
+        {
+            "name": "gerar_material_adaptado",
+            "description": (
+                "Material de estudo das últimas aulas, adaptado ao apoio de UM "
+                "aluno específico. Use quando o professor pedir material para "
+                "um aluno com ficha de apoio ('faz um resumo adaptado pro "
+                "aluno tal', 'material pro RA 123 que tem laudo').\n"
+                "UM ALUNO POR VEZ. Nunca gere para vários, nem para 'todos da "
+                "turma que têm ficha' — isso seria exportação em massa de dado "
+                "de saúde. Se pedirem em lote, recuse e explique.\n"
+                "A ferramenta devolve o conteúdo das aulas e a ficha; QUEM "
+                "ESCREVE É VOCÊ, na conversa.\n"
+                "REGRA ABSOLUTA: o texto que você escrever NUNCA pode "
+                "mencionar o diagnóstico, a sigla, nem paráfrase que permita "
+                "identificá-lo — o material vai para o ALUNO ler, e ele não "
+                "pode descobrir o próprio laudo assim, nem um colega deduzi-lo "
+                "se o papel circular. Use a ficha só para decidir o FORMATO "
+                "(texto mais curto, passo a passo, exemplo concreto). Não "
+                "escreva o nome nem o RA no corpo do material.\n"
+                "Nunca junte isso com presença, engajamento ou comportamento."
+            ),
+            "parameters_json_schema": {
+                "type": "object",
+                "properties": {
+                    "ra": {
+                        "type": "string",
+                        "description": (
+                            "RA do aluno, exatamente como o professor informou. "
+                            "Nunca inventado, nunca deduzido do nome — use "
+                            "buscar_aluno se ele deu só o nome."
+                        ),
+                    },
+                    "quantidade": {
+                        "type": "integer",
+                        "description": (
+                            "Quantas aulas para trás entram no material. "
+                            "Padrão 3. Conta aulas que ACONTECERAM, não aulas "
+                            "com conteúdo registrado."
+                        ),
+                    },
+                },
+                "required": ["ra"],
             },
         },
     ]

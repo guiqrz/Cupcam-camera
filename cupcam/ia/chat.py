@@ -149,7 +149,10 @@ def _enviar_com_ferramentas(prompt, modelo, chave, arquivos=None, executar=None)
 
         chamadas = resposta.function_calls
         if not chamadas:
-            return resposta.text, acoes
+            texto, acoes = _garantir_que_o_laudo_nao_vazou(
+                resposta.text, acoes, cliente, modelo, conversa, configuracao
+            )
+            return texto, acoes
 
         # A fala do modelo (com os pedidos de ferramenta) precisa entrar no
         # historico antes das respostas, senao a proxima requisicao fica com
@@ -182,6 +185,76 @@ def _enviar_com_ferramentas(prompt, modelo, chave, arquivos=None, executar=None)
     raise ErroDeChat(
         "o assistente não concluiu a ação depois de várias tentativas. "
         "Verifique na tela de Administração o que foi cadastrado."
+    )
+
+
+def _garantir_que_o_laudo_nao_vazou(
+    texto, acoes, cliente, modelo, conversa, configuracao
+):
+    """Recusa o texto que cita o diagnostico, em vez de edita-lo.
+
+    So' roda quando `gerar_material_adaptado` foi usada nesta conversa — o
+    custo e' zero nas outras, e procurar "tea" em qualquer resposta daria falso
+    positivo em portugues.
+
+    POR QUE RECUSAR E NAO EDITAR (decisao do dono, 05/09/2026): trocar a
+    palavra por "[removido]" deixa o contexto entregando o que foi tirado, e o
+    aluno le a frase em volta. Uma retentativa com instrucao reforcada; se ela
+    tambem falhar, o professor e' avisado e nenhum material sai.
+    """
+    usou_ficha = any(
+        acao.get("ferramenta") == "gerar_material_adaptado"
+        and acao.get("resultado", {}).get("ok")
+        for acao in acoes
+    )
+    if not usou_ficha:
+        return texto, acoes
+
+    from cupcam.ia.ferramentas.material_adaptado import contem_diagnostico
+
+    vazados = contem_diagnostico(texto)
+    if not vazados:
+        return texto, acoes
+
+    # So' aqui o SDK e' necessario — import tardio pelo mesmo motivo do resto do
+    # modulo: os testes rodam sem `google-genai` instalado.
+    from google.genai import types
+
+    logger.warning(
+        "[ia] material adaptado citou o diagnostico (%s) — pedindo de novo",
+        ", ".join(vazados),
+    )
+    conversa.append(
+        types.Content(
+            role="user",
+            parts=[
+                types.Part(
+                    text=(
+                        "PARE. Seu texto mencionou o diagnóstico do aluno, o "
+                        "que não pode acontecer de jeito nenhum: ele vai ler "
+                        "este material. Reescreva o material INTEIRO sem citar "
+                        "o laudo, a sigla, nem qualquer paráfrase que permita "
+                        "identificá-lo. Use a ficha apenas para escolher o "
+                        "formato do texto."
+                    )
+                )
+            ],
+        )
+    )
+    segunda = _criar_resposta_do_gemini(cliente, modelo, conversa, configuracao)
+    if not contem_diagnostico(segunda.text):
+        return segunda.text, acoes
+
+    logger.error(
+        "[ia] material adaptado citou o diagnostico duas vezes — recusado"
+    )
+    # Nada do texto sai. Devolver "parte do material" seria devolver justamente
+    # a parte que o modelo escolheu escrever citando o laudo.
+    return (
+        "Não consegui gerar este material sem mencionar o laudo do aluno, e "
+        "por isso não vou entregá-lo — ele seria lido pelo próprio aluno. "
+        "Tente pedir de novo, ou peça o material sem adaptação.",
+        acoes,
     )
 
 

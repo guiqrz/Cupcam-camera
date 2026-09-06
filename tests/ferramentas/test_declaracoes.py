@@ -40,6 +40,11 @@ def test_a_lista_de_ferramentas_e_fechada():
     era usada pelas telas, e o professor podia marcar prova, escrever plano e
     anotar lembrete clicando, mas nao pedindo na conversa.
 
+    gerar_material_adaptado entrou por ultimo, e e' a de maior risco: leva a
+    ficha de apoio (dado de saude) ao modelo, atravessando a trava 3 do
+    fichas.py com autorizacao explicita do dono em 05/09/2026 e sete travas
+    substitutas — ver tests/ferramentas/test_material_adaptado.py.
+
     consultar_historico entrou junto: presenca e numeros coletivos da aula.
     O CONTEUDO dado continua em buscar_conteudo_das_aulas, que tem travas
     proprias (feature E, material do aluno).
@@ -53,7 +58,7 @@ def test_a_lista_de_ferramentas_e_fechada():
         "buscar_conteudo_das_aulas",
         "cadastrar_alunos", "editar_aluno", "criar_turma", "adicionar_aulas",
         "gerenciar_agenda", "gerenciar_plano", "gerenciar_lembretes",
-        "consultar_historico",
+        "consultar_historico", "gerar_material_adaptado",
     }
 
 
