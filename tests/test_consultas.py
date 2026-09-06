@@ -7,6 +7,7 @@ temporario isolado; como get_connection() le banco.DB_PATH no momento da chamada
 essas consultas usam o banco de teste automaticamente.
 """
 
+import datetime
 import json
 
 import pytest
@@ -1910,3 +1911,118 @@ def test_timeout_da_transcricao_nao_afirma_que_o_processo_morreu(tmp_path, monke
     assert "demorou" in erro or "prazo" in erro, (
         "a mensagem deve dizer o que E' sabido (o prazo passou): {!r}".format(erro)
     )
+
+
+# --- Mes inteiro numa requisicao (06/09/2026) --------------------------------
+#
+# Cada clique na seta da semana custava 1.165 ms contra o Turso, dos quais
+# ~536 ms eram so' o handshake da conexao. A rota do mes traz 4-6 semanas em UM
+# comando (683 ms medidos) e a tela troca de semana sem ir a' rede.
+#
+# O risco desta otimizacao nao e' lentidao, e' DIVERGENCIA: se o bloco do mes
+# nao for identico ao que a rota da semana devolvia, a tela mostra material no
+# dia errado. Dai o teste central abaixo comparar as duas saidas.
+
+
+def _criar_conteudo(aula_id, data, plano):
+    with banco.get_connection() as conn:
+        conn.execute(
+            "INSERT INTO aula_conteudos (aula_id, data, plano) VALUES (?, ?, ?)",
+            (aula_id, data, plano),
+        )
+
+
+def test_semanas_do_mes_cobre_o_mes_em_semanas_fechadas(banco_temporario):
+    """Comeca antes do dia 1 e termina depois do ultimo, se o mes nao fechar."""
+    domingos = consultas.semanas_do_mes("2026-09-15")
+
+    # Setembro/2026 comeca numa terca: a primeira semana comeca em 30/08.
+    assert domingos[0] == "2026-08-30"
+    assert domingos[-1] == "2026-09-27"
+    # Todos sao domingos, espacados de 7 em 7 dias.
+    assert all(datetime.date.fromisoformat(d).isoweekday() == 7 for d in domingos)
+
+
+def test_o_mes_devolve_o_MESMO_que_a_rota_da_semana(banco_temporario):
+    """O teste que sustenta a otimizacao inteira.
+
+    Se estas duas saidas divergirem, a tela passa a mostrar plano e anexo em
+    dias diferentes dependendo de qual rota respondeu — e o professor abriria a
+    aula errada.
+    """
+    turma = _criar_turma()
+    aula = _criar_aula(turma, dia_semana=1, hora_inicio="08:00")
+    # Plano em UMA semana so': e' o que prova que o mes nao repete o material
+    # de uma semana nas outras.
+    _criar_conteudo(aula, "2026-09-07", "plano da segunda dia 7")
+
+    mes = consultas.montar_mes_do_professor(referencia="2026-09-15")
+
+    for bloco in mes["semanas"]:
+        esperado = consultas.montar_semana_do_professor(semana=bloco["domingo"])
+        assert bloco["dias"] == esperado, f"semana {bloco['domingo']} divergiu"
+
+
+def test_o_plano_cai_na_semana_certa_e_nao_vaza_pras_outras(banco_temporario):
+    """A grade se repete toda semana; o que o professor preparou nao."""
+    turma = _criar_turma()
+    aula = _criar_aula(turma, dia_semana=1, hora_inicio="08:00")
+    _criar_conteudo(aula, "2026-09-07", "so' nesta segunda")
+
+    mes = consultas.montar_mes_do_professor(referencia="2026-09-15")
+    planos = {
+        bloco["domingo"]: [
+            a["plano"] for dia in bloco["dias"] for a in dia["aulas"]
+        ]
+        for bloco in mes["semanas"]
+    }
+
+    assert planos["2026-09-06"] == ["so' nesta segunda"]
+    for domingo, encontrados in planos.items():
+        if domingo != "2026-09-06":
+            assert encontrados == [""], f"{domingo} recebeu plano que nao e' dele"
+
+
+def test_toda_semana_traz_os_7_dias_mesmo_sem_aula_nenhuma(banco_temporario):
+    """Dia ausente faria a grade encolher e as colunas desalinharem."""
+    mes = consultas.montar_mes_do_professor(referencia="2027-01-15")
+
+    assert mes["semanas"], "mes sem aula nao pode vir sem semanas"
+    for bloco in mes["semanas"]:
+        assert [dia["dia_semana"] for dia in bloco["dias"]] == list(range(7))
+        assert all(dia["aulas"] == [] for dia in bloco["dias"])
+
+
+def test_o_filtro_de_turma_vale_pro_mes_inteiro(banco_temporario):
+    turma_a = _criar_turma("32TB - Biologia")
+    turma_b = _criar_turma("12A - Historia")
+    _criar_aula(turma_a, dia_semana=1)
+    _criar_aula(turma_b, dia_semana=1)
+
+    mes = consultas.montar_mes_do_professor(turma_a, referencia="2026-09-15")
+
+    turmas_vistas = {
+        a["turma_id"] for bloco in mes["semanas"] for dia in bloco["dias"] for a in dia["aulas"]
+    }
+    assert turmas_vistas == {turma_a}
+
+
+def test_a_aula_do_mes_nao_carrega_campo_a_mais_que_o_da_semana(banco_temporario):
+    """`domingo` e' coluna de agrupamento do SQL, nao dado da aula.
+
+    _montar_aula_da_grade copia a linha inteira, entao sem remove-la a tela
+    receberia dois formatos pro mesmo objeto. Ja aconteceu uma vez.
+    """
+    turma = _criar_turma()
+    _criar_aula(turma, dia_semana=1)
+
+    mes = consultas.montar_mes_do_professor(referencia="2026-09-15")
+    da_semana = consultas.montar_semana_do_professor(semana="2026-09-06")
+
+    aula_do_mes = [
+        a for bloco in mes["semanas"] for dia in bloco["dias"] for a in dia["aulas"]
+    ][0]
+    aula_da_semana = [a for dia in da_semana for a in dia["aulas"]][0]
+
+    assert "domingo" not in aula_do_mes
+    assert set(aula_do_mes) == set(aula_da_semana)

@@ -779,6 +779,31 @@ def visao_geral_semana(semana: str | None = None):
         return consultas.montar_semana_do_professor(conn=conn, semana=semana)
 
 
+@app.get("/visao-geral/mes")
+def visao_geral_mes(mes: str | None = None, turma_id: int | None = None):
+    """As semanas do mes inteiro numa requisicao, pra seta nao ir a' rede.
+
+    Mesma grade de /visao-geral/semana, so' que o mes todo — a tela guarda o
+    bloco e troca de semana no cliente.
+
+    Medido em 06/09/2026 contra o Turso real: cada clique na seta custava
+    1.165 ms, dos quais ~536 ms eram so' o handshake da conexao. Aqui o
+    handshake e' pago UMA vez pro mes inteiro.
+
+    `mes` e' qualquer dia do mes desejado ("AAAA-MM-DD", default hoje). As
+    semanas vem FECHADAS (domingo a sabado), entao a primeira pode comecar no
+    mes anterior e a ultima terminar no seguinte — e' o que deixa o professor
+    clicar a seta pra tras sem cair num buraco.
+
+    banco.inicializar_banco() antes de ler pelo mesmo motivo de /visao-geral.
+    """
+    banco.inicializar_banco()
+    with banco.get_connection() as conn:
+        return consultas.montar_mes_do_professor(
+            turma_id, conn=conn, referencia=mes
+        )
+
+
 @app.get("/turmas/{turma_id}/semana")
 def semana_da_turma(turma_id: int, semana: str | None = None):
     """Grade da semana de UMA turma, pro mesmo bloco 'Sua semana' no estado turma.

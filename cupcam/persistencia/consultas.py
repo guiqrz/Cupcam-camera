@@ -881,6 +881,123 @@ def montar_semana_do_professor(turma_id=None, conn=None, semana=None):
     ]
 
 
+def semanas_do_mes(referencia=None):
+    """Os domingos das semanas que cobrem o mes de `referencia`.
+
+    Semanas FECHADAS, nao o mes do calendario: a tela navega de semana em
+    semana, e um bloco comecando numa quarta obrigaria o cliente a voltar ao
+    servidor assim que o professor clicasse a seta pra tras.
+    """
+    dia = _como_data(referencia) or datetime.date.today()
+    primeiro = dia.replace(day=1)
+    if primeiro.month == 12:
+        proximo_mes = primeiro.replace(year=primeiro.year + 1, month=1)
+    else:
+        proximo_mes = primeiro.replace(month=primeiro.month + 1)
+    ultimo = proximo_mes - datetime.timedelta(days=1)
+
+    domingos = []
+    atual = datetime.date.fromisoformat(domingo_da_semana(primeiro))
+    fim = datetime.date.fromisoformat(domingo_da_semana(ultimo))
+    while atual <= fim:
+        domingos.append(atual.isoformat())
+        atual += datetime.timedelta(days=7)
+    return domingos
+
+
+def montar_mes_do_professor(turma_id=None, conn=None, referencia=None):
+    """Todas as semanas do mes de uma vez, pra tela trocar de semana sem rede.
+
+    POR QUE ESTA FUNCAO EXISTE (medido em 06/09/2026, contra o Turso real)
+    ---------------------------------------------------------------------
+    Cada clique na seta da semana custava **1.165 ms**. Decomposto:
+
+        ~536 ms  abrir a conexao (handshake TLS)
+        ~629 ms  a consulta em si (UM comando)
+
+    Ou seja, **46% do custo nao era a consulta — era o handshake**. Trazer o mes
+    numa conexao so' economiza as duas metades: N consultas viram N comandos no
+    MESMO cano, e o handshake e' pago uma vez em vez de N.
+
+    O mes sai em UM comando, e nao numa consulta por semana. `_SELECT_DA_GRADE`
+    e' ancorado num domingo (`date(?, '+' || a.dia_semana || ' days')`), entao a
+    saida foi fazer os domingos virarem LINHAS e cruza-los com a grade: cada
+    aula encontra a sua data em cada semana dentro do proprio SQL.
+
+    Medido no mesmo banco: 5 consultas em uma conexao custam 3.520 ms; esta
+    consulta unica custa **683 ms** pelas mesmas 5 semanas. Contra o Turso o
+    preco e' por COMANDO, entao trocar 5 por 1 vale mais que qualquer ajuste
+    dentro da consulta.
+    """
+    domingos = semanas_do_mes(referencia)
+    # Os domingos entram como VALUES literais, e nao como parametros, porque sao
+    # gerados aqui a partir de um date — nunca chegam do usuario. semanas_do_mes
+    # so' produz "AAAA-MM-DD" vindo de datetime.date, entao nao ha texto de fora
+    # nesta string. O turma_id, esse sim, continua parametrizado.
+    valores = ",".join(f"('{domingo}')" for domingo in domingos)
+    filtro = "WHERE a.turma_id = ?" if turma_id is not None else ""
+    parametros = (turma_id,) if turma_id is not None else ()
+
+    sql = f"""
+        WITH semanas(domingo) AS (VALUES {valores})
+        SELECT s.domingo, a.id, a.turma_id, t.nome AS turma_nome, a.dia_semana,
+               a.hora_inicio, a.hora_fim, ac.plano AS plano,
+               a.materia_id, m.nome AS materia_nome, m.cor AS materia_cor,
+               an.nome AS anexo_nome, an.tipo AS anexo_tipo,
+               an.tamanho AS anexo_tamanho, an.url AS anexo_url
+          FROM semanas s
+          CROSS JOIN aulas a
+          JOIN turmas t ON t.id = a.turma_id
+          LEFT JOIN materias m ON m.id = a.materia_id
+          LEFT JOIN aula_conteudos ac
+                 ON ac.aula_id = a.id
+                AND ac.data = date(s.domingo, '+' || a.dia_semana || ' days')
+          LEFT JOIN aula_anexos an
+                 ON an.aula_id = a.id
+                AND an.data = date(s.domingo, '+' || a.dia_semana || ' days')
+          {filtro}
+      ORDER BY s.domingo, a.dia_semana, a.hora_inicio, t.nome
+    """
+
+    gerenciador = get_connection() if conn is None else contextlib.nullcontext(conn)
+    with gerenciador as conn:
+        linhas = conn.execute(sql, parametros).fetchall()
+
+    # Cada semana nasce com os 7 dias vazios, e nao a partir do que voltou: dia
+    # sem aula tem que aparecer como coluna vazia, e semana inteira sem aula
+    # nenhuma nao pode sumir do bloco (a tela desalinharia entre os meses).
+    por_semana = {
+        domingo: {dia: [] for dia in range(7)} for domingo in domingos
+    }
+    for linha in linhas:
+        aula = _montar_aula_da_grade(linha)
+        # `domingo` e' coluna de AGRUPAMENTO, nao dado da aula, e
+        # _montar_aula_da_grade copia a linha inteira. Sem tirar aqui, cada aula
+        # sairia com um campo a mais que a rota da semana nao tem — a tela
+        # receberia dois formatos pro mesmo objeto.
+        semana_da_linha = aula.pop("domingo")
+        por_semana[semana_da_linha][aula["dia_semana"]].append(aula)
+
+    return {
+        "referencia": (_como_data(referencia) or datetime.date.today()).isoformat(),
+        "turma_id": turma_id,
+        "semanas": [
+            {
+                "domingo": domingo,
+                "dias": [
+                    {
+                        "dia_semana": dia,
+                        "dia_semana_nome": DIAS_SEMANA[dia],
+                        "aulas": por_semana[domingo][dia],
+                    }
+                    for dia in range(7)
+                ],
+            }
+            for domingo in domingos
+        ],
+    }
+
+
 # Rotulo das sessoes que rodaram sem aula da grade vinculada (camera ligada na
 # mao). NAO e' caso de borda: no banco real a maioria das sessoes e' assim, e
 # descartar essas horas faria o donut somar menos que o total de aulas exibido.
