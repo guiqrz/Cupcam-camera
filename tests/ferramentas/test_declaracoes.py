@@ -40,6 +40,10 @@ def test_a_lista_de_ferramentas_e_fechada():
     era usada pelas telas, e o professor podia marcar prova, escrever plano e
     anotar lembrete clicando, mas nao pedindo na conversa.
 
+    consultar_historico entrou junto: presenca e numeros coletivos da aula.
+    O CONTEUDO dado continua em buscar_conteudo_das_aulas, que tem travas
+    proprias (feature E, material do aluno).
+
     Cada uma e' UMA ferramenta com parametro `acao`, e nao tres ou quatro
     separadas — cada declaracao custa ~367 tokens, e o modelo escolhe pior entre
     muitas ferramentas quase iguais do que entre uma com acoes nomeadas.
@@ -49,6 +53,7 @@ def test_a_lista_de_ferramentas_e_fechada():
         "buscar_conteudo_das_aulas",
         "cadastrar_alunos", "editar_aluno", "criar_turma", "adicionar_aulas",
         "gerenciar_agenda", "gerenciar_plano", "gerenciar_lembretes",
+        "consultar_historico",
     }
 
 

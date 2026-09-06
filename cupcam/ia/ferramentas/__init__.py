@@ -34,7 +34,7 @@ para a feature E (material do aluno).
 import logging
 
 from cupcam.ia.ferramentas import (
-    agenda, aluno, consulta, material, planejamento, turma,
+    agenda, aluno, consulta, historico, material, planejamento, turma,
 )
 from cupcam.ia.ferramentas.material import (
     QUANTIDADE_MAXIMA as QUANTIDADE_MAXIMA_DO_MATERIAL,
@@ -59,6 +59,7 @@ EXECUTORES = {
     "gerenciar_agenda": agenda._gerenciar_agenda,
     "gerenciar_plano": planejamento._gerenciar_plano,
     "gerenciar_lembretes": planejamento._gerenciar_lembretes,
+    "consultar_historico": historico._consultar_historico,
 }
 
 # Descricao do parametro `sala`, identica nas 6 ferramentas que resolvem turma
@@ -847,6 +848,55 @@ def declaracoes():
                     },
                 },
                 "required": ["acao"],
+            },
+        },
+        {
+            "name": "consultar_historico",
+            "description": (
+                "O passado das aulas de uma turma: frequência ou números da "
+                "aula. Use para 'quantos faltaram nas últimas aulas?', 'como "
+                "foi o engajamento dessa turma?', 'quem tem faltado muito?'.\n"
+                "Para o CONTEÚDO dado (matéria, tópicos), use "
+                "buscar_conteudo_das_aulas — esta ferramenta não traz isso.\n"
+                "REGRA QUE NÃO SE NEGOCIA: engajamento e comportamento são "
+                "COLETIVOS e anônimos. Não existe atenção por aluno neste "
+                "sistema. Nunca atribua comportamento a uma pessoa, e nunca "
+                "cruze a frequência com os números da turma — dizer que a aula "
+                "rendeu menos porque fulano faltou é exatamente o que estes "
+                "dados não permitem. Presença é individual e serve de apoio ao "
+                "professor, nunca para ranquear ou pressionar aluno."
+            ),
+            "parameters_json_schema": {
+                "type": "object",
+                "properties": {
+                    "tipo": {
+                        "type": "string",
+                        "enum": ["presenca", "insight"],
+                        "description": (
+                            "'presenca' traz quantos vieram e quem faltou, por "
+                            "aula. 'insight' traz os números coletivos da "
+                            "turma (engajamento, quedas de atenção), sem "
+                            "nenhum aluno."
+                        ),
+                    },
+                    "turma": {
+                        "type": "string",
+                        "description": (
+                            "Nome da turma, como está cadastrada. Use "
+                            "listar_turmas se não tiver certeza. Nunca "
+                            "inventado."
+                        ),
+                    },
+                    "sala": {"type": "string", "description": _DESCRICAO_DA_SALA},
+                    "quantidade": {
+                        "type": "integer",
+                        "description": (
+                            "Quantas aulas para trás. Padrão 5, máximo 20 — "
+                            "pedir tudo enche a conversa e não responde melhor."
+                        ),
+                    },
+                },
+                "required": ["tipo", "turma"],
             },
         },
     ]
