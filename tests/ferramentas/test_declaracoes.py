@@ -35,17 +35,20 @@ def test_a_lista_de_ferramentas_e_fechada():
     buscar_conteudo_das_aulas entrou em 06/08/2026: leitura pura do material
     das ultimas aulas, pro Cup AI gerar conteudo do aluno sem inventar.
 
-    gerenciar_agenda entrou em 06/09/2026 (fatia 1 do agente): a camada de
-    negocio e as 25 rotas de agenda ja existiam, e o professor podia marcar uma
-    prova pela tela mas nao pedindo na conversa. E' UMA ferramenta com parametro
-    `acao`, e nao quatro — cada declaracao custa ~367 tokens, e o modelo escolhe
-    pior entre muitas ferramentas quase iguais.
+    gerenciar_agenda, gerenciar_plano e gerenciar_lembretes entraram em
+    06/09/2026 (fatia 1 do agente): a camada de negocio das tres ja existia e
+    era usada pelas telas, e o professor podia marcar prova, escrever plano e
+    anotar lembrete clicando, mas nao pedindo na conversa.
+
+    Cada uma e' UMA ferramenta com parametro `acao`, e nao tres ou quatro
+    separadas — cada declaracao custa ~367 tokens, e o modelo escolhe pior entre
+    muitas ferramentas quase iguais do que entre uma com acoes nomeadas.
     """
     assert {d["name"] for d in ferramentas.declaracoes()} == {
         "listar_turmas", "listar_alunos", "buscar_aluno", "ver_grade",
         "buscar_conteudo_das_aulas",
         "cadastrar_alunos", "editar_aluno", "criar_turma", "adicionar_aulas",
-        "gerenciar_agenda",
+        "gerenciar_agenda", "gerenciar_plano", "gerenciar_lembretes",
     }
 
 

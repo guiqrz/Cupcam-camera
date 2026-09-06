@@ -33,7 +33,9 @@ para a feature E (material do aluno).
 
 import logging
 
-from cupcam.ia.ferramentas import agenda, aluno, consulta, material, turma
+from cupcam.ia.ferramentas import (
+    agenda, aluno, consulta, material, planejamento, turma,
+)
 from cupcam.ia.ferramentas.material import (
     QUANTIDADE_MAXIMA as QUANTIDADE_MAXIMA_DO_MATERIAL,
     QUANTIDADE_PADRAO as QUANTIDADE_PADRAO_DO_MATERIAL,
@@ -55,6 +57,8 @@ EXECUTORES = {
     "criar_turma": turma._criar_turma,
     "adicionar_aulas": turma._adicionar_aulas,
     "gerenciar_agenda": agenda._gerenciar_agenda,
+    "gerenciar_plano": planejamento._gerenciar_plano,
+    "gerenciar_lembretes": planejamento._gerenciar_lembretes,
 }
 
 # Descricao do parametro `sala`, identica nas 6 ferramentas que resolvem turma
@@ -92,9 +96,11 @@ FERRAMENTAS_QUE_ESCREVEM = {
     "editar_aluno",
     "criar_turma",
     "adicionar_aulas",
-    # Escreve nas acoes criar/editar/apagar; a acao "listar" so le. A
-    # ferramenta entra na lista pelo que ela PODE fazer.
+    # Escrevem em algumas acoes e so leem em outras. Entram na lista pelo
+    # que PODEM fazer.
     "gerenciar_agenda",
+    "gerenciar_plano",
+    "gerenciar_lembretes",
 }
 
 # Quem NAO pode gravar sem o professor confirmar antes.
@@ -119,11 +125,17 @@ ACOES_QUE_EXIGEM_CONFIRMACAO = {
     "adicionar_aulas",
 }
 
-# gerenciar_agenda fica FORA da lista acima de proposito, e a confirmacao
-# dela e' decidida por ACAO, dentro da propria ferramenta: "apagar" e
-# "editar" pedem, "criar" e "listar" nao. A trava do executor e' por
-# ferramenta e nao sabe distinguir a acao — poe-la aqui exigiria confirmar
-# ate' pra LISTAR, que e' atrito sem protecao nenhuma.
+# As tres ferramentas com parametro `acao` ficam FORA da lista acima de
+# proposito: nelas a confirmacao e' decidida por ACAO, dentro da propria
+# ferramenta, seguindo o mesmo criterio de "so' o que nao tem volta".
+#
+#   gerenciar_agenda      apagar e editar pedem; criar e listar, nao
+#   gerenciar_plano       escrever pede (sobrescreve); ver, nao
+#   gerenciar_lembretes   apagar pede; criar, concluir e listar, nao
+#
+# A trava do executor e' por FERRAMENTA e nao sabe distinguir a acao — inclui-las
+# aqui exigiria confirmar ate' pra LISTAR, que e' atrito sem protecao nenhuma e
+# ensina o professor a confirmar no automatico.
 
 
 def _gravou_sem_confirmacao(nome, argumentos, resultado):
@@ -704,6 +716,133 @@ def declaracoes():
                             "true apenas depois que o professor confirmou "
                             "nesta conversa. Necessário para 'apagar' e "
                             "'editar'."
+                        ),
+                    },
+                },
+                "required": ["acao"],
+            },
+        },
+        {
+            "name": "gerenciar_plano",
+            "description": (
+                "O plano de UM ENCONTRO de uma aula: o que o professor vai "
+                "dar naquele dia. Use para ler ('o que eu planejei pra "
+                "terça?') e para escrever ('anota que na terça eu vou dar "
+                "fotossíntese').\n"
+                "A grade se repete toda semana, mas o plano NÃO: ele pertence "
+                "a uma aula E a uma data. Sem data, cai na próxima ocorrência "
+                "daquela aula — se o professor falar de um dia específico, "
+                "passe a data.\n"
+                "Escrever SOBRESCREVE o que estava lá, sem como recuperar. "
+                "Chame primeiro sem confirmado, mostre o campo 'resumo' ao "
+                "professor literalmente e só então chame com confirmado=true."
+            ),
+            "parameters_json_schema": {
+                "type": "object",
+                "properties": {
+                    "acao": {
+                        "type": "string",
+                        "enum": ["ver", "escrever"],
+                        "description": "'ver' não altera nada.",
+                    },
+                    "aula_id": {
+                        "type": "integer",
+                        "description": (
+                            "Qual aula da grade. Descubra com ver_grade — "
+                            "nunca adivinhe o número."
+                        ),
+                    },
+                    "data": {
+                        "type": "string",
+                        "description": (
+                            "Dia do encontro, AAAA-MM-DD. Converta o que o "
+                            "professor disser usando a data de hoje, que está "
+                            "no início desta conversa. Omitir cai na próxima "
+                            "ocorrência da aula."
+                        ),
+                    },
+                    "plano": {
+                        "type": "string",
+                        "description": (
+                            "O texto do plano, só em 'escrever'. Escreva o "
+                            "que o professor ditou, sem completar com "
+                            "conteúdo que ele não falou."
+                        ),
+                    },
+                    "confirmado": {
+                        "type": "boolean",
+                        "description": (
+                            "true apenas depois que o professor confirmou "
+                            "nesta conversa. Necessário para 'escrever'."
+                        ),
+                    },
+                },
+                "required": ["acao", "aula_id"],
+            },
+        },
+        {
+            "name": "gerenciar_lembretes",
+            "description": (
+                "Lembretes soltos do professor — recados para ele mesmo, sem "
+                "turma nem aula ('lembrar de levar os cadernos', 'falar com a "
+                "coordenação'). Use para listar, criar, marcar como feito e "
+                "apagar.\n"
+                "Não confunda com gerenciar_agenda: lembrete é anotação solta; "
+                "o que acontece num DIA (prova, reunião marcada) é evento de "
+                "agenda.\n"
+                "Criar e concluir vão direto. Apagar exige confirmação, porque "
+                "some com o texto — quando ele só quer tirar da lista, prefira "
+                "'concluir', que mantém o registro."
+            ),
+            "parameters_json_schema": {
+                "type": "object",
+                "properties": {
+                    "acao": {
+                        "type": "string",
+                        "enum": ["listar", "criar", "concluir", "apagar"],
+                        "description": "'listar' não altera nada.",
+                    },
+                    "lembrete_id": {
+                        "type": "integer",
+                        "description": (
+                            "Qual lembrete concluir ou apagar. Descubra com "
+                            "'listar' — nunca adivinhe o número."
+                        ),
+                    },
+                    "texto": {
+                        "type": "string",
+                        "description": (
+                            "O lembrete, em 'criar'. Como o professor disse, "
+                            "sem floreio."
+                        ),
+                    },
+                    "data": {
+                        "type": "string",
+                        "description": (
+                            "Prazo opcional do lembrete, AAAA-MM-DD. Só "
+                            "quando ele mencionar um dia."
+                        ),
+                    },
+                    "feito": {
+                        "type": "boolean",
+                        "description": (
+                            "Em 'concluir': true marca como feito (padrão), "
+                            "false reabre um lembrete já concluído."
+                        ),
+                    },
+                    "incluir_feitos": {
+                        "type": "boolean",
+                        "description": (
+                            "Em 'listar': por padrão só vêm os pendentes, que "
+                            "é o que responde 'o que falta?'. true traz também "
+                            "os já concluídos."
+                        ),
+                    },
+                    "confirmado": {
+                        "type": "boolean",
+                        "description": (
+                            "true apenas depois que o professor confirmou "
+                            "nesta conversa. Necessário para 'apagar'."
                         ),
                     },
                 },
