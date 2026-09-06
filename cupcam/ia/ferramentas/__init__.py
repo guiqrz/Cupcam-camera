@@ -31,11 +31,15 @@ apaga historico de presenca. Leitura do conteudo das aulas entrou em 06/08/2026
 para a feature E (material do aluno).
 """
 
+import logging
+
 from cupcam.ia.ferramentas import aluno, consulta, material, turma
 from cupcam.ia.ferramentas.material import (
     QUANTIDADE_MAXIMA as QUANTIDADE_MAXIMA_DO_MATERIAL,
     QUANTIDADE_PADRAO as QUANTIDADE_PADRAO_DO_MATERIAL,
 )
+
+logger = logging.getLogger(__name__)
 
 # Nome da ferramenta -> funcao que a executa. E' a fonte da verdade: as
 # declaracoes mandadas ao modelo sao conferidas contra este dict no teste, pra
@@ -89,6 +93,46 @@ FERRAMENTAS_QUE_ESCREVEM = {
     "adicionar_aulas",
 }
 
+# Quem NAO pode gravar sem o professor confirmar antes.
+#
+# Ate' aqui cada ferramenta checava `argumentos["confirmado"]` no proprio corpo.
+# Funciona, mas a garantia depende de quem escreve a proxima lembrar de fazer o
+# mesmo — e o Cup AI vai ganhar ferramentas que criam evento, remarcam aula e
+# sobrescrevem plano. Uma ferramenta nova que esquecesse a linha gravaria direto,
+# sem nada quebrando e sem ninguem notando ate' o dado errado aparecer na tela.
+#
+# Aqui a trava e' do EXECUTOR: mesmo que a funcao esqueca, a escrita nao passa.
+# A checagem interna continua valendo — ela e' quem monta o `resumo` do que sera'
+# gravado. Esta e' a rede embaixo, nao a substituta.
+#
+# O criterio de quem entra e' o do usuario (05/09/2026): **so' o que e' dificil
+# de desfazer**. Criar vai direto — um evento a mais o professor apaga numa
+# tecla; sobrescrever o plano que ele passou a noite escrevendo, nao.
+ACOES_QUE_EXIGEM_CONFIRMACAO = {
+    "cadastrar_alunos",
+    "editar_aluno",
+    "criar_turma",
+    "adicionar_aulas",
+}
+
+
+def _gravou_sem_confirmacao(nome, argumentos, resultado):
+    """True quando a ferramenta diz ter gravado sem o professor ter confirmado.
+
+    A checagem e' feita DEPOIS de executar, e nao antes, de proposito: e' a
+    propria ferramenta que valida os dados e monta o `resumo` do que sera'
+    gravado. Barrar na entrada devolveria uma recusa seca, sem o resumo que o
+    professor precisa ler pra decidir — trocaria uma trava por uma tela pior.
+
+    O que se verifica aqui e' o RESULTADO: `ok=True` sem `confirmado` significa
+    que a ferramenta gravou pulando a etapa de proposta.
+    """
+    if nome not in ACOES_QUE_EXIGEM_CONFIRMACAO:
+        return False
+    if (argumentos or {}).get("confirmado"):
+        return False
+    return bool(isinstance(resultado, dict) and resultado.get("ok"))
+
 
 def executar(nome, argumentos, anexos=None, **extras):
     """Roda uma ferramenta pedida pelo modelo. Nunca levanta excecao.
@@ -103,9 +147,28 @@ def executar(nome, argumentos, anexos=None, **extras):
     executor = EXECUTORES.get(nome)
     if executor is None:
         return {"ok": False, "erro": f"ferramenta {nome!r} não existe"}
+
     if nome in FERRAMENTAS_COM_ANEXO:
-        return executor(argumentos or {}, anexos=anexos, **extras)
-    return executor(argumentos or {})
+        resultado = executor(argumentos or {}, anexos=anexos, **extras)
+    else:
+        resultado = executor(argumentos or {})
+
+    # Rede embaixo da checagem que cada ferramenta ja faz. Se uma delas gravar
+    # sem confirmacao, o pedido nao passa daqui — e o log grita, porque isso e'
+    # defeito de codigo nosso, nao erro do professor nem do modelo.
+    if _gravou_sem_confirmacao(nome, argumentos, resultado):
+        logger.error(
+            "[ia] %s gravou sem confirmacao do professor — resposta descartada", nome
+        )
+        return {
+            "ok": False,
+            "erro": (
+                "esta ação precisa da confirmação do professor antes de gravar. "
+                "Mostre a ele o que será feito e chame de novo com "
+                "confirmado=true depois que ele confirmar."
+            ),
+        }
+    return resultado
 
 
 # --- Declaracoes pro modelo --------------------------------------------------

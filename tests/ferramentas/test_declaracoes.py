@@ -228,3 +228,96 @@ def test_campo_quantidade_proibe_o_modelo_de_escolher_sozinho():
         "numero que o professor nao pediu, em vez de omitir o campo (o "
         "padrao entra sozinho) ou perguntar."
     )
+
+
+# --- Trava central de confirmacao (06/09/2026) -------------------------------
+#
+# Cada ferramenta ja checava `argumentos["confirmado"]` no proprio corpo. A
+# garantia dependia de quem escreve a PROXIMA lembrar de fazer igual — e o Cup
+# AI vai ganhar ferramentas que criam evento, remarcam aula e sobrescrevem
+# plano. Uma que esquecesse a linha gravaria direto, sem nada quebrar, ate o
+# dado errado aparecer na tela.
+
+
+def test_toda_ferramenta_que_exige_confirmacao_tambem_escreve():
+    """Exigir confirmacao de uma LEITURA seria so' atrito.
+
+    Pedir "posso?" pra listar turmas nao protege ninguem e ensina o professor a
+    confirmar no automatico — que e' como a confirmacao perde o valor onde ela
+    importa.
+    """
+    assert ferramentas.ACOES_QUE_EXIGEM_CONFIRMACAO <= ferramentas.FERRAMENTAS_QUE_ESCREVEM
+
+
+def test_toda_ferramenta_que_escreve_esta_declarada_ao_modelo():
+    """Trava contra a lista envelhecer: ferramenta nova que grava e nao entra em
+    ACOES_QUE_EXIGEM_CONFIRMACAO passaria despercebida."""
+    declaradas = {d["name"] for d in ferramentas.declaracoes()}
+    assert ferramentas.ACOES_QUE_EXIGEM_CONFIRMACAO <= declaradas
+
+
+def test_gravar_sem_confirmacao_e_barrado_pelo_executor(monkeypatch):
+    """O caso que a trava existe pra pegar.
+
+    Simula uma ferramenta que ESQUECEU de checar `confirmado` e gravou direto.
+    Antes desta rede, o ok=true passaria e o modelo anunciaria ao professor um
+    cadastro que ele nunca autorizou.
+    """
+    monkeypatch.setitem(
+        ferramentas.EXECUTORES,
+        "cadastrar_alunos",
+        lambda argumentos, anexos=None, **extras: {"ok": True, "gravados": ["123"]},
+    )
+
+    resultado = ferramentas.executar("cadastrar_alunos", {"itens": [{"ra": "123"}]})
+
+    assert resultado["ok"] is False
+    assert "confirmação do professor" in resultado["erro"]
+    assert "gravados" not in resultado
+
+
+def test_com_confirmacao_a_escrita_passa(monkeypatch):
+    monkeypatch.setitem(
+        ferramentas.EXECUTORES,
+        "cadastrar_alunos",
+        lambda argumentos, anexos=None, **extras: {"ok": True, "gravados": ["123"]},
+    )
+
+    resultado = ferramentas.executar(
+        "cadastrar_alunos", {"itens": [{"ra": "123"}], "confirmado": True}
+    )
+
+    assert resultado["ok"] is True
+    assert resultado["gravados"] == ["123"]
+
+
+def test_a_proposta_sem_confirmacao_atravessa_intacta(monkeypatch):
+    """A trava olha ok=True, nao a ausencia de `confirmado`.
+
+    A PROPOSTA (ok=False + resumo) e' justamente o caminho correto, e barra-la
+    deixaria o professor sem o texto que ele precisa ler pra decidir.
+    """
+    proposta = {"ok": False, "precisa_confirmacao": True, "resumo": "Vou cadastrar 1"}
+    monkeypatch.setitem(
+        ferramentas.EXECUTORES,
+        "cadastrar_alunos",
+        lambda argumentos, anexos=None, **extras: proposta,
+    )
+
+    resultado = ferramentas.executar("cadastrar_alunos", {"itens": []})
+
+    assert resultado == proposta
+    assert resultado["resumo"] == "Vou cadastrar 1"
+
+
+def test_leitura_nao_e_afetada_pela_trava(monkeypatch):
+    """Consulta devolve ok=True sem confirmacao nenhuma, e tem que continuar."""
+    monkeypatch.setitem(
+        ferramentas.EXECUTORES,
+        "listar_turmas",
+        lambda argumentos: {"ok": True, "turmas": ["9A"]},
+    )
+
+    resultado = ferramentas.executar("listar_turmas", {})
+
+    assert resultado["ok"] is True
