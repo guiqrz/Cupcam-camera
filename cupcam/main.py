@@ -56,6 +56,7 @@ from cupcam.config import (
     LOG_PATH,
     MODO_CALIBRACAO,
     MOSTRAR_DEBUG,
+    POSE_1_FRAME_A_CADA,
     RAIZ_PROJETO,
     SALA_ID,
 )
@@ -480,6 +481,10 @@ def main():
         ultimo_resultado = None  # ultimo resultado do agregador (pro painel)
         ultimo_resultado_texto = "Turma: aguardando dados..."
         celular_presente_anteriormente = False
+        # Contador da peneira da pose (POSE_1_FRAME_A_CADA) e os rotulos do
+        # ultimo calculo, que o painel reaproveita nos frames pulados.
+        frames_no_modo = 0
+        rotulos_do_ultimo_calculo = []
         fps = None  # media movel do FPS real; None ate a primeira iteracao completa
 
         if turma_atual is not None:
@@ -572,19 +577,47 @@ def main():
                 # medir isso ali sujaria a media historica da turma. A CPU que
                 # sobra vai pro reconhecimento facial, que continua em todos os
                 # modos porque a presenca importa sempre.
-                if modos.grava_engajamento(modo_atual):
+                # Alem do modo, a pose roda 1 frame a cada N (POSE_1_FRAME_A_CADA).
+                # Com a GPU ligada o MediaPipe virou o gargalo — ~55 ms POR
+                # PESSOA, o que numa sala de 20 alunos da' 1,1 s por frame. Ver
+                # o comentario do config: engajamento nao muda a 15 Hz, e o
+                # agregador usa janela por TEMPO, entao amostrar a ~5 Hz nao
+                # desloca a media.
+                #
+                # O contador anda SO' quando o modo grava engajamento: assim
+                # entrar e sair do modo Descanso nao muda quais frames caem na
+                # peneira, e a primeira pose depois da volta sai na hora, em vez
+                # de esperar o resto de uma divisao feita durante a pausa.
+                mede_engajamento = modos.grava_engajamento(modo_atual)
+                deve_rodar_pose = (
+                    mede_engajamento and frames_no_modo % POSE_1_FRAME_A_CADA == 0
+                )
+                if mede_engajamento:
+                    frames_no_modo += 1
+
+                if deve_rodar_pose:
                     landmarks = extrator.extrair(frame, boxes)
                     rotulos_pose = classificador.classificar_lote(landmarks)
                     rotulos = aplicar_deteccao_celular(
                         rotulos_pose, boxes, landmarks, boxes_celulares
                     )
                     agregador.adicionar(rotulos)
+                    rotulos_do_ultimo_calculo = rotulos
 
                     if boxes_celulares:
                         logger.debug(
                             f"[debug celular] {len(boxes_celulares)} celular(es) detectado(s) "
                             f"| pose sozinha dizia: {rotulos_pose} | com celular: {rotulos}"
                         )
+                elif mede_engajamento:
+                    # Frame pulado pela peneira: nada e' recalculado nem entra no
+                    # agregador. O painel reaproveita os rotulos do ultimo
+                    # calculo pra as caixas nao piscarem sem cor 2 em cada 3
+                    # frames — a lista e' cortada porque o YOLO pode ter achado
+                    # menos gente neste frame, e sobra de rotulo pintaria caixa
+                    # que nao existe mais.
+                    landmarks = []
+                    rotulos = rotulos_do_ultimo_calculo[: len(boxes)]
                 else:
                     # Sem pose nao ha rotulo por pessoa pra agregar, entao o
                     # agregador fica parado e nenhum engajamento e' gravado.
@@ -705,6 +738,15 @@ def main():
                         # medidos no modo anterior nao podem entrar na primeira
                         # leitura do modo novo.
                         agregador.reiniciar()
+                        # A peneira da pose zera junto, pelo mesmo motivo: ao
+                        # voltar pro modo Aula, a primeira pose sai no frame
+                        # seguinte em vez de esperar o resto de uma divisao
+                        # herdada do modo anterior. E os rotulos velhos saem de
+                        # cena — pintar o painel com o que foi medido antes da
+                        # troca mostraria engajamento de um periodo que nao
+                        # conta.
+                        frames_no_modo = 0
+                        rotulos_do_ultimo_calculo = []
 
                     # Captura do quadro (modo Lousa). Comparar o id do pedido
                     # com o ultimo atendido e' o que faz o "ler de novo"

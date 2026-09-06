@@ -25,6 +25,34 @@ RESOLUCAO_PROCESSAMENTO = (640, 480)
 FPS_ALVO = 15
 JANELA_AGREGACAO_SEGUNDOS = 5
 ATUALIZACAO_AGREGACAO_SEGUNDOS = 1
+# Roda a pose (MediaPipe + classificador) 1 frame a cada N, em vez de em todos.
+#
+# POR QUE (medido em 06/09/2026, depois de ligar a GPU): o MediaPipe custa
+# ~55 ms POR PESSOA e escala LINEAR — ele roda uma pessoa por vez, em laco
+# Python, e em CPU. Com a GPU ligada o YOLO caiu pra 23 ms e o MediaPipe virou o
+# gargalo de longe:
+#
+#   1 pessoa    54 ms de pose   frame ~96 ms    10,4 FPS
+#   10 pessoas  550 ms          frame ~592 ms    1,7 FPS
+#   20 pessoas  1.091 ms        frame ~1.132 ms  0,9 FPS   <- sala real
+#
+# Nao da' pra resolver ligando a GPU nele: o wheel do MediaPipe pro Windows e'
+# compilado SEM suporte a GPU (`delegate=GPU` levanta "GPU processing is
+# disabled in build flags", e a versao 1.0.1 tem a mesma marca no binario).
+#
+# POR QUE PULAR NAO ESTRAGA A MEDIDA: engajamento nao muda a 15 Hz — postura de
+# aluno muda na escala de segundos. E o agregador usa janela DESLIZANTE POR
+# TIMESTAMP (nao por contagem de frames), entao pular frames reduz o numero de
+# amostras por janela sem deslocar a media: com 5s de janela e 1 a cada 3
+# frames, ainda entram ~25 leituras por pessoa por janela.
+#
+# 3 e' conservador de proposito: divide o custo da pose por 3 e mantem uma
+# amostragem de ~5 Hz, muito acima da velocidade em que a postura muda. Subir
+# pra 5 dividiria por 5, mas convem medir na sala real antes.
+#
+# O YOLO continua rodando em TODO frame: e' ele que desenha as caixas do painel
+# e detecta celular, e a 23 ms ja nao e' o problema.
+POSE_1_FRAME_A_CADA = 3
 YOLO_CONFIANCA_MINIMA = 0.5
 # Celular com a capinha virada pra camera nao mostra tela, e o YOLO (COCO tem
 # "cell phone" quase sempre de frente) despenca pra 0.05-0.65 — mas ACERTA a
