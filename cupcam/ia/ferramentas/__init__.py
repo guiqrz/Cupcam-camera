@@ -33,7 +33,7 @@ para a feature E (material do aluno).
 
 import logging
 
-from cupcam.ia.ferramentas import aluno, consulta, material, turma
+from cupcam.ia.ferramentas import agenda, aluno, consulta, material, turma
 from cupcam.ia.ferramentas.material import (
     QUANTIDADE_MAXIMA as QUANTIDADE_MAXIMA_DO_MATERIAL,
     QUANTIDADE_PADRAO as QUANTIDADE_PADRAO_DO_MATERIAL,
@@ -54,6 +54,7 @@ EXECUTORES = {
     "editar_aluno": aluno._editar_aluno,
     "criar_turma": turma._criar_turma,
     "adicionar_aulas": turma._adicionar_aulas,
+    "gerenciar_agenda": agenda._gerenciar_agenda,
 }
 
 # Descricao do parametro `sala`, identica nas 6 ferramentas que resolvem turma
@@ -91,6 +92,9 @@ FERRAMENTAS_QUE_ESCREVEM = {
     "editar_aluno",
     "criar_turma",
     "adicionar_aulas",
+    # Escreve nas acoes criar/editar/apagar; a acao "listar" so le. A
+    # ferramenta entra na lista pelo que ela PODE fazer.
+    "gerenciar_agenda",
 }
 
 # Quem NAO pode gravar sem o professor confirmar antes.
@@ -114,6 +118,12 @@ ACOES_QUE_EXIGEM_CONFIRMACAO = {
     "criar_turma",
     "adicionar_aulas",
 }
+
+# gerenciar_agenda fica FORA da lista acima de proposito, e a confirmacao
+# dela e' decidida por ACAO, dentro da propria ferramenta: "apagar" e
+# "editar" pedem, "criar" e "listar" nao. A trava do executor e' por
+# ferramenta e nao sabe distinguir a acao — poe-la aqui exigiria confirmar
+# ate' pra LISTAR, que e' atrito sem protecao nenhuma.
 
 
 def _gravou_sem_confirmacao(nome, argumentos, resultado):
@@ -593,6 +603,111 @@ def declaracoes():
                     },
                 },
                 "required": ["turma", "aulas"],
+            },
+        },
+        {
+            "name": "gerenciar_agenda",
+            "description": (
+                "Eventos com DATA da agenda do professor: prova, nota, aula "
+                "cancelada e atividade extra. Use para qualquer pedido sobre "
+                "marcar, remarcar, consultar ou desmarcar algo num dia "
+                "específico ('marca prova de biologia dia 20', 'o que tenho "
+                "essa semana?', 'cancela a aula de sexta'). "
+                "NÃO use para o horário fixo da semana — a grade que se repete "
+                "toda semana é criada por adicionar_aulas. "
+                "Para apagar ou editar, chame primeiro SEM confirmado, mostre "
+                "o campo 'resumo' ao professor literalmente e só então chame "
+                "de novo com confirmado=true. Criar não precisa disso."
+            ),
+            "parameters_json_schema": {
+                "type": "object",
+                "properties": {
+                    "acao": {
+                        "type": "string",
+                        "enum": ["listar", "criar", "editar", "apagar"],
+                        "description": (
+                            "O que fazer. 'listar' não altera nada e pode ser "
+                            "usada livremente para conferir antes de agir."
+                        ),
+                    },
+                    "evento_id": {
+                        "type": "integer",
+                        "description": (
+                            "Qual evento editar ou apagar. Obrigatório nessas "
+                            "duas ações. Descubra com 'listar' — nunca "
+                            "adivinhe o número."
+                        ),
+                    },
+                    "data": {
+                        "type": "string",
+                        "description": (
+                            "Dia do evento, AAAA-MM-DD. Converta o que o "
+                            "professor disser ('dia 20', 'sexta que vem') "
+                            "usando a data de hoje, que está no início desta "
+                            "conversa. Se a data ficar ambígua, pergunte."
+                        ),
+                    },
+                    "tipo": {
+                        "type": "string",
+                        "enum": ["nota", "prova", "cancelada", "extra"],
+                        "description": (
+                            "'prova' para avaliação, 'cancelada' para aula que "
+                            "não vai acontecer (exige aula_id), 'extra' para "
+                            "atividade fora da rotina, 'nota' para lembrete "
+                            "com data. Nunca inventado."
+                        ),
+                    },
+                    "titulo": {
+                        "type": "string",
+                        "description": (
+                            "Título curto, como o professor diria. Não invente "
+                            "detalhe que ele não falou."
+                        ),
+                    },
+                    "descricao": {
+                        "type": "string",
+                        "description": (
+                            "Detalhe opcional. Em 'editar', omitir este campo "
+                            "MANTÉM o que já estava — não o apaga."
+                        ),
+                    },
+                    "turma": {
+                        "type": "string",
+                        "description": (
+                            "Turma do evento, como está cadastrada. Omita para "
+                            "evento PESSOAL (reunião, médico, formação): a "
+                            "agenda aceita evento sem turma de propósito."
+                        ),
+                    },
+                    "sala": {"type": "string", "description": _DESCRICAO_DA_SALA},
+                    "aula_id": {
+                        "type": "integer",
+                        "description": (
+                            "Qual aula da grade o evento afeta. Obrigatório "
+                            "para tipo 'cancelada'. Descubra com ver_grade."
+                        ),
+                    },
+                    "inicio": {
+                        "type": "string",
+                        "description": (
+                            "Só em 'listar': início do período, AAAA-MM-DD. "
+                            "Sem ele, olha de um mês atrás até três à frente."
+                        ),
+                    },
+                    "fim": {
+                        "type": "string",
+                        "description": "Só em 'listar': fim do período, AAAA-MM-DD.",
+                    },
+                    "confirmado": {
+                        "type": "boolean",
+                        "description": (
+                            "true apenas depois que o professor confirmou "
+                            "nesta conversa. Necessário para 'apagar' e "
+                            "'editar'."
+                        ),
+                    },
+                },
+                "required": ["acao"],
             },
         },
     ]

@@ -25,7 +25,7 @@ def test_toda_declaracao_tem_executor_e_vice_versa():
     assert nomes_declarados == set(ferramentas.EXECUTORES)
 
 
-def test_sao_as_oito_ferramentas_do_escopo():
+def test_a_lista_de_ferramentas_e_fechada():
     """A lista fechada. "Checar se o RA existe" continua NAO sendo ferramenta
     propria — buscar_aluno responde isso quando recebe o RA como termo.
 
@@ -34,11 +34,18 @@ def test_sao_as_oito_ferramentas_do_escopo():
 
     buscar_conteudo_das_aulas entrou em 06/08/2026: leitura pura do material
     das ultimas aulas, pro Cup AI gerar conteudo do aluno sem inventar.
+
+    gerenciar_agenda entrou em 06/09/2026 (fatia 1 do agente): a camada de
+    negocio e as 25 rotas de agenda ja existiam, e o professor podia marcar uma
+    prova pela tela mas nao pedindo na conversa. E' UMA ferramenta com parametro
+    `acao`, e nao quatro — cada declaracao custa ~367 tokens, e o modelo escolhe
+    pior entre muitas ferramentas quase iguais.
     """
     assert {d["name"] for d in ferramentas.declaracoes()} == {
         "listar_turmas", "listar_alunos", "buscar_aluno", "ver_grade",
         "buscar_conteudo_das_aulas",
         "cadastrar_alunos", "editar_aluno", "criar_turma", "adicionar_aulas",
+        "gerenciar_agenda",
     }
 
 
