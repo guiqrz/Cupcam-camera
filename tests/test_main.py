@@ -1823,3 +1823,134 @@ def test_parar_audio_seguro_com_gravador_quebrado_devolve_false():
             raise RuntimeError("dispositivo sumiu")
 
     assert m._parar_audio_seguro(GravadorQuebrado(), 7) is False
+
+
+# --- A peneira da pose (06/09/2026) ------------------------------------------
+#
+# Depois de ligar a GPU, o MediaPipe virou o gargalo: ~55 ms POR PESSOA, o que
+# numa sala de 20 alunos da' 1,1 s por frame. Nao da' pra resolver ligando a GPU
+# nele (o wheel do Windows e' compilado sem suporte), entao a pose passou a
+# rodar 1 frame a cada POSE_1_FRAME_A_CADA.
+#
+# O que estes testes protegem: que a economia venha de PULAR, e nao de medir
+# errado — o agregador nao pode receber amostra repetida, e o painel nao pode
+# pintar caixa que nao existe mais.
+
+
+class ExtratorContador:
+    """Conta quantas vezes a pose foi extraida de verdade."""
+
+    def __init__(self):
+        self.chamadas = 0
+        self.liberado = False
+
+    def extrair(self, frame, boxes):
+        self.chamadas += 1
+        return [object()] * len(boxes)
+
+    def liberar(self):
+        self.liberado = True
+
+
+class AgregadorQueRegistra:
+    def __init__(self):
+        self.recebidos = []
+
+    def adicionar(self, rotulos):
+        self.recebidos.append(list(rotulos))
+
+    def calcular_se_pronto(self):
+        return None
+
+    def reiniciar(self):
+        self.recebidos.clear()
+
+
+def _rodar_loop_com_pose(monkeypatch, quantidade_de_frames, pessoas=1):
+    """Roda o main com N frames e devolve (extrator, agregador)."""
+    camera = CameraFalsa(frames=["f"] * quantidade_de_frames)
+    extrator = ExtratorContador()
+    agregador = AgregadorQueRegistra()
+    caixas = [(0, 0, 10, 10)] * pessoas
+
+    class DetectorComPessoas:
+        def detectar_pessoas_e_celulares(self, frame):
+            return list(caixas), []
+
+    monkeypatch.setattr(m, "Camera", lambda: camera)
+    monkeypatch.setattr(m, "Detector", DetectorComPessoas)
+    monkeypatch.setattr(m, "ExtractorLandmarks", lambda: extrator)
+    monkeypatch.setattr(m, "Classificador", ClassificadorFalso)
+    monkeypatch.setattr(m, "Agregador", lambda *a, **k: agregador)
+    _mockar_banco(monkeypatch, turma=None)
+    _mockar_mqtt(monkeypatch)
+
+    m.main()
+    return extrator, agregador
+
+
+def test_a_pose_roda_1_frame_a_cada_n(monkeypatch):
+    """A economia inteira depende disto: 9 frames, 3 poses (nao 9)."""
+    extrator, _ = _rodar_loop_com_pose(monkeypatch, quantidade_de_frames=9)
+
+    esperado = -(-9 // m.POSE_1_FRAME_A_CADA)  # teto da divisao
+    assert extrator.chamadas == esperado
+    assert extrator.chamadas == 3
+
+
+def test_o_primeiro_frame_ja_roda_a_pose(monkeypatch):
+    """Se a primeira pose so' saisse no frame 3, a tela abriria sem rotulo e
+    pareceria travada — mesmo cuidado que a coleta ja toma."""
+    extrator, _ = _rodar_loop_com_pose(monkeypatch, quantidade_de_frames=1)
+
+    assert extrator.chamadas == 1
+
+
+def test_o_agregador_so_recebe_os_frames_que_rodaram(monkeypatch):
+    """O frame pulado NAO pode entrar no agregador reaproveitando o rotulo
+    velho: isso contaria a mesma leitura tres vezes e daria peso extra a um
+    instante qualquer da aula."""
+    _, agregador = _rodar_loop_com_pose(monkeypatch, quantidade_de_frames=9)
+
+    assert len(agregador.recebidos) == 3
+
+
+def test_a_janela_do_agregador_e_por_tempo_e_nao_por_frame():
+    """O que torna a peneira segura.
+
+    Se a janela contasse FRAMES, pular 2 em cada 3 encolheria a amostra e
+    mudaria a media. Como ela desliza por TIMESTAMP, o que muda e' so' a
+    densidade de amostras dentro dos mesmos 5 segundos.
+    """
+    import inspect
+
+    from cupcam.analytics.aggregator import Agregador
+
+    fonte = inspect.getsource(Agregador)
+    assert "monotonic" in fonte, "a janela precisa ser por tempo, não por contagem"
+
+
+def test_a_peneira_nao_afeta_o_yolo(monkeypatch):
+    """O YOLO continua em todo frame: e' ele que desenha as caixas do painel e
+    detecta celular, e a 23 ms nao e' mais o gargalo."""
+    camera = CameraFalsa(frames=["f"] * 6)
+    extrator = ExtratorContador()
+    chamadas_yolo = []
+
+    class DetectorContador:
+        def detectar_pessoas_e_celulares(self, frame):
+            chamadas_yolo.append(frame)
+            return [(0, 0, 10, 10)], []
+
+    monkeypatch.setattr(m, "Camera", lambda: camera)
+    monkeypatch.setattr(m, "Detector", DetectorContador)
+    monkeypatch.setattr(m, "ExtractorLandmarks", lambda: extrator)
+    monkeypatch.setattr(m, "Classificador", ClassificadorFalso)
+    monkeypatch.setattr(m, "Agregador", AgregadorFalso)
+    _mockar_banco(monkeypatch, turma=None)
+    _mockar_mqtt(monkeypatch)
+
+    m.main()
+
+    assert len(chamadas_yolo) == 6
+    assert extrator.chamadas == 2

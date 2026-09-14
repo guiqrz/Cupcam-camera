@@ -1,3 +1,5 @@
+import logging
+
 from ultralytics import YOLO
 
 from cupcam.config import (
@@ -8,8 +10,11 @@ from cupcam.config import (
     YOLO_CLASSE_PESSOA,
     YOLO_CONFIANCA_MINIMA,
     YOLO_CONFIANCA_MINIMA_CELULAR,
+    YOLO_DEVICE,
     TAMANHO_MINIMO_CELULAR_PIXELS,
 )
+
+logger = logging.getLogger(__name__)
 
 
 def _e_celular_plausivel(confianca, x1, y1, x2, y2):
@@ -43,8 +48,35 @@ def _e_celular_plausivel(confianca, x1, y1, x2, y2):
 
 
 class Detector:
-    def __init__(self):
+    def __init__(self, device=YOLO_DEVICE):
         self.modelo = YOLO(MODELO_YOLO_PATH)
+        self.device = device
+        if device != "cpu":
+            logger.info("YOLO rodando em %s", device)
+
+    def _cair_para_cpu(self, erro):
+        """Desiste da GPU no primeiro erro dela e segue em CPU, pra sempre.
+
+        Uma aula em andamento nao pode parar porque a GPU ficou sem memoria ou
+        o driver caiu: lento e' muito melhor que morto. Troca de estado uma vez
+        so' — sem isso, cada frame tentaria a GPU de novo e o custo do erro
+        entraria no laco.
+        """
+        logger.warning(
+            "YOLO falhou em %s (%s). Caindo para CPU pelo resto do processo.",
+            self.device,
+            erro,
+        )
+        self.device = "cpu"
+
+    def _inferir(self, frame, conf_yolo):
+        return self.modelo(
+            frame,
+            classes=[YOLO_CLASSE_PESSOA, YOLO_CLASSE_CELULAR],
+            conf=conf_yolo,
+            device=self.device,
+            verbose=False,
+        )
 
     def detectar_pessoas_e_celulares(self, frame, confianca_minima=YOLO_CONFIANCA_MINIMA):
         # Pedir as duas classes na mesma chamada nao dobra o custo: a imagem passa
@@ -55,12 +87,13 @@ class Detector:
         # 7% do celular real medido antes de qualquer filtro nosso rodar. Cada
         # classe reaplica o seu limiar proprio no laco abaixo.
         conf_yolo = min(confianca_minima, YOLO_CONFIANCA_MINIMA_CELULAR)
-        resultados = self.modelo(
-            frame,
-            classes=[YOLO_CLASSE_PESSOA, YOLO_CLASSE_CELULAR],
-            conf=conf_yolo,
-            verbose=False,
-        )
+        try:
+            resultados = self._inferir(frame, conf_yolo)
+        except Exception as erro:
+            if self.device == "cpu":
+                raise
+            self._cair_para_cpu(erro)
+            resultados = self._inferir(frame, conf_yolo)
         pessoas = []
         celulares = []
         for r in resultados:

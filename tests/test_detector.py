@@ -14,9 +14,16 @@ class ResultadoFalso:
         self.boxes = boxes
 
 
-def _detector_com_deteccoes(caixas):
+def _detector_com_deteccoes(caixas, device="cpu"):
+    # __new__ pula o __init__ de proposito: carregar o yolov8n.pt de verdade
+    # custa segundos e nao tem nada a ver com o que estes testes checam. O preco
+    # e' que todo atributo que o __init__ define precisa ser posto aqui na mao —
+    # foi assim que "device" quebrou 14 testes quando entrou no detector.
     detector = Detector.__new__(Detector)
-    detector.modelo = lambda frame, classes, conf, verbose: [ResultadoFalso(caixas)]
+    detector.device = device
+    detector.modelo = lambda frame, classes, conf, device, verbose: [
+        ResultadoFalso(caixas)
+    ]
     return detector
 
 
@@ -202,14 +209,16 @@ def test_o_tamanho_minimo_usa_a_media_das_duas_dimensoes():
 
 
 class ModeloEspiao:
-    """Registra com que "conf" o YOLO foi chamado."""
+    """Registra com que "conf" e em que "device" o YOLO foi chamado."""
 
     def __init__(self, caixas):
         self.caixas = caixas
         self.conf_recebido = None
+        self.device_recebido = None
 
-    def __call__(self, frame, classes, conf, verbose):
+    def __call__(self, frame, classes, conf, device, verbose):
         self.conf_recebido = conf
+        self.device_recebido = device
         return [ResultadoFalso(self.caixas)]
 
 
@@ -217,6 +226,7 @@ def test_yolo_e_chamado_com_o_menor_dos_dois_limiares():
     from cupcam.config import YOLO_CONFIANCA_MINIMA_CELULAR
 
     detector = Detector.__new__(Detector)
+    detector.device = "cpu"
     detector.modelo = ModeloEspiao([])
 
     detector.detectar_pessoas_e_celulares(frame=None, confianca_minima=0.5)
@@ -246,3 +256,76 @@ def test_celular_entre_os_dois_limiares_e_aceito():
     _, celulares = detector.detectar_pessoas_e_celulares(frame=None, confianca_minima=0.5)
 
     assert celulares == [(0, 0, 120, 180)]
+
+
+# --- Escolha de dispositivo e queda pra CPU (GPU ligada em 06/09/2026) ---
+
+
+class ModeloQueFalhaNaGpu:
+    """Estoura enquanto o device for de GPU, e responde normal na CPU.
+
+    Imita o modo real de falha: a GPU aceita o modelo mas quebra na inferencia
+    (memoria cheia, driver caido), nao na criacao.
+    """
+
+    def __init__(self, caixas):
+        self.caixas = caixas
+        self.devices_recebidos = []
+
+    def __call__(self, frame, classes, conf, device, verbose):
+        self.devices_recebidos.append(device)
+        if device != "cpu":
+            raise RuntimeError("CUDA out of memory")
+        return [ResultadoFalso(self.caixas)]
+
+
+def test_o_device_configurado_chega_ao_yolo():
+    detector = Detector.__new__(Detector)
+    detector.device = "cuda:0"
+    detector.modelo = ModeloEspiao([])
+
+    detector.detectar_pessoas_e_celulares(frame=None)
+
+    assert detector.modelo.device_recebido == "cuda:0"
+
+
+def test_falha_na_gpu_cai_pra_cpu_e_ainda_devolve_o_resultado():
+    """A aula nao pode morrer porque a GPU falhou — lento e' melhor que morto."""
+    caixas = [CaixaFalsa((0, 0, 300, 400), YOLO_CLASSE_PESSOA, 0.9)]
+    detector = Detector.__new__(Detector)
+    detector.device = "cuda:0"
+    detector.modelo = ModeloQueFalhaNaGpu(caixas)
+
+    pessoas, _ = detector.detectar_pessoas_e_celulares(frame=None)
+
+    assert pessoas == [(0, 0, 300, 400)]
+    assert detector.modelo.devices_recebidos == ["cuda:0", "cpu"]
+
+
+def test_a_queda_pra_cpu_e_definitiva_e_nao_se_repete_por_frame():
+    """Sem isto, cada frame pagaria de novo o custo do erro da GPU."""
+    detector = Detector.__new__(Detector)
+    detector.device = "cuda:0"
+    detector.modelo = ModeloQueFalhaNaGpu([])
+
+    detector.detectar_pessoas_e_celulares(frame=None)
+    detector.detectar_pessoas_e_celulares(frame=None)
+
+    assert detector.device == "cpu"
+    # Primeiro frame tenta a GPU e cai; o segundo ja nasce em CPU.
+    assert detector.modelo.devices_recebidos == ["cuda:0", "cpu", "cpu"]
+
+
+def test_erro_na_cpu_sobe_em_vez_de_ser_engolido():
+    """So' a falha DA GPU tem plano B. Erro em CPU e' bug de verdade."""
+    import pytest
+
+    def modelo_quebrado(frame, classes, conf, device, verbose):
+        raise RuntimeError("modelo corrompido")
+
+    detector = Detector.__new__(Detector)
+    detector.device = "cpu"
+    detector.modelo = modelo_quebrado
+
+    with pytest.raises(RuntimeError, match="modelo corrompido"):
+        detector.detectar_pessoas_e_celulares(frame=None)
