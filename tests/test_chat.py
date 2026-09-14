@@ -318,3 +318,116 @@ def test_anexos_da_mensagem_chegam_na_ferramenta(monkeypatch):
     )
 
     assert recebidos["anexos"] == fotos
+
+
+# --- A trava do material adaptado (06/09/2026) -------------------------------
+#
+# Esta e' a verificacao que sustenta a autorizacao do dono pra ficha de apoio
+# chegar ao Gemini. Ele decidiu em 05/09: uma retentativa com instrucao
+# reforcada e, se falhar de novo, AVISA — nunca editar a saida, porque trocar a
+# palavra por "[removido]" deixa o contexto entregando o que foi tirado, e o
+# aluno le a frase em volta.
+
+
+def _acao_de_material_adaptado():
+    return [{"ferramenta": "gerar_material_adaptado", "resultado": {"ok": True}}]
+
+
+def test_texto_limpo_do_material_adaptado_passa_sem_retentativa(monkeypatch):
+    """Falso positivo aqui custaria uma chamada a mais em toda resposta boa."""
+    from cupcam.ia import chat as modulo_chat
+
+    chamadas = []
+    monkeypatch.setattr(
+        modulo_chat,
+        "_criar_resposta_do_gemini",
+        lambda *a, **k: chamadas.append(1) or _RespostaFalsa(texto="ignorado"),
+    )
+
+    texto, acoes = modulo_chat._garantir_que_o_laudo_nao_vazou(
+        "Resumo de fotossíntese em cinco passos curtos.",
+        _acao_de_material_adaptado(),
+        cliente=None,
+        modelo="modelo-x",
+        conversa=[],
+        configuracao=None,
+    )
+
+    assert texto.startswith("Resumo de fotossíntese")
+    assert chamadas == [], "não pode ter pedido de novo"
+
+
+def test_o_diagnostico_no_texto_dispara_UMA_retentativa(monkeypatch):
+    from cupcam.ia import chat as modulo_chat
+
+    monkeypatch.setattr(
+        modulo_chat,
+        "_criar_resposta_do_gemini",
+        lambda *a, **k: _RespostaFalsa(texto="Resumo em passos curtos."),
+    )
+
+    texto, _ = modulo_chat._garantir_que_o_laudo_nao_vazou(
+        "Material para alunos com TDAH: leia devagar.",
+        _acao_de_material_adaptado(),
+        cliente=None,
+        modelo="modelo-x",
+        conversa=[],
+        configuracao=None,
+    )
+
+    assert texto == "Resumo em passos curtos."
+
+
+def test_se_a_retentativa_tambem_citar_o_laudo_NADA_do_texto_sai(monkeypatch):
+    """O teste mais importante do arquivo.
+
+    Devolver "parte do material" seria devolver justamente a parte que o modelo
+    escolheu escrever citando o laudo.
+    """
+    from cupcam.ia import chat as modulo_chat
+
+    monkeypatch.setattr(
+        modulo_chat,
+        "_criar_resposta_do_gemini",
+        lambda *a, **k: _RespostaFalsa(texto="De novo: material para TDAH."),
+    )
+
+    texto, _ = modulo_chat._garantir_que_o_laudo_nao_vazou(
+        "Material para alunos com TDAH: leia devagar.",
+        _acao_de_material_adaptado(),
+        cliente=None,
+        modelo="modelo-x",
+        conversa=[],
+        configuracao=None,
+    )
+
+    assert "TDAH" not in texto
+    assert "leia devagar" not in texto
+    assert "não vou entregá-lo" in texto
+
+
+def test_a_verificacao_nao_roda_quando_a_ficha_nao_foi_usada(monkeypatch):
+    """Procurar "tea" em qualquer resposta daria falso positivo em portugues.
+
+    A trava so' vale pro material adaptado, que e' onde o laudo entra.
+    """
+    from cupcam.ia import chat as modulo_chat
+
+    chamadas = []
+    monkeypatch.setattr(
+        modulo_chat,
+        "_criar_resposta_do_gemini",
+        lambda *a, **k: chamadas.append(1) or _RespostaFalsa(texto="x"),
+    )
+
+    texto, _ = modulo_chat._garantir_que_o_laudo_nao_vazou(
+        "A prova de dislexia foi remarcada.",  # citaria um tipo, mas sem a ferramenta
+        [{"ferramenta": "gerenciar_agenda", "resultado": {"ok": True}}],
+        cliente=None,
+        modelo="modelo-x",
+        conversa=[],
+        configuracao=None,
+    )
+
+    assert texto == "A prova de dislexia foi remarcada."
+    assert chamadas == []

@@ -25,7 +25,7 @@ def test_toda_declaracao_tem_executor_e_vice_versa():
     assert nomes_declarados == set(ferramentas.EXECUTORES)
 
 
-def test_sao_as_oito_ferramentas_do_escopo():
+def test_a_lista_de_ferramentas_e_fechada():
     """A lista fechada. "Checar se o RA existe" continua NAO sendo ferramenta
     propria — buscar_aluno responde isso quando recebe o RA como termo.
 
@@ -34,11 +34,31 @@ def test_sao_as_oito_ferramentas_do_escopo():
 
     buscar_conteudo_das_aulas entrou em 06/08/2026: leitura pura do material
     das ultimas aulas, pro Cup AI gerar conteudo do aluno sem inventar.
+
+    gerenciar_agenda, gerenciar_plano e gerenciar_lembretes entraram em
+    06/09/2026 (fatia 1 do agente): a camada de negocio das tres ja existia e
+    era usada pelas telas, e o professor podia marcar prova, escrever plano e
+    anotar lembrete clicando, mas nao pedindo na conversa.
+
+    gerar_material_adaptado entrou por ultimo, e e' a de maior risco: leva a
+    ficha de apoio (dado de saude) ao modelo, atravessando a trava 3 do
+    fichas.py com autorizacao explicita do dono em 05/09/2026 e sete travas
+    substitutas — ver tests/ferramentas/test_material_adaptado.py.
+
+    consultar_historico entrou junto: presenca e numeros coletivos da aula.
+    O CONTEUDO dado continua em buscar_conteudo_das_aulas, que tem travas
+    proprias (feature E, material do aluno).
+
+    Cada uma e' UMA ferramenta com parametro `acao`, e nao tres ou quatro
+    separadas — cada declaracao custa ~367 tokens, e o modelo escolhe pior entre
+    muitas ferramentas quase iguais do que entre uma com acoes nomeadas.
     """
     assert {d["name"] for d in ferramentas.declaracoes()} == {
         "listar_turmas", "listar_alunos", "buscar_aluno", "ver_grade",
         "buscar_conteudo_das_aulas",
         "cadastrar_alunos", "editar_aluno", "criar_turma", "adicionar_aulas",
+        "gerenciar_agenda", "gerenciar_plano", "gerenciar_lembretes",
+        "consultar_historico", "gerar_material_adaptado",
     }
 
 
@@ -228,3 +248,96 @@ def test_campo_quantidade_proibe_o_modelo_de_escolher_sozinho():
         "numero que o professor nao pediu, em vez de omitir o campo (o "
         "padrao entra sozinho) ou perguntar."
     )
+
+
+# --- Trava central de confirmacao (06/09/2026) -------------------------------
+#
+# Cada ferramenta ja checava `argumentos["confirmado"]` no proprio corpo. A
+# garantia dependia de quem escreve a PROXIMA lembrar de fazer igual — e o Cup
+# AI vai ganhar ferramentas que criam evento, remarcam aula e sobrescrevem
+# plano. Uma que esquecesse a linha gravaria direto, sem nada quebrar, ate o
+# dado errado aparecer na tela.
+
+
+def test_toda_ferramenta_que_exige_confirmacao_tambem_escreve():
+    """Exigir confirmacao de uma LEITURA seria so' atrito.
+
+    Pedir "posso?" pra listar turmas nao protege ninguem e ensina o professor a
+    confirmar no automatico — que e' como a confirmacao perde o valor onde ela
+    importa.
+    """
+    assert ferramentas.ACOES_QUE_EXIGEM_CONFIRMACAO <= ferramentas.FERRAMENTAS_QUE_ESCREVEM
+
+
+def test_toda_ferramenta_que_escreve_esta_declarada_ao_modelo():
+    """Trava contra a lista envelhecer: ferramenta nova que grava e nao entra em
+    ACOES_QUE_EXIGEM_CONFIRMACAO passaria despercebida."""
+    declaradas = {d["name"] for d in ferramentas.declaracoes()}
+    assert ferramentas.ACOES_QUE_EXIGEM_CONFIRMACAO <= declaradas
+
+
+def test_gravar_sem_confirmacao_e_barrado_pelo_executor(monkeypatch):
+    """O caso que a trava existe pra pegar.
+
+    Simula uma ferramenta que ESQUECEU de checar `confirmado` e gravou direto.
+    Antes desta rede, o ok=true passaria e o modelo anunciaria ao professor um
+    cadastro que ele nunca autorizou.
+    """
+    monkeypatch.setitem(
+        ferramentas.EXECUTORES,
+        "cadastrar_alunos",
+        lambda argumentos, anexos=None, **extras: {"ok": True, "gravados": ["123"]},
+    )
+
+    resultado = ferramentas.executar("cadastrar_alunos", {"itens": [{"ra": "123"}]})
+
+    assert resultado["ok"] is False
+    assert "confirmação do professor" in resultado["erro"]
+    assert "gravados" not in resultado
+
+
+def test_com_confirmacao_a_escrita_passa(monkeypatch):
+    monkeypatch.setitem(
+        ferramentas.EXECUTORES,
+        "cadastrar_alunos",
+        lambda argumentos, anexos=None, **extras: {"ok": True, "gravados": ["123"]},
+    )
+
+    resultado = ferramentas.executar(
+        "cadastrar_alunos", {"itens": [{"ra": "123"}], "confirmado": True}
+    )
+
+    assert resultado["ok"] is True
+    assert resultado["gravados"] == ["123"]
+
+
+def test_a_proposta_sem_confirmacao_atravessa_intacta(monkeypatch):
+    """A trava olha ok=True, nao a ausencia de `confirmado`.
+
+    A PROPOSTA (ok=False + resumo) e' justamente o caminho correto, e barra-la
+    deixaria o professor sem o texto que ele precisa ler pra decidir.
+    """
+    proposta = {"ok": False, "precisa_confirmacao": True, "resumo": "Vou cadastrar 1"}
+    monkeypatch.setitem(
+        ferramentas.EXECUTORES,
+        "cadastrar_alunos",
+        lambda argumentos, anexos=None, **extras: proposta,
+    )
+
+    resultado = ferramentas.executar("cadastrar_alunos", {"itens": []})
+
+    assert resultado == proposta
+    assert resultado["resumo"] == "Vou cadastrar 1"
+
+
+def test_leitura_nao_e_afetada_pela_trava(monkeypatch):
+    """Consulta devolve ok=True sem confirmacao nenhuma, e tem que continuar."""
+    monkeypatch.setitem(
+        ferramentas.EXECUTORES,
+        "listar_turmas",
+        lambda argumentos: {"ok": True, "turmas": ["9A"]},
+    )
+
+    resultado = ferramentas.executar("listar_turmas", {})
+
+    assert resultado["ok"] is True

@@ -31,11 +31,18 @@ apaga historico de presenca. Leitura do conteudo das aulas entrou em 06/08/2026
 para a feature E (material do aluno).
 """
 
-from cupcam.ia.ferramentas import aluno, consulta, material, turma
+import logging
+
+from cupcam.ia.ferramentas import (
+    agenda, aluno, consulta, historico, material, material_adaptado,
+    planejamento, turma,
+)
 from cupcam.ia.ferramentas.material import (
     QUANTIDADE_MAXIMA as QUANTIDADE_MAXIMA_DO_MATERIAL,
     QUANTIDADE_PADRAO as QUANTIDADE_PADRAO_DO_MATERIAL,
 )
+
+logger = logging.getLogger(__name__)
 
 # Nome da ferramenta -> funcao que a executa. E' a fonte da verdade: as
 # declaracoes mandadas ao modelo sao conferidas contra este dict no teste, pra
@@ -50,6 +57,11 @@ EXECUTORES = {
     "editar_aluno": aluno._editar_aluno,
     "criar_turma": turma._criar_turma,
     "adicionar_aulas": turma._adicionar_aulas,
+    "gerenciar_agenda": agenda._gerenciar_agenda,
+    "gerenciar_plano": planejamento._gerenciar_plano,
+    "gerenciar_lembretes": planejamento._gerenciar_lembretes,
+    "consultar_historico": historico._consultar_historico,
+    "gerar_material_adaptado": material_adaptado._gerar_material_adaptado,
 }
 
 # Descricao do parametro `sala`, identica nas 6 ferramentas que resolvem turma
@@ -87,7 +99,64 @@ FERRAMENTAS_QUE_ESCREVEM = {
     "editar_aluno",
     "criar_turma",
     "adicionar_aulas",
+    # Escrevem em algumas acoes e so leem em outras. Entram na lista pelo
+    # que PODEM fazer.
+    "gerenciar_agenda",
+    "gerenciar_plano",
+    "gerenciar_lembretes",
 }
+
+# Quem NAO pode gravar sem o professor confirmar antes.
+#
+# Ate' aqui cada ferramenta checava `argumentos["confirmado"]` no proprio corpo.
+# Funciona, mas a garantia depende de quem escreve a proxima lembrar de fazer o
+# mesmo — e o Cup AI vai ganhar ferramentas que criam evento, remarcam aula e
+# sobrescrevem plano. Uma ferramenta nova que esquecesse a linha gravaria direto,
+# sem nada quebrando e sem ninguem notando ate' o dado errado aparecer na tela.
+#
+# Aqui a trava e' do EXECUTOR: mesmo que a funcao esqueca, a escrita nao passa.
+# A checagem interna continua valendo — ela e' quem monta o `resumo` do que sera'
+# gravado. Esta e' a rede embaixo, nao a substituta.
+#
+# O criterio de quem entra e' o do usuario (05/09/2026): **so' o que e' dificil
+# de desfazer**. Criar vai direto — um evento a mais o professor apaga numa
+# tecla; sobrescrever o plano que ele passou a noite escrevendo, nao.
+ACOES_QUE_EXIGEM_CONFIRMACAO = {
+    "cadastrar_alunos",
+    "editar_aluno",
+    "criar_turma",
+    "adicionar_aulas",
+}
+
+# As tres ferramentas com parametro `acao` ficam FORA da lista acima de
+# proposito: nelas a confirmacao e' decidida por ACAO, dentro da propria
+# ferramenta, seguindo o mesmo criterio de "so' o que nao tem volta".
+#
+#   gerenciar_agenda      apagar e editar pedem; criar e listar, nao
+#   gerenciar_plano       escrever pede (sobrescreve); ver, nao
+#   gerenciar_lembretes   apagar pede; criar, concluir e listar, nao
+#
+# A trava do executor e' por FERRAMENTA e nao sabe distinguir a acao — inclui-las
+# aqui exigiria confirmar ate' pra LISTAR, que e' atrito sem protecao nenhuma e
+# ensina o professor a confirmar no automatico.
+
+
+def _gravou_sem_confirmacao(nome, argumentos, resultado):
+    """True quando a ferramenta diz ter gravado sem o professor ter confirmado.
+
+    A checagem e' feita DEPOIS de executar, e nao antes, de proposito: e' a
+    propria ferramenta que valida os dados e monta o `resumo` do que sera'
+    gravado. Barrar na entrada devolveria uma recusa seca, sem o resumo que o
+    professor precisa ler pra decidir — trocaria uma trava por uma tela pior.
+
+    O que se verifica aqui e' o RESULTADO: `ok=True` sem `confirmado` significa
+    que a ferramenta gravou pulando a etapa de proposta.
+    """
+    if nome not in ACOES_QUE_EXIGEM_CONFIRMACAO:
+        return False
+    if (argumentos or {}).get("confirmado"):
+        return False
+    return bool(isinstance(resultado, dict) and resultado.get("ok"))
 
 
 def executar(nome, argumentos, anexos=None, **extras):
@@ -103,9 +172,28 @@ def executar(nome, argumentos, anexos=None, **extras):
     executor = EXECUTORES.get(nome)
     if executor is None:
         return {"ok": False, "erro": f"ferramenta {nome!r} não existe"}
+
     if nome in FERRAMENTAS_COM_ANEXO:
-        return executor(argumentos or {}, anexos=anexos, **extras)
-    return executor(argumentos or {})
+        resultado = executor(argumentos or {}, anexos=anexos, **extras)
+    else:
+        resultado = executor(argumentos or {})
+
+    # Rede embaixo da checagem que cada ferramenta ja faz. Se uma delas gravar
+    # sem confirmacao, o pedido nao passa daqui — e o log grita, porque isso e'
+    # defeito de codigo nosso, nao erro do professor nem do modelo.
+    if _gravou_sem_confirmacao(nome, argumentos, resultado):
+        logger.error(
+            "[ia] %s gravou sem confirmacao do professor — resposta descartada", nome
+        )
+        return {
+            "ok": False,
+            "erro": (
+                "esta ação precisa da confirmação do professor antes de gravar. "
+                "Mostre a ele o que será feito e chame de novo com "
+                "confirmado=true depois que ele confirmar."
+            ),
+        }
+    return resultado
 
 
 # --- Declaracoes pro modelo --------------------------------------------------
@@ -530,6 +618,331 @@ def declaracoes():
                     },
                 },
                 "required": ["turma", "aulas"],
+            },
+        },
+        {
+            "name": "gerenciar_agenda",
+            "description": (
+                "Eventos com DATA da agenda do professor: prova, nota, aula "
+                "cancelada e atividade extra. Use para qualquer pedido sobre "
+                "marcar, remarcar, consultar ou desmarcar algo num dia "
+                "específico ('marca prova de biologia dia 20', 'o que tenho "
+                "essa semana?', 'cancela a aula de sexta'). "
+                "NÃO use para o horário fixo da semana — a grade que se repete "
+                "toda semana é criada por adicionar_aulas. "
+                "Para apagar ou editar, chame primeiro SEM confirmado, mostre "
+                "o campo 'resumo' ao professor literalmente e só então chame "
+                "de novo com confirmado=true. Criar não precisa disso."
+            ),
+            "parameters_json_schema": {
+                "type": "object",
+                "properties": {
+                    "acao": {
+                        "type": "string",
+                        "enum": ["listar", "criar", "editar", "apagar"],
+                        "description": (
+                            "O que fazer. 'listar' não altera nada e pode ser "
+                            "usada livremente para conferir antes de agir."
+                        ),
+                    },
+                    "evento_id": {
+                        "type": "integer",
+                        "description": (
+                            "Qual evento editar ou apagar. Obrigatório nessas "
+                            "duas ações. Descubra com 'listar' — nunca "
+                            "adivinhe o número."
+                        ),
+                    },
+                    "data": {
+                        "type": "string",
+                        "description": (
+                            "Dia do evento, AAAA-MM-DD. Converta o que o "
+                            "professor disser ('dia 20', 'sexta que vem') "
+                            "usando a data de hoje, que está no início desta "
+                            "conversa. Se a data ficar ambígua, pergunte."
+                        ),
+                    },
+                    "tipo": {
+                        "type": "string",
+                        "enum": ["nota", "prova", "cancelada", "extra"],
+                        "description": (
+                            "'prova' para avaliação, 'cancelada' para aula que "
+                            "não vai acontecer (exige aula_id), 'extra' para "
+                            "atividade fora da rotina, 'nota' para lembrete "
+                            "com data. Nunca inventado."
+                        ),
+                    },
+                    "titulo": {
+                        "type": "string",
+                        "description": (
+                            "Título curto, como o professor diria. Não invente "
+                            "detalhe que ele não falou."
+                        ),
+                    },
+                    "descricao": {
+                        "type": "string",
+                        "description": (
+                            "Detalhe opcional. Em 'editar', omitir este campo "
+                            "MANTÉM o que já estava — não o apaga."
+                        ),
+                    },
+                    "turma": {
+                        "type": "string",
+                        "description": (
+                            "Turma do evento, como está cadastrada. Omita para "
+                            "evento PESSOAL (reunião, médico, formação): a "
+                            "agenda aceita evento sem turma de propósito."
+                        ),
+                    },
+                    "sala": {"type": "string", "description": _DESCRICAO_DA_SALA},
+                    "aula_id": {
+                        "type": "integer",
+                        "description": (
+                            "Qual aula da grade o evento afeta. Obrigatório "
+                            "para tipo 'cancelada'. Descubra com ver_grade."
+                        ),
+                    },
+                    "inicio": {
+                        "type": "string",
+                        "description": (
+                            "Só em 'listar': início do período, AAAA-MM-DD. "
+                            "Sem ele, olha de um mês atrás até três à frente."
+                        ),
+                    },
+                    "fim": {
+                        "type": "string",
+                        "description": "Só em 'listar': fim do período, AAAA-MM-DD.",
+                    },
+                    "confirmado": {
+                        "type": "boolean",
+                        "description": (
+                            "true apenas depois que o professor confirmou "
+                            "nesta conversa. Necessário para 'apagar' e "
+                            "'editar'."
+                        ),
+                    },
+                },
+                "required": ["acao"],
+            },
+        },
+        {
+            "name": "gerenciar_plano",
+            "description": (
+                "O plano de UM ENCONTRO de uma aula: o que o professor vai "
+                "dar naquele dia. Use para ler ('o que eu planejei pra "
+                "terça?') e para escrever ('anota que na terça eu vou dar "
+                "fotossíntese').\n"
+                "A grade se repete toda semana, mas o plano NÃO: ele pertence "
+                "a uma aula E a uma data. Sem data, cai na próxima ocorrência "
+                "daquela aula — se o professor falar de um dia específico, "
+                "passe a data.\n"
+                "Escrever SOBRESCREVE o que estava lá, sem como recuperar. "
+                "Chame primeiro sem confirmado, mostre o campo 'resumo' ao "
+                "professor literalmente e só então chame com confirmado=true."
+            ),
+            "parameters_json_schema": {
+                "type": "object",
+                "properties": {
+                    "acao": {
+                        "type": "string",
+                        "enum": ["ver", "escrever"],
+                        "description": "'ver' não altera nada.",
+                    },
+                    "aula_id": {
+                        "type": "integer",
+                        "description": (
+                            "Qual aula da grade. Descubra com ver_grade — "
+                            "nunca adivinhe o número."
+                        ),
+                    },
+                    "data": {
+                        "type": "string",
+                        "description": (
+                            "Dia do encontro, AAAA-MM-DD. Converta o que o "
+                            "professor disser usando a data de hoje, que está "
+                            "no início desta conversa. Omitir cai na próxima "
+                            "ocorrência da aula."
+                        ),
+                    },
+                    "plano": {
+                        "type": "string",
+                        "description": (
+                            "O texto do plano, só em 'escrever'. Escreva o "
+                            "que o professor ditou, sem completar com "
+                            "conteúdo que ele não falou."
+                        ),
+                    },
+                    "confirmado": {
+                        "type": "boolean",
+                        "description": (
+                            "true apenas depois que o professor confirmou "
+                            "nesta conversa. Necessário para 'escrever'."
+                        ),
+                    },
+                },
+                "required": ["acao", "aula_id"],
+            },
+        },
+        {
+            "name": "gerenciar_lembretes",
+            "description": (
+                "Lembretes soltos do professor — recados para ele mesmo, sem "
+                "turma nem aula ('lembrar de levar os cadernos', 'falar com a "
+                "coordenação'). Use para listar, criar, marcar como feito e "
+                "apagar.\n"
+                "Não confunda com gerenciar_agenda: lembrete é anotação solta; "
+                "o que acontece num DIA (prova, reunião marcada) é evento de "
+                "agenda.\n"
+                "Criar e concluir vão direto. Apagar exige confirmação, porque "
+                "some com o texto — quando ele só quer tirar da lista, prefira "
+                "'concluir', que mantém o registro."
+            ),
+            "parameters_json_schema": {
+                "type": "object",
+                "properties": {
+                    "acao": {
+                        "type": "string",
+                        "enum": ["listar", "criar", "concluir", "apagar"],
+                        "description": "'listar' não altera nada.",
+                    },
+                    "lembrete_id": {
+                        "type": "integer",
+                        "description": (
+                            "Qual lembrete concluir ou apagar. Descubra com "
+                            "'listar' — nunca adivinhe o número."
+                        ),
+                    },
+                    "texto": {
+                        "type": "string",
+                        "description": (
+                            "O lembrete, em 'criar'. Como o professor disse, "
+                            "sem floreio."
+                        ),
+                    },
+                    "data": {
+                        "type": "string",
+                        "description": (
+                            "Prazo opcional do lembrete, AAAA-MM-DD. Só "
+                            "quando ele mencionar um dia."
+                        ),
+                    },
+                    "feito": {
+                        "type": "boolean",
+                        "description": (
+                            "Em 'concluir': true marca como feito (padrão), "
+                            "false reabre um lembrete já concluído."
+                        ),
+                    },
+                    "incluir_feitos": {
+                        "type": "boolean",
+                        "description": (
+                            "Em 'listar': por padrão só vêm os pendentes, que "
+                            "é o que responde 'o que falta?'. true traz também "
+                            "os já concluídos."
+                        ),
+                    },
+                    "confirmado": {
+                        "type": "boolean",
+                        "description": (
+                            "true apenas depois que o professor confirmou "
+                            "nesta conversa. Necessário para 'apagar'."
+                        ),
+                    },
+                },
+                "required": ["acao"],
+            },
+        },
+        {
+            "name": "consultar_historico",
+            "description": (
+                "O passado das aulas de uma turma: frequência ou números da "
+                "aula. Use para 'quantos faltaram nas últimas aulas?', 'como "
+                "foi o engajamento dessa turma?', 'quem tem faltado muito?'.\n"
+                "Para o CONTEÚDO dado (matéria, tópicos), use "
+                "buscar_conteudo_das_aulas — esta ferramenta não traz isso.\n"
+                "REGRA QUE NÃO SE NEGOCIA: engajamento e comportamento são "
+                "COLETIVOS e anônimos. Não existe atenção por aluno neste "
+                "sistema. Nunca atribua comportamento a uma pessoa, e nunca "
+                "cruze a frequência com os números da turma — dizer que a aula "
+                "rendeu menos porque fulano faltou é exatamente o que estes "
+                "dados não permitem. Presença é individual e serve de apoio ao "
+                "professor, nunca para ranquear ou pressionar aluno."
+            ),
+            "parameters_json_schema": {
+                "type": "object",
+                "properties": {
+                    "tipo": {
+                        "type": "string",
+                        "enum": ["presenca", "insight"],
+                        "description": (
+                            "'presenca' traz quantos vieram e quem faltou, por "
+                            "aula. 'insight' traz os números coletivos da "
+                            "turma (engajamento, quedas de atenção), sem "
+                            "nenhum aluno."
+                        ),
+                    },
+                    "turma": {
+                        "type": "string",
+                        "description": (
+                            "Nome da turma, como está cadastrada. Use "
+                            "listar_turmas se não tiver certeza. Nunca "
+                            "inventado."
+                        ),
+                    },
+                    "sala": {"type": "string", "description": _DESCRICAO_DA_SALA},
+                    "quantidade": {
+                        "type": "integer",
+                        "description": (
+                            "Quantas aulas para trás. Padrão 5, máximo 20 — "
+                            "pedir tudo enche a conversa e não responde melhor."
+                        ),
+                    },
+                },
+                "required": ["tipo", "turma"],
+            },
+        },
+        {
+            "name": "gerar_material_adaptado",
+            "description": (
+                "Material de estudo das últimas aulas, adaptado ao apoio de UM "
+                "aluno específico. Use quando o professor pedir material para "
+                "um aluno com ficha de apoio ('faz um resumo adaptado pro "
+                "aluno tal', 'material pro RA 123 que tem laudo').\n"
+                "UM ALUNO POR VEZ. Nunca gere para vários, nem para 'todos da "
+                "turma que têm ficha' — isso seria exportação em massa de dado "
+                "de saúde. Se pedirem em lote, recuse e explique.\n"
+                "A ferramenta devolve o conteúdo das aulas e a ficha; QUEM "
+                "ESCREVE É VOCÊ, na conversa.\n"
+                "REGRA ABSOLUTA: o texto que você escrever NUNCA pode "
+                "mencionar o diagnóstico, a sigla, nem paráfrase que permita "
+                "identificá-lo — o material vai para o ALUNO ler, e ele não "
+                "pode descobrir o próprio laudo assim, nem um colega deduzi-lo "
+                "se o papel circular. Use a ficha só para decidir o FORMATO "
+                "(texto mais curto, passo a passo, exemplo concreto). Não "
+                "escreva o nome nem o RA no corpo do material.\n"
+                "Nunca junte isso com presença, engajamento ou comportamento."
+            ),
+            "parameters_json_schema": {
+                "type": "object",
+                "properties": {
+                    "ra": {
+                        "type": "string",
+                        "description": (
+                            "RA do aluno, exatamente como o professor informou. "
+                            "Nunca inventado, nunca deduzido do nome — use "
+                            "buscar_aluno se ele deu só o nome."
+                        ),
+                    },
+                    "quantidade": {
+                        "type": "integer",
+                        "description": (
+                            "Quantas aulas para trás entram no material. "
+                            "Padrão 3. Conta aulas que ACONTECERAM, não aulas "
+                            "com conteúdo registrado."
+                        ),
+                    },
+                },
+                "required": ["ra"],
             },
         },
     ]
