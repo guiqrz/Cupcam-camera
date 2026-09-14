@@ -118,9 +118,11 @@ def ler_classes(csv_path):
     """
     if not csv_path.exists():
         return []
+    # Le pelo NOME da coluna, nao pela posicao: a coluna "imagem" entrou na
+    # frente em 06/09/2026 e quebrou os testes que liam linha[0]. Por nome, uma
+    # coluna nova nao derruba teste nenhum.
     with open(csv_path, newline="") as f:
-        linhas = list(csv.reader(f))
-    return [linha[0] for linha in linhas[1:]]  # pula o cabecalho
+        return [linha["classe"] for linha in csv.DictReader(f)]
 
 
 def test_todas_as_pessoas_do_frame_viram_linha(monkeypatch, tmp_path):
@@ -256,3 +258,95 @@ def test_coleta_vazia_nao_apaga_o_csv_de_outra_rodada(tmp_path):
 
     assert csv_path.exists()
     assert csv_path.read_text() == "classe,x\natento,1\n"
+
+
+# --- Gravacao de imagem pra rotulagem por IA (06/09/2026) --------------------
+#
+# A rota B (IA rotula uma vez, Random Forest aprende, so' o .pkl vai pra
+# producao) precisa do RECORTE de cada pessoa, casado com a linha do CSV.
+#
+# O CLAUDE.md proibe persistir imagem de pessoa fora de duas excecoes ja
+# autorizadas. Esta e' ferramenta de coleta, roda em tools/, e nasce DESLIGADA —
+# o cenario autorizado sao 5 adultos do grupo do TCC, consentindo. O teste que
+# mais importa aqui e' o que prova que ela fica desligada sozinha.
+
+
+def ler_imagens_do_csv(csv_path):
+    """A coluna `imagem` de cada linha gravada."""
+    if not csv_path.exists():
+        return []
+    with open(csv_path, newline="") as f:
+        return [linha["imagem"] for linha in csv.DictReader(f)]
+
+
+def test_por_padrao_NAO_grava_imagem_nenhuma(monkeypatch, tmp_path):
+    """A trava que sustenta a decisao de privacidade.
+
+    Se este teste cair, a coleta passou a gravar imagem de pessoa sem ninguem
+    pedir — e o mesmo codigo roda numa sala de aula real.
+    """
+    monkeypatch.setattr(cd, "SALVAR_IMAGEM", False)
+    boxes = [(0, 0, 10, 20)]
+    poses = {boxes[0]: resultado_com_pose()}
+
+    csv_path, _ = montar_coleta(
+        monkeypatch, tmp_path, boxes, poses, frames=2, tecla=ord("1")
+    )
+
+    assert ler_classes(csv_path) == ["atento"]
+    # A coluna existe sempre, mas vem vazia: cabecalho que muda de forma
+    # conforme variavel de ambiente produziria dois CSVs incompativeis.
+    assert ler_imagens_do_csv(csv_path) == [""]
+    assert not list(tmp_path.glob("*_imagens"))
+
+
+def test_ligado_grava_um_recorte_por_linha_do_csv(monkeypatch, tmp_path):
+    """Uma imagem por PESSOA, nao por frame: o frame pode ter cinco posturas."""
+    monkeypatch.setattr(cd, "SALVAR_IMAGEM", True)
+    boxes = [(0, 0, 10, 20), (20, 0, 30, 20)]
+    poses = {caixa: resultado_com_pose() for caixa in boxes}
+
+    csv_path, _ = montar_coleta(
+        monkeypatch, tmp_path, boxes, poses, frames=2, tecla=ord("1")
+    )
+
+    nomes = ler_imagens_do_csv(csv_path)
+    assert len(nomes) == 2
+    assert len(set(nomes)) == 2, "duas pessoas nao podem apontar pro mesmo arquivo"
+
+    pasta = tmp_path / "coords_teste_imagens"
+    assert sorted(p.name for p in pasta.glob("*.jpg")) == sorted(nomes)
+
+
+def test_pessoa_sem_pose_nao_deixa_imagem_orfa(monkeypatch, tmp_path):
+    """Quem nao vira linha tambem nao vira arquivo — senao a pasta enche de
+    recorte que nenhuma linha reivindica, e a IA rotularia lixo."""
+    monkeypatch.setattr(cd, "SALVAR_IMAGEM", True)
+    com, sem = (0, 0, 10, 20), (20, 0, 30, 20)
+    poses = {com: resultado_com_pose(), sem: resultado_sem_pose()}
+
+    csv_path, _ = montar_coleta(
+        monkeypatch, tmp_path, [com, sem], poses, frames=2, tecla=ord("1")
+    )
+
+    assert len(ler_classes(csv_path)) == 1
+    assert len(list((tmp_path / "coords_teste_imagens").glob("*.jpg"))) == 1
+
+
+def test_caixa_degenerada_nao_derruba_a_linha(monkeypatch, tmp_path):
+    """Recorte vazio (pessoa na borda) perde a imagem, nao a amostra.
+
+    Perder a linha do CSV por causa da imagem seria trocar um dado bom por
+    nenhum — a pose ja' foi lida e continua valendo.
+    """
+    monkeypatch.setattr(cd, "SALVAR_IMAGEM", True)
+    # x1 == x2: o recorte sai com 0 pixels de largura.
+    boxes = [(10, 0, 10, 20)]
+    poses = {boxes[0]: resultado_com_pose()}
+
+    csv_path, _ = montar_coleta(
+        monkeypatch, tmp_path, boxes, poses, frames=2, tecla=ord("1")
+    )
+
+    assert ler_classes(csv_path) == ["atento"]
+    assert ler_imagens_do_csv(csv_path) == [""]

@@ -1,4 +1,5 @@
 import csv
+import os
 from pathlib import Path
 
 import cv2
@@ -25,6 +26,32 @@ ROTULOS = {ord("1"): "atento", ord("2"): "desatento"}
 # o acerto comeca a cair (81,9%).
 GRAVAR_1_FRAME_A_CADA = 3
 
+# Salva tambem o RECORTE de cada pessoa gravada, pra uma IA multimodal rotular
+# depois (rota B: a IA rotula uma vez, o Random Forest aprende, e so' o .pkl vai
+# pra producao).
+#
+# 🔴 NASCE DESLIGADO, e a decisao de ligar e' do usuario, nunca do codigo.
+#
+# O CLAUDE.md deste projeto proibe persistir imagem de pessoa, com duas excecoes
+# ja' autorizadas (a miniatura do aluno e o quadro no modo Lousa) — esta NAO e'
+# uma terceira excecao aberta em producao. E' ferramenta de COLETA, roda em
+# `tools/`, fora do sistema principal, e existe pro cenario especifico que o
+# usuario descreveu em 03/09/2026: **5 adultos do grupo do TCC, consentindo,
+# sem nenhum menor de idade**.
+#
+# O que NAO pode acontecer, e por isso a variavel existe em vez de um `if True`:
+# ninguem ligar isto numa sala de aula real. Numa escola, o mesmo codigo passaria
+# a gravar rosto de crianca em disco.
+#
+# Ligar assim, so' na sessao de coleta:
+#     set CUPCAM_COLETA_SALVAR_IMAGEM=1     (Windows, cmd)
+#     $env:CUPCAM_COLETA_SALVAR_IMAGEM="1"  (PowerShell)
+SALVAR_IMAGEM = os.environ.get("CUPCAM_COLETA_SALVAR_IMAGEM", "").strip() == "1"
+
+# Qualidade do JPEG dos recortes. 85 mantem a postura legivel pra IA (ombro,
+# inclinacao de cabeca) e segura o tamanho: sao milhares de recortes.
+QUALIDADE_JPEG = 85
+
 
 def _obter_csv_path():
     nome = input("Nome do coletor (Enter para usar padrao): ").strip()
@@ -49,8 +76,38 @@ def _montar_linha(resultado):
     return linha
 
 
+def _pasta_das_imagens(csv_path):
+    """Pasta irma do CSV, com o mesmo nome. Um coletor, um CSV, uma pasta."""
+    return csv_path.parent / f"{csv_path.stem}_imagens"
+
+
+def _salvar_recorte(pasta, frame, box, indice):
+    """Grava o recorte de UMA pessoa e devolve o nome do arquivo.
+
+    Recorta a mesma caixa que o MediaPipe recebeu — a IA precisa ver exatamente
+    o que virou a linha do CSV, senao ela rotula um enquadramento e o Random
+    Forest aprende outro.
+
+    Devolve "" quando a caixa esta degenerada (pessoa na borda), pra linha do
+    CSV existir mesmo assim: perder a amostra por causa da imagem seria pior.
+    """
+    x1, y1, x2, y2 = box
+    recorte = frame[max(y1, 0):max(y2, 0), max(x1, 0):max(x2, 0)]
+    if recorte.size == 0:
+        return ""
+    nome = f"{indice:06d}.jpg"
+    cv2.imwrite(
+        str(pasta / nome), recorte, [int(cv2.IMWRITE_JPEG_QUALITY), QUALIDADE_JPEG]
+    )
+    return nome
+
+
 def _gerar_cabecalho():
-    cabecalho = ["classe"]
+    # A coluna da imagem vem PRIMEIRO e sempre existe, mesmo com a gravacao
+    # desligada (ai fica vazia). Cabecalho que muda de forma conforme uma
+    # variavel de ambiente produziria dois CSVs incompativeis com o mesmo nome,
+    # e o train_model.py so' descobriria na hora de concatenar.
+    cabecalho = ["imagem", "classe"]
     cabecalho += [f"pose_{eixo}{i}" for i in range(33) for eixo in ("x", "y", "z")]
     if CONFIGURACAO in ("pose_maos", "completo"):
         cabecalho += [f"mao_esq_{eixo}{i}" for i in range(21) for eixo in ("x", "y", "z")]
@@ -95,11 +152,20 @@ def main():
     total_gravado = 0
     frames_com_rotulo = 0
     criou_o_arquivo = False
+    pasta_imagens = None
 
     try:
         camera = Camera()
         detector = Detector()
         extrator = ExtractorLandmarks()
+
+        if SALVAR_IMAGEM:
+            pasta_imagens = _pasta_das_imagens(csv_path)
+            pasta_imagens.mkdir(parents=True, exist_ok=True)
+            # Avisa ALTO: quem liga isto esta gravando imagem de pessoa em disco,
+            # e precisa saber onde ela foi parar pra apagar depois.
+            print(f"\n*** GRAVANDO IMAGEM em {pasta_imagens} ***")
+            print("*** Use so' com quem consentiu. Apague a pasta ao terminar. ***\n")
 
         arquivo_existe = csv_path.exists()
         criou_o_arquivo = not arquivo_existe
@@ -134,14 +200,25 @@ def main():
             if rotulo_ativo:
                 frames_com_rotulo += 1
             if deve_gravar:
-                for resultado in resultados:
+                for indice_pessoa, resultado in enumerate(resultados):
                     # Pessoa muito cortada pela borda ou de costas nao produz pose;
                     # gravar isso encheria o CSV de linha sem sinal nenhum.
                     if resultado is None or not resultado.pose_landmarks:
                         continue
-                    escritor.writerow([rotulo_ativo] + _montar_linha(resultado))
+                    # A imagem e' salva DENTRO deste laco, e nao por frame, pra
+                    # cada linha do CSV apontar pro recorte exato que a gerou.
+                    # Uma imagem por frame nao serviria: o frame pode ter cinco
+                    # pessoas com posturas diferentes.
+                    nome_imagem = ""
+                    if SALVAR_IMAGEM and pasta_imagens is not None:
+                        nome_imagem = _salvar_recorte(
+                            pasta_imagens, frame, boxes[indice_pessoa], total_gravado
+                        )
+                    escritor.writerow(
+                        [nome_imagem, rotulo_ativo] + _montar_linha(resultado)
+                    )
                     gravados_no_frame += 1
-                total_gravado += gravados_no_frame
+                    total_gravado += 1
 
             for indice, (x1, y1, x2, y2) in enumerate(boxes):
                 # Verde = pose lida (esta sendo gravada); vermelho = detectada mas sem

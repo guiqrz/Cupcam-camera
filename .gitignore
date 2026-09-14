@@ -67,3 +67,11 @@ models/*.pkl.bak
 # duas sessoes que sustentam os limiares do config.py ficam versionadas com
 # nome proprio (diagnostico_celular_COM_celular.csv e _SEM_celular.csv).
 tools/diagnostico_celular_amostras.csv
+
+# Recortes de pessoas gravados pela coleta (tools/collect_data.py com
+# CUPCAM_COLETA_SALVAR_IMAGEM=1), pra rotulagem por IA multimodal.
+#
+# IMAGEM DE PESSOA NUNCA VAI PRO REPOSITORIO. A pasta e' local, existe so'
+# durante a rotulagem e deve ser apagada depois — mesmo principio do audio bruto
+# e da foto original do aluno.
+tools/*_imagens/
