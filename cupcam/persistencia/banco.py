@@ -480,6 +480,59 @@ CREATE TABLE IF NOT EXISTS agenda_anexos (
 
 CREATE INDEX IF NOT EXISTS idx_agenda_anexos_evento
     ON agenda_anexos (evento_id);
+
+-- Contas de acesso ao app (22/09/2026, fatia 1 do login). 4 papeis: admin
+-- (acesso total, e' o usuario de hoje), coordenacao, professor, aluno.
+-- `aluno` nasce SEMPRE com ativo=0 — a conta existe no schema mas o login
+-- e' bloqueado ("em breve"), decisao explicita do usuario. Sem validacao de
+-- email nesta fatia (fora de escopo — ver spec de 22/09).
+CREATE TABLE IF NOT EXISTS usuarios (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    email      TEXT NOT NULL,
+    senha_hash TEXT NOT NULL,
+    papel      TEXT NOT NULL CHECK (papel IN ('admin','coordenacao','professor','aluno')),
+    ativo      INTEGER NOT NULL DEFAULT 1,
+    criado_em  TEXT NOT NULL
+);
+
+-- Indice UNIQUE separado (nao UNIQUE na coluna), mesmo padrao de
+-- idx_turmas_nome_unico: permite recriar sem dropar a tabela.
+CREATE UNIQUE INDEX IF NOT EXISTS idx_usuarios_email_unico
+    ON usuarios (email COLLATE NOCASE);
+
+-- Token de troca de uso unico (fluxo login.html -> app-cupcam). Vive so'
+-- ~60s: o app troca por uma sessao real antes de qualquer reaproveitamento
+-- ser possivel. Tabela separada de `usuarios`, mesmo principio de
+-- `transcricoes`/`lousas` -- dado efemero fica isolado do registro
+-- permanente, facil de expirar sem tocar na conta.
+CREATE TABLE IF NOT EXISTS tokens_login (
+    token      TEXT PRIMARY KEY,
+    usuario_id INTEGER NOT NULL REFERENCES usuarios(id) ON DELETE CASCADE,
+    criado_em  TEXT NOT NULL,
+    usado      INTEGER NOT NULL DEFAULT 0
+);
+
+-- Sessao real do app-cupcam, depois de trocar o token acima. Token OPACO
+-- (secrets.token_urlsafe), nao JWT -- mesma familia de exigir_chave em
+-- api.py (comparacao constant-time), e revogar sessao vira um DELETE
+-- simples, sem lidar com expiracao embutida em assinatura.
+CREATE TABLE IF NOT EXISTS sessoes_login (
+    token      TEXT PRIMARY KEY,
+    usuario_id INTEGER NOT NULL REFERENCES usuarios(id) ON DELETE CASCADE,
+    criado_em  TEXT NOT NULL
+);
+
+-- Contador de tentativas de login erradas, por IP. Limpo por janela de
+-- tempo na propria consulta (ver gestao/usuarios.py) -- sem job de limpeza
+-- separado, mesmo espirito de tokens_login.
+CREATE TABLE IF NOT EXISTS tentativas_login_falhas (
+    id        INTEGER PRIMARY KEY AUTOINCREMENT,
+    ip        TEXT NOT NULL,
+    ocorrido_em TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_tentativas_login_ip
+    ON tentativas_login_falhas (ip, ocorrido_em);
 """
 
 
