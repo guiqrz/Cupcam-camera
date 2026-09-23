@@ -1,5 +1,7 @@
 """Testes de cupcam/gestao/usuarios.py — contas, hash, tokens, sessao, rate limit."""
 
+from datetime import datetime, timedelta
+
 import pytest
 
 import cupcam.persistencia.banco as banco
@@ -67,3 +69,56 @@ def test_autenticar_conta_bloqueada_recusa(banco_temporario):
     gestao_usuarios.criar_usuario("aluno@escola.com", "senha1", "aluno")
     with pytest.raises(gestao_usuarios.CredenciaisInvalidasError):
         gestao_usuarios.autenticar("aluno@escola.com", "senha1")
+
+
+def test_gerar_e_trocar_token(banco_temporario):
+    usuario_id = gestao_usuarios.criar_usuario("prof@escola.com", "senha1", "professor")
+    token = gestao_usuarios.gerar_token_de_login(usuario_id)
+
+    resultado = gestao_usuarios.trocar_token_por_sessao(token)
+    assert resultado["usuario"]["id"] == usuario_id
+    assert resultado["usuario"]["papel"] == "professor"
+    assert len(resultado["sessao"]) > 20
+
+
+def test_trocar_token_usado_2x_falha_na_segunda(banco_temporario):
+    usuario_id = gestao_usuarios.criar_usuario("prof@escola.com", "senha1", "professor")
+    token = gestao_usuarios.gerar_token_de_login(usuario_id)
+
+    gestao_usuarios.trocar_token_por_sessao(token)
+    with pytest.raises(gestao_usuarios.TokenInvalidoError):
+        gestao_usuarios.trocar_token_por_sessao(token)
+
+
+def test_trocar_token_inexistente_falha(banco_temporario):
+    with pytest.raises(gestao_usuarios.TokenInvalidoError):
+        gestao_usuarios.trocar_token_por_sessao("token-que-nao-existe")
+
+
+def test_trocar_token_expirado_falha(banco_temporario, monkeypatch):
+    usuario_id = gestao_usuarios.criar_usuario("prof@escola.com", "senha1", "professor")
+    token = gestao_usuarios.gerar_token_de_login(usuario_id)
+
+    # Reescreve criado_em pra 61s atras -- expira sem precisar de sleep real.
+    passado = datetime.now() - timedelta(seconds=61)
+    with banco.get_connection() as conn:
+        conn.execute(
+            "UPDATE tokens_login SET criado_em = ? WHERE token = ?",
+            (passado.isoformat(timespec="seconds"), token),
+        )
+
+    with pytest.raises(gestao_usuarios.TokenInvalidoError):
+        gestao_usuarios.trocar_token_por_sessao(token)
+
+
+def test_usuario_da_sessao_valida(banco_temporario):
+    usuario_id = gestao_usuarios.criar_usuario("prof@escola.com", "senha1", "professor")
+    token = gestao_usuarios.gerar_token_de_login(usuario_id)
+    resultado = gestao_usuarios.trocar_token_por_sessao(token)
+
+    usuario = gestao_usuarios.usuario_da_sessao(resultado["sessao"])
+    assert usuario["id"] == usuario_id
+
+
+def test_usuario_da_sessao_invalida_devolve_none(banco_temporario):
+    assert gestao_usuarios.usuario_da_sessao("sessao-que-nao-existe") is None

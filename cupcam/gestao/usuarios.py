@@ -95,3 +95,71 @@ def autenticar(email, senha):
         raise CredenciaisInvalidasError("email ou senha invalidos.")
 
     return {"id": linha["id"], "email": linha["email"], "papel": linha["papel"]}
+
+
+def gerar_token_de_login(usuario_id):
+    """Cria um token de troca de uso unico. Vive SEGUNDOS_DE_VIDA_DO_TOKEN segundos."""
+    inicializar_banco()
+    token = secrets.token_urlsafe(32)
+    with get_connection() as conn:
+        conn.execute(
+            "INSERT INTO tokens_login (token, usuario_id, criado_em, usado) "
+            "VALUES (?, ?, ?, 0)",
+            (token, usuario_id, datetime.now().isoformat(timespec="seconds")),
+        )
+    return token
+
+
+def trocar_token_por_sessao(token):
+    """Troca um token de uso unico por uma sessao real.
+
+    O token e' marcado usado=1 mesmo quando a troca falha por expiracao --
+    uma vez apresentado, nao serve mais, expirado ou nao. So' nao marca
+    quando o token simplesmente nao existe (nada pra marcar).
+    """
+    inicializar_banco()
+    with get_connection() as conn:
+        linha = conn.execute(
+            "SELECT usuario_id, criado_em, usado FROM tokens_login WHERE token = ?",
+            (token,),
+        ).fetchone()
+
+        if linha is None:
+            raise TokenInvalidoError("token invalido.")
+        if linha["usado"]:
+            raise TokenInvalidoError("token ja utilizado.")
+
+        conn.execute("UPDATE tokens_login SET usado = 1 WHERE token = ?", (token,))
+
+        criado_em = datetime.fromisoformat(linha["criado_em"])
+        if datetime.now() - criado_em > timedelta(seconds=SEGUNDOS_DE_VIDA_DO_TOKEN):
+            raise TokenInvalidoError("token expirado.")
+
+        usuario = conn.execute(
+            "SELECT id, email, papel FROM usuarios WHERE id = ?",
+            (linha["usuario_id"],),
+        ).fetchone()
+
+        sessao = secrets.token_urlsafe(32)
+        conn.execute(
+            "INSERT INTO sessoes_login (token, usuario_id, criado_em) VALUES (?, ?, ?)",
+            (sessao, usuario["id"], datetime.now().isoformat(timespec="seconds")),
+        )
+
+    return {
+        "sessao": sessao,
+        "usuario": {"id": usuario["id"], "email": usuario["email"], "papel": usuario["papel"]},
+    }
+
+
+def usuario_da_sessao(sessao):
+    """Devolve {id, email, papel} da sessao, ou None se invalida."""
+    inicializar_banco()
+    with get_connection() as conn:
+        linha = conn.execute(
+            "SELECT u.id, u.email, u.papel FROM sessoes_login s "
+            "JOIN usuarios u ON u.id = s.usuario_id "
+            "WHERE s.token = ?",
+            (sessao,),
+        ).fetchone()
+    return dict(linha) if linha is not None else None
