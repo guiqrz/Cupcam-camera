@@ -27,6 +27,7 @@ import secrets
 import sqlite3
 
 from fastapi import (
+    APIRouter,
     BackgroundTasks,
     Body,
     Depends,
@@ -67,6 +68,7 @@ from cupcam.gestao import lembretes as gestao_lembretes
 from cupcam.gestao import materias as gestao_materias
 from cupcam.gestao import planos as gestao_planos
 from cupcam.gestao import turmas as gestao_turmas
+from cupcam.gestao import usuarios as gestao_usuarios
 from cupcam.gestao.alunos import (
     HistoricoExistente,
     cadastrar_aluno_por_id,
@@ -403,6 +405,115 @@ app.add_middleware(
 # corpo grande demais o mais cedo possivel, sem deixar nem o parser multipart
 # ver os bytes da foto.
 app.add_middleware(LimitadorDeCorpo, limite=LIMITE_CORPO_REQUISICAO_BYTES)
+
+
+# --- Rotas de autenticacao ---------------------------------------------------
+#
+# UNICO grupo de rotas fora de Depends(exigir_chave): sao chamadas direto
+# pelo NAVEGADOR (login.html, JS puro, sem servidor proprio pra guardar a
+# X-API-Key) -- ver spec 2026-09-22. A protecao aqui e' a senha do usuario
+# (bcrypt) + rate limit por IP, nunca a chave da API.
+#
+# `dependencies=[Depends(exigir_chave)]` no FastAPI(...) acima e' GLOBAL: um
+# APIRouter comum incluido via app.include_router() ainda herda essa lista
+# (dependencia de app nao e' por-rota, e' por-aplicacao). A unica forma limpa
+# de excluir estas 3 rotas sem tocar exigir_chave nem o FastAPI(...) principal
+# e' uma sub-aplicacao ASGI PROPRIA, sem essa dependencia, montada com
+# app.mount() -- um mount e' isolado da lista de dependencies do app pai.
+router_auth = APIRouter(tags=["auth"])
+
+
+class LoginRequisitado(BaseModel):
+    """Corpo do POST /auth/login."""
+
+    email: str
+    senha: str
+
+
+class TrocaDeToken(BaseModel):
+    """Corpo do POST /auth/trocar-token."""
+
+    token: str
+
+
+class NovoUsuario(BaseModel):
+    """Corpo do POST /auth/criar-usuario."""
+
+    email: str
+    senha: str = Field(min_length=6)
+    papel: str
+
+
+def _ip_do_cliente(request: Request) -> str:
+    """IP de quem chamou, pro rate limit do login.
+
+    request.client.host e' None em alguns ambientes de teste/ASGI puro --
+    cai pra string fixa nesse caso, que ainda agrupa corretamente as
+    chamadas de UM MESMO processo de teste.
+    """
+    return request.client.host if request.client else "desconhecido"
+
+
+@router_auth.post("/login", status_code=201)
+def login(corpo: LoginRequisitado, request: Request):
+    """Confere email+senha, devolve token de troca de uso unico (60s).
+
+    Rate limit: 5 tentativas erradas por IP em 5 minutos -- 429 na 6a.
+    """
+    ip = _ip_do_cliente(request)
+    if gestao_usuarios.excedeu_limite_de_tentativas(ip):
+        raise HTTPException(
+            status_code=429, detail="muitas tentativas. aguarde alguns minutos."
+        )
+
+    try:
+        usuario = gestao_usuarios.autenticar(corpo.email, corpo.senha)
+    except gestao_usuarios.CredenciaisInvalidasError as erro:
+        gestao_usuarios.registrar_tentativa_falha(ip)
+        logger.warning("[seguranca] login falhou para %s", corpo.email)
+        raise HTTPException(status_code=401, detail=str(erro))
+
+    token = gestao_usuarios.gerar_token_de_login(usuario["id"])
+    return {"token": token}
+
+
+@router_auth.post("/trocar-token")
+def trocar_token(corpo: TrocaDeToken):
+    """Troca o token de uso unico (da URL do redirect) por uma sessao real."""
+    try:
+        resultado = gestao_usuarios.trocar_token_por_sessao(corpo.token)
+    except gestao_usuarios.TokenInvalidoError as erro:
+        raise HTTPException(status_code=401, detail=str(erro))
+    return resultado
+
+
+@router_auth.post("/criar-usuario", status_code=201)
+def criar_usuario(corpo: NovoUsuario, x_sessao: str = Header(default="")):
+    """Cria conta de coordenacao/professor/aluno. Exige sessao de admin.
+
+    O FastAPI mapeia o parametro x_sessao pro header X-Sessao sozinho,
+    mesmo padrao de x_api_key em exigir_chave.
+    """
+    usuario_da_sessao = gestao_usuarios.usuario_da_sessao(x_sessao)
+    if usuario_da_sessao is None or usuario_da_sessao["papel"] != "admin":
+        raise HTTPException(status_code=401, detail="requer sessao de administrador.")
+
+    try:
+        usuario_id = gestao_usuarios.criar_usuario(corpo.email, corpo.senha, corpo.papel)
+    except gestao_usuarios.EmailDuplicadoError as erro:
+        raise HTTPException(status_code=409, detail=str(erro))
+    except gestao_usuarios.PapelInvalidoError as erro:
+        raise HTTPException(status_code=422, detail=str(erro))
+    return {"id": usuario_id}
+
+
+# Sub-aplicacao ASGI sem dependencies -- montada, nao incluida, exatamente pra
+# NAO herdar o dependencies=[Depends(exigir_chave)] do app principal (ver
+# comentario acima de router_auth). app.mount("/auth", ...) preserva o CORS
+# (roda no meio do ASGI, fora do escopo do roteamento) sem reaplicar a chave.
+app_auth = FastAPI(title="CUPCAM Auth")
+app_auth.include_router(router_auth)
+app.mount("/auth", app_auth)
 
 
 _FORMATO_DATA_LEMBRETE = re.compile(r"\d{4}-\d{2}-\d{2}")
