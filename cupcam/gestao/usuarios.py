@@ -163,3 +163,29 @@ def usuario_da_sessao(sessao):
             (sessao,),
         ).fetchone()
     return dict(linha) if linha is not None else None
+
+
+def registrar_tentativa_falha(ip):
+    """Grava uma tentativa de login errada, pra contagem do rate limit."""
+    inicializar_banco()
+    with get_connection() as conn:
+        conn.execute(
+            "INSERT INTO tentativas_login_falhas (ip, ocorrido_em) VALUES (?, ?)",
+            (ip, datetime.now().isoformat(timespec="seconds")),
+        )
+
+
+def excedeu_limite_de_tentativas(ip):
+    """True se o IP teve LIMITE_DE_TENTATIVAS+ falhas nos ultimos
+    JANELA_DE_TENTATIVAS_MINUTOS minutos."""
+    inicializar_banco()
+    limite_temporal = (
+        datetime.now() - timedelta(minutes=JANELA_DE_TENTATIVAS_MINUTOS)
+    ).isoformat(timespec="seconds")
+    with get_connection() as conn:
+        total = conn.execute(
+            "SELECT COUNT(*) AS total FROM tentativas_login_falhas "
+            "WHERE ip = ? AND ocorrido_em > ?",
+            (ip, limite_temporal),
+        ).fetchone()["total"]
+    return total >= LIMITE_DE_TENTATIVAS

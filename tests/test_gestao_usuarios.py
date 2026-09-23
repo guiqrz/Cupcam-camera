@@ -122,3 +122,32 @@ def test_usuario_da_sessao_valida(banco_temporario):
 
 def test_usuario_da_sessao_invalida_devolve_none(banco_temporario):
     assert gestao_usuarios.usuario_da_sessao("sessao-que-nao-existe") is None
+
+
+def test_excedeu_limite_falso_com_poucas_tentativas(banco_temporario):
+    for _ in range(4):
+        gestao_usuarios.registrar_tentativa_falha("10.0.0.1")
+    assert gestao_usuarios.excedeu_limite_de_tentativas("10.0.0.1") is False
+
+
+def test_excedeu_limite_verdadeiro_com_5_tentativas(banco_temporario):
+    for _ in range(5):
+        gestao_usuarios.registrar_tentativa_falha("10.0.0.1")
+    assert gestao_usuarios.excedeu_limite_de_tentativas("10.0.0.1") is True
+
+
+def test_limite_e_por_ip_nao_global(banco_temporario):
+    for _ in range(5):
+        gestao_usuarios.registrar_tentativa_falha("10.0.0.1")
+    assert gestao_usuarios.excedeu_limite_de_tentativas("10.0.0.2") is False
+
+
+def test_tentativa_fora_da_janela_nao_conta(banco_temporario):
+    passado = datetime.now() - timedelta(minutes=6)
+    with banco.get_connection() as conn:
+        for _ in range(5):
+            conn.execute(
+                "INSERT INTO tentativas_login_falhas (ip, ocorrido_em) VALUES (?, ?)",
+                ("10.0.0.1", passado.isoformat(timespec="seconds")),
+            )
+    assert gestao_usuarios.excedeu_limite_de_tentativas("10.0.0.1") is False
