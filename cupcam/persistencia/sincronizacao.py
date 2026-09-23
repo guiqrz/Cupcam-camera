@@ -81,6 +81,12 @@ ORDEM_DAS_TABELAS = (
     "sessao_modos",
     "transcricoes",
     "transcricao_trechos",
+    # Fatia 1 do login (22/09/2026) — usuarios primeiro, as outras tres a
+    # referenciam via FK.
+    "usuarios",
+    "tokens_login",
+    "sessoes_login",
+    "tentativas_login_falhas",
 )
 
 # Quantas linhas cabem num MESMO statement (`VALUES (?,?),(?,?),...`).
