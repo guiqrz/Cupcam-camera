@@ -22,6 +22,7 @@ fastapi==0.139.2
 uvicorn==0.51.0
 pydantic==2.13.4
 python-multipart==0.0.32        # Form/UploadFile das rotas de cadastro
+bcrypt==5.0.0                    # hash de senha das contas de login (22/09)
 
 # --- Banco na nuvem ---
 turso-serverless==0.1.0         # DB-API 2.0 igual ao sqlite3; escolhido em 19/08
