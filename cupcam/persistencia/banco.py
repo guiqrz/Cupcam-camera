@@ -1488,6 +1488,69 @@ def _migrar_unique_nome_da_turma(conn):
 #
 # ⚠️ A ORDEM E' PARTE DO CONTRATO. Tres pares dependem dela, e trocar qualquer um
 # quebra em silencio — sem excecao, sem log, so' uma coluna que some:
+def _migrar_tabelas_login(conn):
+    """Cria as tabelas do login (fatia 1, 22/09/2026) num banco que ainda nao
+    as tenha. Idempotente.
+
+    POR QUE PRECISA SER MIGRACAO E NAO SO' SCHEMA (23/09/2026): as 4 tabelas
+    tambem estao no SCHEMA bruto, mas SCHEMA so' roda inteiro em banco NOVO
+    (versao 0) ou com forcar=True. Um banco que ja' estava na versao 19 antes
+    desta fatia nunca executa o SCHEMA de novo, entao sem esta migracao a
+    tabela `usuarios` nunca nasce — nem local, nem no Turso de producao — e o
+    login quebra com "no such table: usuarios" em silencio.
+
+    Ver o comentario de `usuarios` no SCHEMA pra o desenho das 4 tabelas.
+    """
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS usuarios (
+            id         INTEGER PRIMARY KEY AUTOINCREMENT,
+            email      TEXT NOT NULL,
+            senha_hash TEXT NOT NULL,
+            papel      TEXT NOT NULL CHECK (papel IN ('admin','coordenacao','professor','aluno')),
+            ativo      INTEGER NOT NULL DEFAULT 1,
+            criado_em  TEXT NOT NULL
+        )
+        """
+    )
+    conn.execute(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_usuarios_email_unico "
+        "ON usuarios (email COLLATE NOCASE)"
+    )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS tokens_login (
+            token      TEXT PRIMARY KEY,
+            usuario_id INTEGER NOT NULL REFERENCES usuarios(id) ON DELETE CASCADE,
+            criado_em  TEXT NOT NULL,
+            usado      INTEGER NOT NULL DEFAULT 0
+        )
+        """
+    )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS sessoes_login (
+            token      TEXT PRIMARY KEY,
+            usuario_id INTEGER NOT NULL REFERENCES usuarios(id) ON DELETE CASCADE,
+            criado_em  TEXT NOT NULL
+        )
+        """
+    )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS tentativas_login_falhas (
+            id        INTEGER PRIMARY KEY AUTOINCREMENT,
+            ip        TEXT NOT NULL,
+            ocorrido_em TEXT NOT NULL
+        )
+        """
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_tentativas_login_ip "
+        "ON tentativas_login_falhas (ip, ocorrido_em)"
+    )
+
+
 _MIGRACOES = (
     _migrar_coluna_foto_thumb,
     _migrar_coluna_aula_id,
@@ -1518,6 +1581,7 @@ _MIGRACOES = (
     # turmas (DROP + RENAME), e indice criado antes dela morreria junto com a
     # tabela velha, sem erro nenhum pra avisar.
     _migrar_unique_nome_da_turma,
+    _migrar_tabelas_login,
 )
 
 # A versao do schema que ESTE codigo sabe montar: uma por migracao registrada.
