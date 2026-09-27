@@ -352,7 +352,7 @@ def _criar_evento_simples():
     return agenda.criar_evento(SEGUNDA, "nota", "trazer o projetor")
 
 
-def test_anexar_link_guarda_o_endereco_e_marca_como_link():
+def test_anexar_link_guarda_o_endereco_e_marca_como_link(banco_temporario):
     evento_id = _criar_evento_simples()
     anexo_id = agenda.anexar_link(evento_id, "https://docs.exemplo.com/aula", "slides")
 
@@ -365,7 +365,7 @@ def test_anexar_link_guarda_o_endereco_e_marca_como_link():
     assert anexo["tamanho"] == 0
 
 
-def test_link_sem_nome_cai_no_dominio():
+def test_link_sem_nome_cai_no_dominio(banco_temporario):
     """Sem rotulo, "docs.exemplo.com" conta mais ao professor que "link"."""
     evento_id = _criar_evento_simples()
     agenda.anexar_link(evento_id, "https://docs.exemplo.com/pasta/arquivo")
@@ -384,23 +384,23 @@ def test_link_sem_nome_cai_no_dominio():
         "   ",
     ],
 )
-def test_link_fora_de_http_e_recusado(url):
+def test_link_fora_de_http_e_recusado(banco_temporario, url):
     evento_id = _criar_evento_simples()
     with pytest.raises(agenda.ErroDeAgenda):
         agenda.anexar_link(evento_id, url)
 
 
-def test_link_longo_demais_e_recusado():
+def test_link_longo_demais_e_recusado(banco_temporario):
     evento_id = _criar_evento_simples()
     with pytest.raises(agenda.ErroDeAgenda):
         agenda.anexar_link(evento_id, "https://x.com/" + "a" * agenda.LIMITE_URL)
 
 
-def test_anexar_link_em_evento_que_nao_existe_devolve_none():
+def test_anexar_link_em_evento_que_nao_existe_devolve_none(banco_temporario):
     assert agenda.anexar_link(9999, "https://exemplo.com") is None
 
 
-def test_o_banco_recusa_anexo_com_arquivo_E_link():
+def test_o_banco_recusa_anexo_com_arquivo_E_link(banco_temporario):
     """O CHECK e' a trava final: sem ele a tela nao saberia o que abrir."""
     import sqlite3
 
@@ -415,7 +415,7 @@ def test_o_banco_recusa_anexo_com_arquivo_E_link():
             )
 
 
-def test_o_banco_recusa_anexo_sem_arquivo_E_sem_link():
+def test_o_banco_recusa_anexo_sem_arquivo_E_sem_link(banco_temporario):
     import sqlite3
 
     evento_id = _criar_evento_simples()
@@ -429,7 +429,7 @@ def test_o_banco_recusa_anexo_sem_arquivo_E_sem_link():
             )
 
 
-def test_listar_anexos_traz_arquivo_e_link_juntos():
+def test_listar_anexos_traz_arquivo_e_link_juntos(banco_temporario):
     """A tela desenha uma lista so'; quem separa os dois e' `eh_link`."""
     evento_id = _criar_evento_simples()
     with get_connection() as conn:
@@ -447,7 +447,7 @@ def test_listar_anexos_traz_arquivo_e_link_juntos():
     assert anexos[1]["url"] == "https://exemplo.com/slides"
 
 
-def test_apagar_evento_leva_os_links_junto():
+def test_apagar_evento_leva_os_links_junto(banco_temporario):
     evento_id = _criar_evento_simples()
     agenda.anexar_link(evento_id, "https://exemplo.com/slides")
 
@@ -471,7 +471,7 @@ HEADERS = {"X-API-Key": CHAVE_TESTE}
 
 
 @pytest.fixture
-def cliente(monkeypatch):
+def cliente(banco_temporario, monkeypatch):
     from fastapi.testclient import TestClient
 
     import cupcam.web.api as api

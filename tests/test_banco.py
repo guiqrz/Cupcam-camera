@@ -1510,7 +1510,7 @@ def test_a_marca_nova_nao_herda_o_pragma_do_banco_antigo(banco_temporario):
         # A chave que o pragma REALMENTE marcava continua enxergando a marca.
         assert banco._ler_versao_do_schema(conn, banco._CHAVE_CONTEUDO_POR_DATA) == 1
 
-def test_nenhum_teste_fala_com_o_banco_na_nuvem(monkeypatch):
+def test_nenhum_teste_fala_com_o_banco_na_nuvem(banco_temporario, monkeypatch):
     """A suite roda no arquivo local, mesmo com CUPCAM_TURSO_URL no ambiente.
 
     Sem esta trava (fixture nunca_o_banco_de_producao, em conftest.py) o destino

@@ -77,6 +77,34 @@ def nunca_o_banco_de_producao():
 
 
 @pytest.fixture(autouse=True)
+def nunca_o_banco_real_do_notebook(tmp_path):
+    """Nenhum teste toca no cupcam.db real do notebook (27/09/2026).
+
+    A trava de cima protege o TURSO; esta protege o ARQUIVO LOCAL, que nao e'
+    rascunho: e' o banco que a camera sobe inteiro pra nuvem no fim de cada
+    aula. Descoberto em 27/09/2026: os testes de link de tests/test_agenda.py
+    nao pediam `banco_temporario` e cada rodada da suite gravava 14 eventos
+    "trazer o projetor" no banco real -- 519 acumulados, e 240 ja' tinham
+    subido pra producao pelo sync de agosto.
+
+    Aponta o banco pra um caminho que NAO pode ser aberto (pasta inexistente),
+    em vez de um arquivo temporario valido, de proposito: redirecionar em
+    silencio esconderia o esquecimento. Assim, teste que precisa de banco e
+    nao pediu `banco_temporario` quebra com "unable to open database file", e
+    o conserto e' uma palavra na assinatura do teste. `banco_temporario` roda
+    DEPOIS desta (fixture pedida vem depois das autouse) e sobrescreve o
+    caminho normalmente.
+
+    NAO usa monkeypatch pelo mesmo motivo da trava do Turso: um undo() no meio
+    do teste desfaria a trava.
+    """
+    anterior = banco.DB_PATH
+    banco.DB_PATH = str(tmp_path / "pasta-que-nao-existe" / "banco-real-bloqueado.db")
+    yield
+    banco.DB_PATH = anterior
+
+
+@pytest.fixture(autouse=True)
 def migracao_do_zero():
     """Cada teste comeca sem a marca de "ja' migrei nesta execucao".
 

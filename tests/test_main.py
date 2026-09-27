@@ -6,6 +6,23 @@ import cupcam.main as m
 from cupcam import modos
 
 
+@pytest.fixture(autouse=True)
+def banco_da_sessao_simulado(monkeypatch):
+    """Os dois acessos a banco que main() faz logo depois de iniciar_sessao.
+
+    Sem isto, todo teste com turma ativa LIA o cupcam.db real do notebook
+    (ler_inicio_da_sessao) e o registro de modo tentava gravar nele -- achado
+    em 27/09/2026 pela trava nunca_o_banco_real_do_notebook do conftest.
+    autouse, e nao uma linha em cada helper: os testes deste arquivo montam os
+    dubles do banco por pelo menos tres caminhos diferentes (_mockar_banco,
+    _preparar_ciclo_com_modo e mocks soltos), e um helper esquecido voltaria a
+    tocar o banco real. Teste que confere o registro de modo troca
+    registrar_modo de novo, e o monkeypatch dele vence este.
+    """
+    monkeypatch.setattr(m, "ler_inicio_da_sessao", lambda sessao_id: "2026-09-27 10:00:00")
+    monkeypatch.setattr(m, "registrar_modo", lambda sessao_id, modo: None)
+
+
 def test_formatar_resultado_sem_pessoas():
     resultado = {
         "total_amostras": 0,
