@@ -22,7 +22,18 @@ services:
     branch: main
 
     buildCommand: pip install -r requirements-nuvem.txt
-    startCommand: uvicorn cupcam.web.api:app --host 0.0.0.0 --port $PORT
+    # --proxy-headers --forwarded-allow-ips='*': faz o uvicorn ler o IP real
+    # do visitante no header X-Forwarded-For. Sem isso, request.client.host e'
+    # o IP do BALANCEADOR do Render, o mesmo pra todo mundo — e o rate limit
+    # do login (5 erros por IP) bloquearia a escola inteira por causa dos
+    # erros de uma pessoa so'.
+    #
+    # Confiar em qualquer origem ('*') so' e' seguro AQUI: no Render o
+    # container nao e' alcancavel direto da internet, so' pelo balanceador,
+    # que sobrescreve o X-Forwarded-For. Rodando a API exposta de outro jeito
+    # (tunel no notebook, por exemplo), NAO copie estas flags: la' qualquer um
+    # mandaria um X-Forwarded-For falso e ganharia tentativas infinitas.
+    startCommand: uvicorn cupcam.web.api:app --host 0.0.0.0 --port $PORT --proxy-headers --forwarded-allow-ips='*'
 
     # SEM healthCheckPath de proposito: toda rota desta API exige o header
     # X-API-Key (dependencies=[Depends(exigir_chave)] no FastAPI(...)), e o
@@ -60,8 +71,14 @@ services:
       # Dominio do site. CORS nao e' o que protege a API (quem protege e' a
       # X-API-Key — ver o comentario em api.py), mas manter a lista certa evita
       # que o navegador do professor seja barrado sem motivo.
+      #
+      # ⚠️ LOGIN: a origem do site Strix (onde fica o login.html) TAMBEM
+      # precisa entrar aqui, separada por virgula — as rotas /auth/* sao
+      # chamadas direto do navegador dele, e sem a origem na lista o login e'
+      # barrado pelo CORS. Origem do Strix em producao (27/09/2026):
+      # https://cupcam-strix.vercel.app
       - key: CUPCAM_ORIGENS_PERMITIDAS
-        value: "https://cupcam-app.vercel.app"
+        value: "https://cupcam-app.vercel.app,https://cupcam-strix.vercel.app"
 
       # --- Cup AI ---
       - key: GEMINI_API_KEY

@@ -34,6 +34,18 @@ esta no arquivo local. Hoje isso e' seguro porque o site so' LE do Turso.
 tela de Administracao, por exemplo), este desenho apaga essa escrita na proxima
 sincronizacao. Nessa hora o sincronizador precisa mudar junto — nao e' um
 detalhe de implementacao, e' uma decisao de arquitetura.
+
+### A excecao: as tabelas do login (`TABELAS_SO_DA_NUVEM`, 26/09/2026)
+
+Esse dia chegou com o login. Contas, tokens, sessoes e tentativas sao ESCRITOS
+pela API do Render direto no Turso — o notebook nem participa. Enquanto elas
+estavam em `ORDEM_DAS_TABELAS`, a sincronizacao do fim de cada aula apagava na
+nuvem as contas e sessoes criadas la' e subia no lugar o `senha_hash` e as
+sessoes do banco local de desenvolvimento.
+
+Por isso essas 4 tabelas NAO sincronizam em sentido nenhum: nem DELETE, nem
+INSERT, nem pra la', nem pra ca'. A nuvem e' a unica dona delas. O resto do
+banco continua no sentido unico de sempre.
 """
 
 import logging
@@ -54,8 +66,9 @@ logger = logging.getLogger(__name__)
 # se refere. Calculada a partir dos foreign keys reais do schema, nao escrita a
 # mao: `pragma foreign_key_list` de cada tabela, ordenado topologicamente.
 #
-# Uma tabela nova no schema precisa entrar aqui, senao ela simplesmente nao sobe
-# — e o site nao mostra o dado dela. `verificar_cobertura_das_tabelas()` existe
+# Uma tabela nova no schema precisa entrar aqui (ou em TABELAS_SO_DA_NUVEM,
+# logo abaixo, se quem escreve nela e' a API na nuvem), senao ela simplesmente
+# nao sobe — e o site nao mostra o dado dela. `verificar_cobertura_das_tabelas()` existe
 # pra isso virar um erro visivel em vez de um dado faltando em silencio.
 ORDEM_DAS_TABELAS = (
     "conversas",
@@ -81,6 +94,28 @@ ORDEM_DAS_TABELAS = (
     "sessao_modos",
     "transcricoes",
     "transcricao_trechos",
+)
+
+# Tabelas que existem no schema mas NUNCA sincronizam — a nuvem e' a dona
+# delas. Ver "A excecao" no topo do modulo.
+#
+# Ficam numa lista EXPLICITA, e nao simplesmente de fora de ORDEM_DAS_TABELAS,
+# por dois motivos:
+#
+#   1. `verificar_cobertura_das_tabelas()` precisa distinguir "fora de
+#      proposito" de "esquecida". Sem esta lista, o alarme de tabela esquecida
+#      teria que ser desligado pra elas — e desligaria pra proxima tambem.
+#   2. `_limpar_tabelas` e `_escrever_tabela` recusam qualquer uma delas. Se
+#      alguem um dia recolocar `usuarios` em ORDEM_DAS_TABELAS achando que foi
+#      esquecida (foi exatamente o que aconteceu em e7fa5e1), a sincronizacao
+#      falha com erro em vez de apagar as contas da escola em silencio.
+TABELAS_SO_DA_NUVEM = frozenset(
+    {
+        "usuarios",
+        "tokens_login",
+        "sessoes_login",
+        "tentativas_login_falhas",
+    }
 )
 
 # Quantas linhas cabem num MESMO statement (`VALUES (?,?),(?,?),...`).
@@ -180,8 +215,21 @@ def verificar_cobertura_das_tabelas(conn):
 
     Uma tabela esquecida aqui nao da erro nenhum: ela so' nunca sobe, e o dado
     dela some do site sem aviso. Melhor descobrir isso num teste.
+
+    As de TABELAS_SO_DA_NUVEM nao contam como esquecidas: ficar de fora e' a
+    decisao, nao o descuido.
     """
-    return sorted(_tabelas_do_banco_local(conn) - set(ORDEM_DAS_TABELAS))
+    cobertas = set(ORDEM_DAS_TABELAS) | TABELAS_SO_DA_NUVEM
+    return sorted(_tabelas_do_banco_local(conn) - cobertas)
+
+
+def _recusar_tabela_so_da_nuvem(tabela):
+    """Ultima trava antes de um DELETE/INSERT: ver TABELAS_SO_DA_NUVEM."""
+    if tabela in TABELAS_SO_DA_NUVEM:
+        raise ErroDeSincronizacao(
+            "a tabela {} e' so' da nuvem (login) e nunca sincroniza — ela nao "
+            "pode estar em ORDEM_DAS_TABELAS".format(tabela)
+        )
 
 
 def _ler_tabela(conn_local, tabela):
@@ -288,6 +336,10 @@ def _limpar_tabelas(acumulador, tabelas):
     delete-insert tabela a tabela quebraria pelo mesmo motivo: o insert de
     `alunos` chegaria antes do delete de `turmas`.
     """
+    # Confere TODAS antes de enfileirar a primeira: recusar no meio deixaria
+    # metade dos DELETEs ja' na fila (ou ja' executados, contra sqlite3 puro).
+    for tabela in tabelas:
+        _recusar_tabela_so_da_nuvem(tabela)
     for tabela in reversed(tabelas):
         acumulador.adicionar('DELETE FROM "{}"'.format(tabela))
 
@@ -382,6 +434,7 @@ def _escrever_tabela(acumulador, tabela, colunas, linhas):
     levou 1,5s — 3,3x. Agrupar as VIAGENS nao bastou porque o servidor executa
     cada statement do batch individualmente.
     """
+    _recusar_tabela_so_da_nuvem(tabela)
     if not linhas:
         return 0
 
