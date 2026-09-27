@@ -583,7 +583,7 @@ app.mount("/auth", app_auth)
 
 @app.get("/conta/sessao")
 def sessao_atual(x_sessao: str = Header(default="")):
-    """Header X-Sessao -> {"usuario": {id, email, papel}} ou {"usuario": null}.
+    """Header X-Sessao -> {"usuario": {id, email, papel, nome}} ou {"usuario": null}.
 
     null quando a sessao nao existe, venceu (7 dias) ou e' de conta desativada
     -- a mesma resposta pros tres, quem pergunta nao precisa saber o motivo.
@@ -598,7 +598,12 @@ def sessao_atual(x_sessao: str = Header(default="")):
     if usuario is None:
         return {"usuario": None}
     return {
-        "usuario": {"id": usuario["id"], "email": usuario["email"], "papel": usuario["papel"]}
+        "usuario": {
+            "id": usuario["id"],
+            "email": usuario["email"],
+            "papel": usuario["papel"],
+            "nome": usuario["nome"],
+        }
     }
 
 

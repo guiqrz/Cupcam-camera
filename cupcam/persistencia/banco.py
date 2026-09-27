@@ -492,7 +492,11 @@ CREATE TABLE IF NOT EXISTS usuarios (
     senha_hash TEXT NOT NULL,
     papel      TEXT NOT NULL CHECK (papel IN ('admin','coordenacao','professor','aluno')),
     ativo      INTEGER NOT NULL DEFAULT 1,
-    criado_em  TEXT NOT NULL
+    criado_em  TEXT NOT NULL,
+    -- Nome de exibicao (barra lateral do app). '' e nao NULL: "sem nome" e
+    -- "nome vazio" sao a mesma coisa aqui, e quem exibe cai pro email.
+    -- Banco antigo ganha a coluna pela migracao 22 (_migrar_nome_nos_usuarios).
+    nome       TEXT NOT NULL DEFAULT ''
 );
 
 -- Indice UNIQUE separado (nao UNIQUE na coluna), mesmo padrao de
@@ -1587,6 +1591,26 @@ def _migrar_email_nas_tentativas_de_login(conn):
     )
 
 
+def _migrar_nome_nos_usuarios(conn):
+    """Acrescenta `nome` em usuarios (27/09/2026). Idempotente.
+
+    POR QUE: a barra lateral do app mostrava "Guilherme / Professor" fixo no
+    codigo. Pra mostrar quem de fato esta logado, a conta precisa de um nome
+    de exibicao. A conta admin que ja' existe no Turso ganha '' e segue
+    funcionando (o app cai pro email); o nome dela e' gravado a parte.
+
+    Migracao NOVA, e nao edicao da 20: mesmo motivo de
+    _migrar_email_nas_tentativas_de_login -- a 20 ja' rodou em bancos reais.
+    Mesmo cuidado tambem: ler `PRAGMA table_info` e' permitido no Turso, e
+    ALTER TABLE ADD COLUMN numa coluna existente estoura "duplicate column".
+    """
+    colunas = {
+        linha["name"] for linha in conn.execute("PRAGMA table_info(usuarios)").fetchall()
+    }
+    if "nome" not in colunas:
+        conn.execute("ALTER TABLE usuarios ADD COLUMN nome TEXT NOT NULL DEFAULT ''")
+
+
 # AS MIGRACOES, NA ORDEM EM QUE RODAM.
 #
 # E' uma lista, e nao uma sequencia de chamadas soltas, por um motivo pratico: o
@@ -1630,6 +1654,9 @@ _MIGRACOES = (
     # Depois de _migrar_tabelas_login: ela cria a tabela em banco que ainda nao
     # a tinha (sem `email`), e esta acrescenta a coluna.
     _migrar_email_nas_tentativas_de_login,
+    # Depois de _migrar_tabelas_login, pelo mesmo motivo da de cima: ela cria
+    # `usuarios` sem `nome` em banco que ainda nao tinha a tabela.
+    _migrar_nome_nos_usuarios,
 )
 
 # A versao do schema que ESTE codigo sabe montar: uma por migracao registrada.

@@ -219,6 +219,7 @@ def test_conta_sessao_valida_devolve_o_usuario(cliente):
             "id": usuario_id,
             "email": "prof@escola.com",
             "papel": "professor",
+            "nome": "",
         }
     }
 

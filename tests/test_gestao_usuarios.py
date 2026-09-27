@@ -281,7 +281,12 @@ def test_duas_trocas_simultaneas_do_mesmo_token_geram_uma_sessao(banco_temporari
 def test_usuario_da_sessao_valida(banco_temporario):
     usuario_id, sessao = _sessao_de("prof@escola.com")
     usuario = gestao_usuarios.usuario_da_sessao(sessao)
-    assert usuario == {"id": usuario_id, "email": "prof@escola.com", "papel": "professor"}
+    assert usuario == {
+        "id": usuario_id,
+        "email": "prof@escola.com",
+        "papel": "professor",
+        "nome": "",
+    }
 
 
 def test_usuario_da_sessao_invalida_devolve_none(banco_temporario):
@@ -466,3 +471,17 @@ def test_reservar_apaga_linhas_mais_velhas_que_a_maior_janela(banco_temporario):
     gestao_usuarios.reservar_tentativa_de_login("10.0.0.9", "outro@escola.com")
     # A de 16 min saiu; a de 14 (ainda dentro da janela da conta) e a nova ficam.
     assert _contar_tentativas() == 2
+
+
+# --- nome da conta (27/09/2026) -----------------------------------------------
+
+
+def test_sessao_e_troca_de_token_devolvem_o_nome(banco_temporario):
+    usuario_id = gestao_usuarios.criar_usuario("admin@escola.com", "senha1", "admin")
+    with banco.get_connection() as conn:
+        conn.execute("UPDATE usuarios SET nome = 'Strix' WHERE id = ?", (usuario_id,))
+
+    token = gestao_usuarios.gerar_token_de_login(usuario_id)
+    troca = gestao_usuarios.trocar_token_por_sessao(token)
+    assert troca["usuario"]["nome"] == "Strix"
+    assert gestao_usuarios.usuario_da_sessao(troca["sessao"])["nome"] == "Strix"

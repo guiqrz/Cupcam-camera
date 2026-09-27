@@ -281,7 +281,7 @@ def trocar_token_por_sessao(token):
             recusa = "token invalido, ja utilizado ou expirado."
         else:
             linha = conn.execute(
-                "SELECT u.id, u.email, u.papel, u.ativo FROM tokens_login t "
+                "SELECT u.id, u.email, u.papel, u.nome, u.ativo FROM tokens_login t "
                 "JOIN usuarios u ON u.id = t.usuario_id "
                 "WHERE t.token = ?",
                 (impressao,),
@@ -291,7 +291,12 @@ def trocar_token_por_sessao(token):
             if linha is None or not linha["ativo"]:
                 recusa = "token invalido, ja utilizado ou expirado."
             else:
-                usuario = {"id": linha["id"], "email": linha["email"], "papel": linha["papel"]}
+                usuario = {
+                    "id": linha["id"],
+                    "email": linha["email"],
+                    "papel": linha["papel"],
+                    "nome": linha["nome"],
+                }
                 sessao = secrets.token_urlsafe(32)
                 conn.execute(
                     "INSERT INTO sessoes_login (token, usuario_id, criado_em) "
@@ -308,7 +313,7 @@ def trocar_token_por_sessao(token):
 
 
 def usuario_da_sessao(sessao):
-    """Devolve {id, email, papel} da sessao, ou None.
+    """Devolve {id, email, papel, nome} da sessao, ou None.
 
     None quando a sessao nao existe, venceu (DIAS_DE_VIDA_DA_SESSAO) ou e' de
     uma conta desativada -- desativar a conta derruba as sessoes dela na hora,
@@ -320,7 +325,7 @@ def usuario_da_sessao(sessao):
     limite = _agora_iso(menos=timedelta(days=DIAS_DE_VIDA_DA_SESSAO))
     with get_connection() as conn:
         linha = conn.execute(
-            "SELECT u.id, u.email, u.papel FROM sessoes_login s "
+            "SELECT u.id, u.email, u.papel, u.nome FROM sessoes_login s "
             "JOIN usuarios u ON u.id = s.usuario_id "
             "WHERE s.token = ? AND s.criado_em >= ? AND u.ativo = 1",
             (_impressao_digital(sessao), limite),

@@ -1612,4 +1612,65 @@ def test_migracao_do_email_e_a_21a(banco_temporario):
     """Migracao nova vai no FIM: a 20 ja' rodou em bancos reais e nao muda."""
     assert banco._MIGRACOES[19] is banco._migrar_tabelas_login
     assert banco._MIGRACOES[20] is banco._migrar_email_nas_tentativas_de_login
-    assert len(banco._MIGRACOES) == 21
+
+
+# --- migracao 22: nome da conta (27/09/2026) ---------------------------------
+
+
+def _colunas_de_usuarios(conn):
+    return {linha["name"] for linha in conn.execute("PRAGMA table_info(usuarios)").fetchall()}
+
+
+def _recriar_usuarios_sem_nome(conn):
+    """Deixa `usuarios` como a migracao 20 criou: sem a coluna nome."""
+    conn.execute("DROP TABLE usuarios")
+    conn.execute(
+        """
+        CREATE TABLE usuarios (
+            id         INTEGER PRIMARY KEY AUTOINCREMENT,
+            email      TEXT NOT NULL,
+            senha_hash TEXT NOT NULL,
+            papel      TEXT NOT NULL CHECK (papel IN ('admin','coordenacao','professor','aluno')),
+            ativo      INTEGER NOT NULL DEFAULT 1,
+            criado_em  TEXT NOT NULL
+        )
+        """
+    )
+
+
+def test_banco_novo_ja_nasce_com_nome_nos_usuarios(banco_temporario):
+    with banco.get_connection() as conn:
+        assert "nome" in _colunas_de_usuarios(conn)
+
+
+def test_banco_na_versao_21_ganha_a_coluna_nome(banco_temporario):
+    """O caso de producao: a conta admin ja' existe no Turso, sem nome."""
+    with banco.get_connection() as conn:
+        _recriar_usuarios_sem_nome(conn)
+        banco._marcar_versao_do_schema(conn, banco._CHAVE_SCHEMA_COMPLETO, 21)
+        conn.execute(
+            "INSERT INTO usuarios (email, senha_hash, papel, ativo, criado_em)"
+            " VALUES ('admin@escola.com', 'x', 'admin', 1, '2026-09-27T10:00:00')"
+        )
+
+    banco.esquecer_migracao_aplicada()
+    banco.inicializar_banco()
+
+    with banco.get_connection() as conn:
+        assert "nome" in _colunas_de_usuarios(conn)
+        antiga = conn.execute("SELECT email, nome FROM usuarios").fetchone()
+    # A conta que ja' existia continua la', com nome vazio (e nao NULL).
+    assert (antiga["email"], antiga["nome"]) == ("admin@escola.com", "")
+
+
+def test_migracao_do_nome_e_idempotente(banco_temporario):
+    with banco.get_connection() as conn:
+        banco._migrar_nome_nos_usuarios(conn)
+        banco._migrar_nome_nos_usuarios(conn)
+        assert "nome" in _colunas_de_usuarios(conn)
+
+
+def test_migracao_do_nome_e_a_22a(banco_temporario):
+    """Migracao nova vai no FIM: as anteriores ja' rodaram em bancos reais."""
+    assert banco._MIGRACOES[21] is banco._migrar_nome_nos_usuarios
+    assert len(banco._MIGRACOES) == 22
