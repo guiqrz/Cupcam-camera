@@ -5,7 +5,12 @@ Diferente do resto da API: estas rotas NAO exigem X-API-Key (ver spec
 que a ausencia da chave nao barra login.
 """
 
+import hashlib
+from datetime import datetime, timedelta
+
 import pytest
+from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.testclient import TestClient
 
 import cupcam.persistencia.banco as banco
@@ -101,3 +106,245 @@ def test_criar_usuario_com_sessao_professor_401(cliente):
 def test_outras_rotas_continuam_exigindo_x_api_key(cliente):
     resposta = cliente.get("/turmas")
     assert resposta.status_code == 401
+
+
+# --- reserva da tentativa, limite por conta, log mascarado ---------------------
+
+
+def _contar_tentativas():
+    with banco.get_connection() as conn:
+        return conn.execute(
+            "SELECT COUNT(*) AS n FROM tentativas_login_falhas"
+        ).fetchone()["n"]
+
+
+def test_login_certo_nao_deixa_tentativa_registrada(cliente):
+    gestao_usuarios.criar_usuario("prof@escola.com", "senha-forte", "professor")
+    resposta = cliente.post(
+        "/auth/login", json={"email": "prof@escola.com", "senha": "senha-forte"}
+    )
+    assert resposta.status_code == 201
+    assert _contar_tentativas() == 0
+
+
+def test_login_errado_deixa_a_tentativa_registrada(cliente):
+    cliente.post("/auth/login", json={"email": "prof@escola.com", "senha": "x"})
+    assert _contar_tentativas() == 1
+
+
+def test_login_barra_conta_atacada_de_varios_ips(cliente):
+    """10 falhas na mesma conta, de IPs diferentes, bloqueiam a 11a."""
+    gestao_usuarios.criar_usuario("prof@escola.com", "senha-certa", "professor")
+    for indice in range(10):
+        gestao_usuarios.reservar_tentativa_de_login(f"10.0.0.{indice}", "prof@escola.com")
+
+    resposta = cliente.post(
+        "/auth/login", json={"email": "prof@escola.com", "senha": "senha-certa"}
+    )
+    assert resposta.status_code == 429
+
+
+def test_login_com_senha_acima_de_72_bytes_e_401_nao_500(cliente):
+    gestao_usuarios.criar_usuario("prof@escola.com", "senha-certa", "professor")
+    resposta = cliente.post(
+        "/auth/login", json={"email": "prof@escola.com", "senha": "a" * 100}
+    )
+    assert resposta.status_code == 401
+
+
+def test_log_de_falha_mascara_o_email(cliente, caplog):
+    """Quem cola a senha no campo de email nao pode ve-la no log do Render."""
+    caplog.set_level("WARNING", logger="cupcam")
+    cliente.post(
+        "/auth/login", json={"email": "minhasenhasecreta@escola.com", "senha": "x"}
+    )
+    cliente.post("/auth/login", json={"email": "OutraSenhaColada123", "senha": "x"})
+
+    texto = caplog.text
+    assert "minhasenhasecreta" not in texto
+    assert "OutraSenhaColada123" not in texto
+    assert "m***@escola.com" in texto
+
+
+@pytest.mark.parametrize(
+    "email, esperado",
+    [
+        ("ana@escola.com", "a***@escola.com"),
+        ("senha-colada", "***"),
+        ("", "***"),
+        ("@escola.com", "***@escola.com"),
+    ],
+)
+def test_mascarar_email(email, esperado):
+    assert api._mascarar_email(email) == esperado
+
+
+def test_criar_usuario_com_senha_acima_de_72_bytes_e_422(cliente):
+    admin_id = gestao_usuarios.criar_usuario("admin@escola.com", "senha-admin", "admin")
+    token = gestao_usuarios.gerar_token_de_login(admin_id)
+    sessao = gestao_usuarios.trocar_token_por_sessao(token)["sessao"]
+
+    resposta = cliente.post(
+        "/auth/criar-usuario",
+        json={"email": "prof@escola.com", "senha": "a" * 73, "papel": "professor"},
+        headers={"X-Sessao": sessao},
+    )
+    assert resposta.status_code == 422
+
+
+# --- GET /conta/sessao e POST /conta/sair (exigem X-API-Key) --------------------
+#
+# Fora de /auth de proposito: TUDO sob /auth e' a sub-aplicacao montada sem a
+# chave (ver api.py). Estas duas so' o servidor do app-cupcam chama.
+#
+# Sessao invalida e' 200 com {"usuario": null}, NUNCA 401: 401 aqui e' so' da
+# X-API-Key. Se os dois casos dessem 401, uma chave errada na Vercel faria o
+# app achar que a sessao de todo mundo caiu e deslogar a escola inteira.
+
+CHAVE = {"X-API-Key": "chave-de-teste"}
+
+
+def _sessao_de(email, papel="professor"):
+    usuario_id = gestao_usuarios.criar_usuario(email, "senha1", papel)
+    token = gestao_usuarios.gerar_token_de_login(usuario_id)
+    return usuario_id, gestao_usuarios.trocar_token_por_sessao(token)["sessao"]
+
+
+def test_conta_sessao_valida_devolve_o_usuario(cliente):
+    usuario_id, sessao = _sessao_de("prof@escola.com")
+    resposta = cliente.get("/conta/sessao", headers={**CHAVE, "X-Sessao": sessao})
+    assert resposta.status_code == 200
+    assert resposta.json() == {
+        "usuario": {
+            "id": usuario_id,
+            "email": "prof@escola.com",
+            "papel": "professor",
+        }
+    }
+
+
+def test_conta_sessao_sem_chave_401_mesmo_com_sessao_valida(cliente):
+    _, sessao = _sessao_de("prof@escola.com")
+    resposta = cliente.get("/conta/sessao", headers={"X-Sessao": sessao})
+    assert resposta.status_code == 401
+
+
+def test_conta_sessao_invalida_devolve_usuario_null(cliente):
+    resposta = cliente.get("/conta/sessao", headers={**CHAVE, "X-Sessao": "inventada"})
+    assert resposta.status_code == 200
+    assert resposta.json() == {"usuario": None}
+
+
+def test_conta_sessao_ausente_devolve_usuario_null(cliente):
+    resposta = cliente.get("/conta/sessao", headers=CHAVE)
+    assert resposta.status_code == 200
+    assert resposta.json() == {"usuario": None}
+
+
+def test_conta_sessao_expirada_devolve_usuario_null(cliente):
+    _, sessao = _sessao_de("prof@escola.com")
+    passado = datetime.now() - timedelta(days=gestao_usuarios.DIAS_DE_VIDA_DA_SESSAO + 1)
+    with banco.get_connection() as conn:
+        conn.execute(
+            "UPDATE sessoes_login SET criado_em = ? WHERE token = ?",
+            (
+                passado.isoformat(timespec="seconds"),
+                hashlib.sha256(sessao.encode("utf-8")).hexdigest(),
+            ),
+        )
+    resposta = cliente.get("/conta/sessao", headers={**CHAVE, "X-Sessao": sessao})
+    assert resposta.status_code == 200
+    assert resposta.json() == {"usuario": None}
+
+
+def test_conta_sessao_de_usuario_inativo_devolve_usuario_null(cliente):
+    usuario_id, sessao = _sessao_de("prof@escola.com")
+    with banco.get_connection() as conn:
+        conn.execute("UPDATE usuarios SET ativo = 0 WHERE id = ?", (usuario_id,))
+    resposta = cliente.get("/conta/sessao", headers={**CHAVE, "X-Sessao": sessao})
+    assert resposta.status_code == 200
+    assert resposta.json() == {"usuario": None}
+
+
+def test_conta_sair_encerra_a_sessao(cliente):
+    _, sessao = _sessao_de("prof@escola.com")
+    resposta = cliente.post("/conta/sair", headers={**CHAVE, "X-Sessao": sessao})
+    assert resposta.status_code == 204
+    assert gestao_usuarios.usuario_da_sessao(sessao) is None
+
+
+def test_conta_sair_e_idempotente(cliente):
+    _, sessao = _sessao_de("prof@escola.com")
+    for _ in range(2):
+        resposta = cliente.post("/conta/sair", headers={**CHAVE, "X-Sessao": sessao})
+        assert resposta.status_code == 204
+    resposta = cliente.post("/conta/sair", headers=CHAVE)
+    assert resposta.status_code == 204
+
+
+def test_conta_sair_sem_chave_401_e_nao_encerra(cliente):
+    _, sessao = _sessao_de("prof@escola.com")
+    resposta = cliente.post("/conta/sair", headers={"X-Sessao": sessao})
+    assert resposta.status_code == 401
+    assert gestao_usuarios.usuario_da_sessao(sessao) is not None
+
+
+# --- CORS -----------------------------------------------------------------------
+
+
+def _cliente_com_cors_do_ambiente():
+    """App minima com o CORS configurado do jeito que api.py configura.
+
+    O `api.app` le CUPCAM_ORIGENS_PERMITIDAS no IMPORT, entao trocar a variavel
+    depois nao muda nada nele. Recarregar o modulo inteiro (importlib.reload)
+    trocaria o `app` de todos os outros testes no meio da suite. Aqui a app de
+    teste recebe o MESMO _configurar_cors e a MESMA sub-aplicacao /auth reais.
+    """
+    app_de_teste = FastAPI()
+    api._configurar_cors(app_de_teste, api._origens_permitidas())
+    app_de_teste.mount("/auth", api.app_auth)
+    return TestClient(app_de_teste)
+
+
+def test_preflight_do_login_aceita_a_origem_permitida_e_o_header_x_sessao(
+    banco_temporario, monkeypatch
+):
+    """O login.html (site Strix) chama /auth/* direto do navegador, entao o
+    preflight precisa passar — e o X-Sessao do criar-usuario tem que estar na
+    lista de headers, senao o navegador barra antes de a requisicao sair."""
+    origem = "https://strix.exemplo.test"
+    monkeypatch.setenv("CUPCAM_ORIGENS_PERMITIDAS", "https://outro.test, " + origem)
+    cliente = _cliente_com_cors_do_ambiente()
+
+    resposta = cliente.options(
+        "/auth/login",
+        headers={
+            "Origin": origem,
+            "Access-Control-Request-Method": "POST",
+            "Access-Control-Request-Headers": "content-type, x-sessao",
+        },
+    )
+    assert resposta.status_code == 200
+    assert resposta.headers["access-control-allow-origin"] == origem
+    assert "x-sessao" in resposta.headers["access-control-allow-headers"].lower()
+
+
+def test_preflight_recusa_origem_fora_da_lista(banco_temporario, monkeypatch):
+    monkeypatch.setenv("CUPCAM_ORIGENS_PERMITIDAS", "https://strix.exemplo.test")
+    cliente = _cliente_com_cors_do_ambiente()
+
+    resposta = cliente.options(
+        "/auth/login",
+        headers={
+            "Origin": "https://malicioso.test",
+            "Access-Control-Request-Method": "POST",
+        },
+    )
+    assert resposta.status_code == 400
+
+
+def test_app_real_tem_x_sessao_nos_headers_do_cors():
+    """Garante que o api.app de verdade (nao so' a app de teste) usa o helper."""
+    cors = [m for m in api.app.user_middleware if m.cls is CORSMiddleware]
+    assert len(cors) == 1
+    assert "X-Sessao" in cors[0].kwargs["allow_headers"]

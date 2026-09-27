@@ -15,7 +15,11 @@ from cupcam.persistencia.banco import SCHEMA
 from cupcam.persistencia.sincronizacao import (
     ORDEM_DAS_TABELAS,
     TABELAS_INCREMENTAIS,
+    TABELAS_SO_DA_NUVEM,
     ErroDeSincronizacao,
+    _Acumulador,
+    _escrever_tabela,
+    _limpar_tabelas,
     sincronizar,
     sincronizar_sem_falhar,
     verificar_cobertura_das_tabelas,
@@ -165,6 +169,93 @@ def test_todas_as_tabelas_do_schema_estao_cobertas(local):
     assert esquecidas == [], (
         "estas tabelas existem no schema mas nao sobem pro Turso: {}".format(esquecidas)
     )
+
+
+def test_cobertura_ainda_acusa_tabela_esquecida(local):
+    """Aceitar as do login como "fora de proposito" nao pode desligar o alarme."""
+    local.execute("CREATE TABLE tabela_nova_esquecida (id INTEGER PRIMARY KEY)")
+    assert verificar_cobertura_das_tabelas(local) == ["tabela_nova_esquecida"]
+
+
+def _popular_login(conn, email, senha_hash):
+    """Uma conta com sessao, token e tentativa — as 4 tabelas do login."""
+    cursor = conn.execute(
+        "INSERT INTO usuarios (email, senha_hash, papel, ativo, criado_em)"
+        " VALUES (?, ?, 'professor', 1, '2026-09-26T10:00:00')",
+        (email, senha_hash),
+    )
+    usuario_id = cursor.lastrowid
+    conn.execute(
+        "INSERT INTO tokens_login (token, usuario_id, criado_em, usado)"
+        " VALUES (?, ?, '2026-09-26T10:00:00', 0)",
+        ("token-" + email, usuario_id),
+    )
+    conn.execute(
+        "INSERT INTO sessoes_login (token, usuario_id, criado_em)"
+        " VALUES (?, ?, '2026-09-26T10:00:00')",
+        ("sessao-" + email, usuario_id),
+    )
+    conn.execute(
+        "INSERT INTO tentativas_login_falhas (ip, email, ocorrido_em)"
+        " VALUES ('10.0.0.1', ?, '2026-09-26T10:00:00')",
+        (email,),
+    )
+    conn.commit()
+
+
+def _linhas_do_login(conn):
+    return {
+        tabela: sorted(
+            tuple(linha) for linha in conn.execute('SELECT * FROM "{}"'.format(tabela))
+        )
+        for tabela in TABELAS_SO_DA_NUVEM
+    }
+
+
+def test_as_tabelas_do_login_ficam_fora_da_sincronizacao():
+    """Nenhuma das 4 pode estar nas duas listas ao mesmo tempo."""
+    assert TABELAS_SO_DA_NUVEM == frozenset(
+        {"usuarios", "tokens_login", "sessoes_login", "tentativas_login_falhas"}
+    )
+    assert not TABELAS_SO_DA_NUVEM & set(ORDEM_DAS_TABELAS)
+    assert not TABELAS_SO_DA_NUVEM & TABELAS_INCREMENTAIS
+
+
+def test_sincronizar_nao_apaga_contas_criadas_na_nuvem(local, nuvem):
+    """Regressao critica: o login roda no Render e ESCREVE direto no Turso. A
+    sincronizacao do fim da aula apagava as tabelas "completas" na nuvem — e
+    com elas as contas e sessoes que so' existem la'."""
+    _popular_aula_completa(local)
+    _popular_login(nuvem, "prof@escola.com", "hash-da-nuvem")
+    antes = _linhas_do_login(nuvem)
+
+    sincronizar(conn_local=local, conn_nuvem=nuvem)
+    sincronizar(conn_local=local, conn_nuvem=nuvem)
+
+    assert _linhas_do_login(nuvem) == antes
+    # E o resto continua sincronizando normalmente.
+    assert nuvem.execute("SELECT COUNT(*) FROM turmas").fetchone()[0] == 1
+
+
+def test_sincronizar_nao_sobe_contas_do_banco_local(local, nuvem):
+    """O sentido inverso tambem e' proibido: senha_hash e sessao de um banco de
+    desenvolvimento nao podem aparecer na nuvem de producao."""
+    _popular_login(local, "dev@local.com", "hash-local")
+
+    enviadas = sincronizar(conn_local=local, conn_nuvem=nuvem)
+
+    assert all(_linhas_do_login(nuvem)[tabela] == [] for tabela in TABELAS_SO_DA_NUVEM)
+    assert not TABELAS_SO_DA_NUVEM & set(enviadas)
+
+
+def test_limpeza_e_escrita_recusam_tabela_so_da_nuvem(nuvem):
+    """Trava de ultima linha: mesmo que alguem recoloque uma tabela do login em
+    ORDEM_DAS_TABELAS, o sincronizador recusa em vez de apagar contas."""
+    acumulador = _Acumulador(nuvem)
+    with pytest.raises(ErroDeSincronizacao):
+        _limpar_tabelas(acumulador, ["turmas", "usuarios"])
+    with pytest.raises(ErroDeSincronizacao):
+        _escrever_tabela(acumulador, "sessoes_login", ["token"], [("x",)])
 
 
 def test_a_ordem_respeita_as_chaves_estrangeiras(local):

@@ -1535,3 +1535,81 @@ def test_nenhum_teste_fala_com_o_banco_na_nuvem(monkeypatch):
         assert isinstance(conn, sqlite3.Connection), (
             "a suite abriu conexao com a NUVEM: {}".format(type(conn))
         )
+
+
+# --- migracao 21: email nas tentativas de login (26/09/2026) ------------------
+
+
+def _recriar_tentativas_sem_email(conn):
+    """Volta `tentativas_login_falhas` ao formato da migracao 20."""
+    conn.execute("DROP TABLE tentativas_login_falhas")
+    conn.execute(
+        "CREATE TABLE tentativas_login_falhas ("
+        " id INTEGER PRIMARY KEY AUTOINCREMENT,"
+        " ip TEXT NOT NULL,"
+        " ocorrido_em TEXT NOT NULL)"
+    )
+    conn.execute(
+        "CREATE INDEX idx_tentativas_login_ip ON tentativas_login_falhas (ip, ocorrido_em)"
+    )
+
+
+def _colunas_e_indices_das_tentativas(conn):
+    colunas = {
+        linha["name"]
+        for linha in conn.execute("PRAGMA table_info(tentativas_login_falhas)")
+    }
+    indices = {
+        linha["name"]
+        for linha in conn.execute("PRAGMA index_list(tentativas_login_falhas)")
+    }
+    return colunas, indices
+
+
+def test_banco_novo_ja_nasce_com_email_nas_tentativas(banco_temporario):
+    with banco.get_connection() as conn:
+        colunas, indices = _colunas_e_indices_das_tentativas(conn)
+    assert "email" in colunas
+    assert "idx_tentativas_login_email" in indices
+
+
+def test_banco_na_versao_20_ganha_a_coluna_email(banco_temporario):
+    """O caso de producao: banco que ja' rodou a migracao 20 sem a coluna.
+
+    Pega tambem a armadilha do SCHEMA: ele roda ANTES das migracoes, entao um
+    indice sobre `email` dentro dele estouraria "no such column" num banco
+    antigo e a migracao 21 nunca chegaria a rodar.
+    """
+    with banco.get_connection() as conn:
+        _recriar_tentativas_sem_email(conn)
+        banco._marcar_versao_do_schema(conn, banco._CHAVE_SCHEMA_COMPLETO, 20)
+        conn.execute(
+            "INSERT INTO tentativas_login_falhas (ip, ocorrido_em)"
+            " VALUES ('10.0.0.1', '2026-09-26T10:00:00')"
+        )
+
+    banco.esquecer_migracao_aplicada()
+    banco.inicializar_banco()
+
+    with banco.get_connection() as conn:
+        colunas, indices = _colunas_e_indices_das_tentativas(conn)
+        antiga = conn.execute("SELECT ip, email FROM tentativas_login_falhas").fetchone()
+    assert "email" in colunas
+    assert "idx_tentativas_login_email" in indices
+    # A linha que ja' existia continua la', so' sem email.
+    assert (antiga["ip"], antiga["email"]) == ("10.0.0.1", None)
+
+
+def test_migracao_do_email_nas_tentativas_e_idempotente(banco_temporario):
+    with banco.get_connection() as conn:
+        banco._migrar_email_nas_tentativas_de_login(conn)
+        banco._migrar_email_nas_tentativas_de_login(conn)
+        colunas, _ = _colunas_e_indices_das_tentativas(conn)
+    assert "email" in colunas
+
+
+def test_migracao_do_email_e_a_21a(banco_temporario):
+    """Migracao nova vai no FIM: a 20 ja' rodou em bancos reais e nao muda."""
+    assert banco._MIGRACOES[19] is banco._migrar_tabelas_login
+    assert banco._MIGRACOES[20] is banco._migrar_email_nas_tentativas_de_login
+    assert len(banco._MIGRACOES) == 21

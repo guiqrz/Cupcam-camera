@@ -386,17 +386,38 @@ app = FastAPI(
 #
 # CUPCAM_ORIGENS_PERMITIDAS: lista separada por virgula com o dominio do site.
 # Vazio mantem "*", que e' o certo pro desenvolvimento local (localhost:3000).
-_origens_do_ambiente = os.environ.get("CUPCAM_ORIGENS_PERMITIDAS", "").strip()
-ORIGENS_PERMITIDAS = [
-    origem.strip() for origem in _origens_do_ambiente.split(",") if origem.strip()
-] or ["*"]
+#
+# ⚠️ A EXCECAO DO LOGIN (26/09/2026): as rotas /auth/* sao chamadas DIRETO do
+# navegador, pelo login.html do site Strix — ali o CORS vale de verdade. A
+# origem do site Strix precisa estar nesta lista, senao o navegador barra o
+# login antes de a requisicao sair.
+def _origens_permitidas():
+    """Le CUPCAM_ORIGENS_PERMITIDAS. Funcao (e nao so' constante) pro teste
+    conseguir montar o CORS com outra variavel sem recarregar o modulo."""
+    do_ambiente = os.environ.get("CUPCAM_ORIGENS_PERMITIDAS", "").strip()
+    return [
+        origem.strip() for origem in do_ambiente.split(",") if origem.strip()
+    ] or ["*"]
 
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=ORIGENS_PERMITIDAS,
-    allow_methods=["GET", "POST", "PUT", "DELETE"],
-    allow_headers=["X-API-Key", "Content-Type"],
-)
+
+def _configurar_cors(aplicacao, origens):
+    """Liga o CORS com a configuracao do projeto numa aplicacao FastAPI.
+
+    `X-Sessao` na lista de headers: o POST /auth/criar-usuario sai do
+    navegador com a sessao do admin nesse header. Header customizado fora da
+    lista faz o PREFLIGHT falhar, e o navegador nem chega a mandar a
+    requisicao.
+    """
+    aplicacao.add_middleware(
+        CORSMiddleware,
+        allow_origins=origens,
+        allow_methods=["GET", "POST", "PUT", "DELETE"],
+        allow_headers=["X-API-Key", "Content-Type", "X-Sessao"],
+    )
+
+
+ORIGENS_PERMITIDAS = _origens_permitidas()
+_configurar_cors(app, ORIGENS_PERMITIDAS)
 
 
 # Registrado DEPOIS do CORSMiddleware no codigo: a ordem de execucao do
@@ -412,7 +433,7 @@ app.add_middleware(LimitadorDeCorpo, limite=LIMITE_CORPO_REQUISICAO_BYTES)
 # UNICO grupo de rotas fora de Depends(exigir_chave): sao chamadas direto
 # pelo NAVEGADOR (login.html, JS puro, sem servidor proprio pra guardar a
 # X-API-Key) -- ver spec 2026-09-22. A protecao aqui e' a senha do usuario
-# (bcrypt) + rate limit por IP, nunca a chave da API.
+# (bcrypt) + rate limit por IP e por conta, nunca a chave da API.
 #
 # `dependencies=[Depends(exigir_chave)]` no FastAPI(...) acima e' GLOBAL: um
 # APIRouter comum incluido via app.include_router() ainda herda essa lista
@@ -450,29 +471,57 @@ def _ip_do_cliente(request: Request) -> str:
     request.client.host e' None em alguns ambientes de teste/ASGI puro --
     cai pra string fixa nesse caso, que ainda agrupa corretamente as
     chamadas de UM MESMO processo de teste.
+
+    ⚠️ No Render, isto so' e' o IP de verdade porque o uvicorn sobe com
+    --proxy-headers (ver render.yaml). Sem a flag, request.client.host e' o
+    IP do BALANCEADOR do Render, igual pra todo mundo -- e 5 erros de
+    qualquer pessoa bloqueariam o login da escola inteira.
     """
     return request.client.host if request.client else "desconhecido"
+
+
+def _mascarar_email(email: str) -> str:
+    """"ana@escola.com" -> "a***@escola.com"; sem "@" -> "***".
+
+    O log de login falho existe pra ver padrao de ataque, e pra isso basta
+    o dominio e a primeira letra. O valor inteiro nao pode ir pro log: e'
+    comum colar a SENHA no campo de email sem querer, e o log vai pro
+    arquivo e pro painel do Render, onde ela ficaria legivel. Sem "@" o
+    valor provavelmente nem e' email -- entao nada dele aparece.
+    """
+    if "@" not in email:
+        return "***"
+    usuario, dominio = email.split("@", 1)
+    return f"{usuario[:1]}***@{dominio}"
 
 
 @router_auth.post("/login", status_code=201)
 def login(corpo: LoginRequisitado, request: Request):
     """Confere email+senha, devolve token de troca de uso unico (60s).
 
-    Rate limit: 5 tentativas erradas por IP em 5 minutos -- 429 na 6a.
+    Rate limit (429): 5 falhas por IP em 5 minutos, ou 10 falhas contra a
+    mesma conta em 15 minutos -- ver reservar_tentativa_de_login.
+
+    A tentativa e' RESERVADA antes do bcrypt e liberada se o login der
+    certo. Contar so' depois da falha deixava uma rajada paralela passar
+    inteira pela checagem enquanto o bcrypt rodava.
     """
     ip = _ip_do_cliente(request)
-    if gestao_usuarios.excedeu_limite_de_tentativas(ip):
-        raise HTTPException(
-            status_code=429, detail="muitas tentativas. aguarde alguns minutos."
-        )
+    try:
+        tentativa_id = gestao_usuarios.reservar_tentativa_de_login(ip, corpo.email)
+    except gestao_usuarios.LimiteDeTentativasError as erro:
+        raise HTTPException(status_code=429, detail=str(erro))
 
     try:
         usuario = gestao_usuarios.autenticar(corpo.email, corpo.senha)
     except gestao_usuarios.CredenciaisInvalidasError as erro:
-        gestao_usuarios.registrar_tentativa_falha(ip)
-        logger.warning("[seguranca] login falhou para %s", corpo.email)
+        # A reserva fica: ela agora E' o registro desta falha.
+        logger.warning(
+            "[seguranca] login falhou para %s", _mascarar_email(corpo.email)
+        )
         raise HTTPException(status_code=401, detail=str(erro))
 
+    gestao_usuarios.liberar_tentativa_de_login(tentativa_id)
     token = gestao_usuarios.gerar_token_de_login(usuario["id"])
     return {"token": token}
 
@@ -502,7 +551,7 @@ def criar_usuario(corpo: NovoUsuario, x_sessao: str = Header(default="")):
         usuario_id = gestao_usuarios.criar_usuario(corpo.email, corpo.senha, corpo.papel)
     except gestao_usuarios.EmailDuplicadoError as erro:
         raise HTTPException(status_code=409, detail=str(erro))
-    except gestao_usuarios.PapelInvalidoError as erro:
+    except (gestao_usuarios.PapelInvalidoError, gestao_usuarios.SenhaInvalidaError) as erro:
         raise HTTPException(status_code=422, detail=str(erro))
     return {"id": usuario_id}
 
@@ -511,9 +560,58 @@ def criar_usuario(corpo: NovoUsuario, x_sessao: str = Header(default="")):
 # NAO herdar o dependencies=[Depends(exigir_chave)] do app principal (ver
 # comentario acima de router_auth). app.mount("/auth", ...) preserva o CORS
 # (roda no meio do ASGI, fora do escopo do roteamento) sem reaplicar a chave.
+#
+# ⚠️ Consequencia: TUDO sob /auth fica sem a chave. Rota nova que precisa da
+# X-API-Key nao pode morar em /auth -- ver /conta/* logo abaixo.
 app_auth = FastAPI(title="CUPCAM Auth")
 app_auth.include_router(router_auth)
 app.mount("/auth", app_auth)
+
+
+# --- Sessao do app-cupcam: /conta/* -------------------------------------------
+#
+# Estas duas rotas sao chamadas pelo SERVIDOR do app-cupcam (nunca pelo
+# navegador), que guarda a X-API-Key. Por isso elas ficam no app principal e
+# herdam exigir_chave como qualquer outra rota: uma sessao roubada sozinha,
+# sem a chave, nao consegue nem perguntar de quem ela e'.
+#
+# Prefixo /conta, e nao /auth: /auth inteiro e' a sub-aplicacao montada acima,
+# SEM a chave. Uma rota /auth/sessao declarada aqui so' funcionaria por causa
+# da ORDEM de registro em relacao ao mount -- um detalhe facil de desfazer sem
+# perceber. Um prefixo proprio nao depende disso.
+
+
+@app.get("/conta/sessao")
+def sessao_atual(x_sessao: str = Header(default="")):
+    """Header X-Sessao -> {"usuario": {id, email, papel}} ou {"usuario": null}.
+
+    null quando a sessao nao existe, venceu (7 dias) ou e' de conta desativada
+    -- a mesma resposta pros tres, quem pergunta nao precisa saber o motivo.
+
+    Sessao invalida e' 200 com null, e NAO 401, de proposito: nesta rota o 401
+    ja' e' a resposta de exigir_chave pra X-API-Key errada. Se os dois casos
+    dessem 401, o app-cupcam nao teria como separar "a sessao deste professor
+    caiu" de "a chave do servidor esta' errada" -- e uma chave errada na Vercel
+    deslogaria a escola inteira de uma vez.
+    """
+    usuario = gestao_usuarios.usuario_da_sessao(x_sessao)
+    if usuario is None:
+        return {"usuario": None}
+    return {
+        "usuario": {"id": usuario["id"], "email": usuario["email"], "papel": usuario["papel"]}
+    }
+
+
+@app.post("/conta/sair", status_code=204)
+def sair(x_sessao: str = Header(default="")):
+    """Logout: encerra a sessao do header X-Sessao. 204 SEMPRE.
+
+    Idempotente: sair com sessao ja' encerrada, inexistente ou ausente tambem
+    e' 204. O resultado que importa ("esta sessao nao vale mais") e' o mesmo,
+    e um erro aqui so' atrapalharia o botao de sair do app.
+    """
+    gestao_usuarios.encerrar_sessao(x_sessao)
+    return Response(status_code=204)
 
 
 _FORMATO_DATA_LEMBRETE = re.compile(r"\d{4}-\d{2}-\d{2}")

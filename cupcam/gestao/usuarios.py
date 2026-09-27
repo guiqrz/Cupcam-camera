@@ -6,8 +6,23 @@ bloqueado (ativo=0) -- a conta existe no schema mas o login e' recusado,
 POST /auth/criar-usuario em cupcam/web/api.py, que exige sessao admin).
 
 Sem validacao de email nesta fatia -- fora de escopo (spec de 22/09).
+
+## Endurecimento de 26/09/2026 (revisao de seguranca)
+
+- Token de troca e token de sessao sao guardados como SHA-256, nunca crus
+  (ver _impressao_digital).
+- Sessao vence em DIAS_DE_VIDA_DA_SESSAO e so' vale pra conta ativa; ha'
+  logout (encerrar_sessao).
+- O token de troca e' queimado com UM UPDATE condicional, que e' o que torna
+  o "uso unico" verdadeiro com duas requisicoes ao mesmo tempo.
+- `autenticar` gasta o mesmo tempo com ou sem conta (sem enumeracao).
+- Rate limit por IP E por conta, com a tentativa reservada ANTES do bcrypt.
+
+⚠️ Estas 4 tabelas sao escritas pela API na NUVEM e nunca sincronizam com o
+banco do notebook -- ver TABELAS_SO_DA_NUVEM em persistencia/sincronizacao.py.
 """
 
+import hashlib
 import secrets
 from datetime import datetime, timedelta
 
@@ -17,13 +32,45 @@ from cupcam.persistencia.banco import get_connection, inicializar_banco
 
 PAPEIS_VALIDOS = ("admin", "coordenacao", "professor", "aluno")
 
-# Token de troca (URL) vive so' 60s -- ver spec. Sessao nao expira nesta
-# fatia (fora de escopo: "esqueci senha"/expiracao ficam pra depois).
+# Token de troca (URL) vive so' 60s -- ver spec.
 SEGUNDOS_DE_VIDA_DO_TOKEN = 60
 
-# Rate limit do POST /auth/login: 5 tentativas erradas por IP em 5 minutos.
+# Sessao do app-cupcam vive 7 dias. Conferido NA CONSULTA (usuario_da_sessao
+# compara criado_em), sem job de limpeza: sessao vencida simplesmente deixa de
+# casar com o WHERE. A linha velha fica no banco ate' o logout, o que e'
+# inofensivo -- ela so' guarda o hash, que nao serve pra nada vencido.
+DIAS_DE_VIDA_DA_SESSAO = 7
+
+# Rate limit do POST /auth/login, em DUAS frentes:
+#
+#   - por IP:    5 falhas em 5 minutos. Segura quem martela de uma maquina so'.
+#   - por CONTA: 10 falhas em 15 minutos, somando todos os IPs. Segura quem
+#                troca de IP (VPN, botnet) pra ter tentativas infinitas contra
+#                UM email -- o limite por IP sozinho nao ve isso.
+#
+# O custo do limite por conta, aceito conscientemente: quem sabe o email de
+# alguem consegue travar o login DELE por 15 minutos errando de proposito. E' o
+# preco padrao desse tipo de limite; a alternativa (sem limite por conta) e'
+# forca bruta ilimitada contra a senha.
 JANELA_DE_TENTATIVAS_MINUTOS = 5
 LIMITE_DE_TENTATIVAS = 5
+JANELA_DE_TENTATIVAS_POR_CONTA_MINUTOS = 15
+LIMITE_DE_TENTATIVAS_POR_CONTA = 10
+
+# O bcrypt so' olha os primeiros 72 bytes da senha. A versao 5.x, em vez de
+# cortar calada como as antigas, LEVANTA ValueError acima disso. Bytes, nao
+# caracteres: "é" ocupa 2 bytes em UTF-8.
+LIMITE_DE_BYTES_DA_SENHA = 72
+
+# Hash bcrypt de um valor aleatorio descartado, gerado uma vez com o custo
+# padrao do bcrypt.gensalt() (12). Serve so' pra `autenticar` GASTAR TEMPO
+# quando nao ha' conta pra conferir -- ver o comentario la'.
+#
+# Constante escrita, e nao bcrypt.hashpw() no import: gerar custa ~250ms, e
+# isso seria pago em todo processo que importa este modulo (a API inteira).
+# O custo embutido ("$2b$12$") precisa ser o MESMO dos hashes reais, senao o
+# tempo volta a diferir; tests/test_gestao_usuarios.py confere.
+_HASH_PARA_GASTAR_TEMPO = b"$2b$12$mcSMX9qtoZsN6Yyu9JpneeoS13JhwxdDGov9NwVOnIUyTDwpbOk8S"
 
 
 class EmailDuplicadoError(ValueError):
@@ -32,6 +79,10 @@ class EmailDuplicadoError(ValueError):
 
 class PapelInvalidoError(ValueError):
     """Papel fora de PAPEIS_VALIDOS. Vira 422 na camada web."""
+
+
+class SenhaInvalidaError(ValueError):
+    """Senha que o bcrypt nao consegue guardar inteira. Vira 422 na camada web."""
 
 
 class CredenciaisInvalidasError(ValueError):
@@ -44,7 +95,48 @@ class CredenciaisInvalidasError(ValueError):
 
 
 class TokenInvalidoError(ValueError):
-    """Token de troca inexistente, ja usado, ou expirado. Vira 401 na camada web."""
+    """Token de troca inexistente, ja usado, expirado, ou de conta inativa.
+    Vira 401 na camada web."""
+
+
+class LimiteDeTentativasError(Exception):
+    """Muitas falhas recentes do mesmo IP ou contra a mesma conta. Vira 429."""
+
+
+def _impressao_digital(token):
+    """SHA-256 (hex) do token -- e' ISTO que vai pro banco, nunca o token.
+
+    POR QUE: quem tem o valor do token de sessao ESTA logado. Guardado cru, um
+    backup do banco, um print do painel do Turso ou um SELECT de depuracao
+    viraria login de qualquer pessoa. Guardando so' o hash, o banco sabe
+    reconhecer o token quando ele chega, mas nao consegue produzi-lo.
+
+    SHA-256 simples, e nao bcrypt como a senha: o token ja' nasce com 256 bits
+    aleatorios (secrets.token_urlsafe(32)), entao nao ha' dicionario pra
+    testar -- a lentidao do bcrypt so' protege segredo FRACO, como senha
+    escolhida por gente. Aqui ela so' deixaria cada requisicao mais lenta.
+    """
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+
+def _agora_iso(menos=None):
+    """Agora (ou agora - `menos`) no formato ISO que as colunas *_em usam.
+
+    As comparacoes de validade sao feitas em SQL, entre TEXTOS ISO. Isso so'
+    funciona porque os dois lados usam o mesmo formato (segundos, sem fuso):
+    ai' a ordem alfabetica e' a ordem cronologica.
+    """
+    momento = datetime.now() - (menos or timedelta(0))
+    return momento.isoformat(timespec="seconds")
+
+
+def _normalizar_email(email):
+    """Minusculo e sem espacos nas pontas -- a chave do limite por conta.
+
+    Sem isto, "Prof@Escola.com" e "prof@escola.com " seriam contas diferentes
+    pro contador, e cada variacao de caixa ganharia 10 tentativas novas.
+    """
+    return (email or "").strip().lower()
 
 
 def criar_usuario(email, senha, papel):
@@ -53,7 +145,16 @@ def criar_usuario(email, senha, papel):
     if papel not in PAPEIS_VALIDOS:
         raise PapelInvalidoError(f"papel invalido: {papel}")
 
-    senha_hash = bcrypt.hashpw(senha.encode("utf-8"), bcrypt.gensalt()).decode("utf-8")
+    senha_bytes = senha.encode("utf-8")
+    if len(senha_bytes) > LIMITE_DE_BYTES_DA_SENHA:
+        # Recusar, e nao cortar: cortada, a conta aceitaria QUALQUER senha que
+        # comecasse com os mesmos 72 bytes, e a pessoa nem saberia.
+        raise SenhaInvalidaError(
+            f"senha longa demais: o limite e' {LIMITE_DE_BYTES_DA_SENHA} bytes "
+            "(letras com acento contam 2)."
+        )
+
+    senha_hash = bcrypt.hashpw(senha_bytes, bcrypt.gensalt()).decode("utf-8")
     ativo = 0 if papel == "aluno" else 1
 
     with get_connection() as conn:
@@ -66,7 +167,7 @@ def criar_usuario(email, senha, papel):
         cursor = conn.execute(
             "INSERT INTO usuarios (email, senha_hash, papel, ativo, criado_em) "
             "VALUES (?, ?, ?, ?, ?)",
-            (email, senha_hash, papel, ativo, datetime.now().isoformat(timespec="seconds")),
+            (email, senha_hash, papel, ativo, _agora_iso()),
         )
         return cursor.lastrowid
 
@@ -76,6 +177,12 @@ def autenticar(email, senha):
 
     Mesma mensagem para email inexistente, senha errada e conta bloqueada
     -- ver CredenciaisInvalidasError.
+
+    MESMO TEMPO, TAMBEM: a mensagem igual nao basta se o relogio denuncia.
+    Sem conta pra conferir, a resposta saia em ~0ms; com conta, o bcrypt leva
+    ~250ms. Cronometrando o 401, dava pra listar quais emails tem conta. Por
+    isso o caminho "sem conta" (e o de conta bloqueada) roda um checkpw contra
+    _HASH_PARA_GASTAR_TEMPO e joga o resultado fora.
     """
     inicializar_banco()
     with get_connection() as conn:
@@ -85,12 +192,20 @@ def autenticar(email, senha):
             (email,),
         ).fetchone()
 
-    if linha is None or not linha["ativo"]:
+    senha_bytes = senha.encode("utf-8")
+    senha_cabe_no_bcrypt = len(senha_bytes) <= LIMITE_DE_BYTES_DA_SENHA
+    conta_utilizavel = linha is not None and linha["ativo"]
+
+    if not (conta_utilizavel and senha_cabe_no_bcrypt):
+        # [:72] porque o bcrypt 5.x levanta com mais que isso -- e aqui o que
+        # importa e' so' gastar o tempo, nao o resultado.
+        bcrypt.checkpw(senha_bytes[:LIMITE_DE_BYTES_DA_SENHA], _HASH_PARA_GASTAR_TEMPO)
+        # Senha acima de 72 bytes vira "credencial invalida", e nao erro 500:
+        # antes o ValueError do bcrypt so' estourava pra email EXISTENTE, e o
+        # 500-vs-401 era outra forma de descobrir quem tem conta.
         raise CredenciaisInvalidasError("email ou senha invalidos.")
 
-    senha_confere = bcrypt.checkpw(
-        senha.encode("utf-8"), linha["senha_hash"].encode("utf-8")
-    )
+    senha_confere = bcrypt.checkpw(senha_bytes, linha["senha_hash"].encode("utf-8"))
     if not senha_confere:
         raise CredenciaisInvalidasError("email ou senha invalidos.")
 
@@ -98,14 +213,17 @@ def autenticar(email, senha):
 
 
 def gerar_token_de_login(usuario_id):
-    """Cria um token de troca de uso unico. Vive SEGUNDOS_DE_VIDA_DO_TOKEN segundos."""
+    """Cria um token de troca de uso unico. Vive SEGUNDOS_DE_VIDA_DO_TOKEN segundos.
+
+    Devolve o token CRU (vai pra URL do redirect); o banco guarda so' o hash.
+    """
     inicializar_banco()
     token = secrets.token_urlsafe(32)
     with get_connection() as conn:
         conn.execute(
             "INSERT INTO tokens_login (token, usuario_id, criado_em, usado) "
             "VALUES (?, ?, ?, 0)",
-            (token, usuario_id, datetime.now().isoformat(timespec="seconds")),
+            (_impressao_digital(token), usuario_id, _agora_iso()),
         )
     return token
 
@@ -113,79 +231,198 @@ def gerar_token_de_login(usuario_id):
 def trocar_token_por_sessao(token):
     """Troca um token de uso unico por uma sessao real.
 
-    O token e' marcado usado=1 mesmo quando a troca falha por expiracao --
-    uma vez apresentado, nao serve mais, expirado ou nao. So' nao marca
-    quando o token simplesmente nao existe (nada pra marcar).
+    O token e' queimado (usado=1) sempre que existe -- tambem quando a troca
+    falha por expiracao ou por conta inativa. Uma vez apresentado, nao serve
+    mais. So' nao ha' o que marcar quando o token nao existe.
+
+    ## Por que um UPDATE condicional, e nao SELECT e depois UPDATE
+
+    A versao anterior lia `usado`, conferia em Python e so' entao marcava.
+    Duas requisicoes com o mesmo token, ao mesmo tempo, podiam ler usado=0
+    AS DUAS antes de qualquer uma marcar -- e sair com duas sessoes. Aqui a
+    conferencia e a marcacao sao o MESMO comando:
+
+        UPDATE ... SET usado = 1 WHERE token = ? AND usado = 0 AND criado_em >= ?
+
+    O banco executa um UPDATE de cada vez, entao so' um deles encontra
+    usado=0; o outro volta com rowcount 0. De brinde, o `criado_em >= ?`
+    resolve a expiracao na mesma consulta.
+
+    ## Por que o raise fica FORA do `with`
+
+    `with get_connection()` faz ROLLBACK quando o bloco levanta. Com o
+    `raise` la' dentro (como era antes), a queima do token expirado era
+    desfeita -- o contrario do que esta docstring promete. Agora o bloco so'
+    anota o motivo da recusa, termina normalmente (commit) e o erro sobe
+    depois.
     """
     inicializar_banco()
+    impressao = _impressao_digital(token)
+    limite = _agora_iso(menos=timedelta(seconds=SEGUNDOS_DE_VIDA_DO_TOKEN))
+
+    recusa = None
+    usuario = None
+    sessao = None
     with get_connection() as conn:
-        linha = conn.execute(
-            "SELECT usuario_id, criado_em, usado FROM tokens_login WHERE token = ?",
-            (token,),
-        ).fetchone()
+        queimado_agora = conn.execute(
+            "UPDATE tokens_login SET usado = 1 "
+            "WHERE token = ? AND usado = 0 AND criado_em >= ?",
+            (impressao, limite),
+        ).rowcount == 1
 
-        if linha is None:
-            raise TokenInvalidoError("token invalido.")
-        if linha["usado"]:
-            raise TokenInvalidoError("token ja utilizado.")
+        if not queimado_agora:
+            # Nao queimou: ou nao existe, ou ja' foi usado, ou venceu. So' o
+            # vencido ainda esta com usado=0 -- queima agora pra ele nao ficar
+            # la' "disponivel" (ele nunca mais passaria no filtro de tempo, mas
+            # a promessa e' "apresentado uma vez, morto").
+            conn.execute(
+                "UPDATE tokens_login SET usado = 1 WHERE token = ?", (impressao,)
+            )
+            recusa = "token invalido, ja utilizado ou expirado."
+        else:
+            linha = conn.execute(
+                "SELECT u.id, u.email, u.papel, u.ativo FROM tokens_login t "
+                "JOIN usuarios u ON u.id = t.usuario_id "
+                "WHERE t.token = ?",
+                (impressao,),
+            ).fetchone()
+            # Conta desativada entre o login e a troca (sao ate' 60s): nao
+            # ganha sessao. O token ja' ficou queimado pelo UPDATE acima.
+            if linha is None or not linha["ativo"]:
+                recusa = "token invalido, ja utilizado ou expirado."
+            else:
+                usuario = {"id": linha["id"], "email": linha["email"], "papel": linha["papel"]}
+                sessao = secrets.token_urlsafe(32)
+                conn.execute(
+                    "INSERT INTO sessoes_login (token, usuario_id, criado_em) "
+                    "VALUES (?, ?, ?)",
+                    (_impressao_digital(sessao), usuario["id"], _agora_iso()),
+                )
 
-        conn.execute("UPDATE tokens_login SET usado = 1 WHERE token = ?", (token,))
+    if recusa is not None:
+        # Mensagem unica pros tres casos: quem apresenta um token nao precisa
+        # saber se ele existiu.
+        raise TokenInvalidoError(recusa)
 
-        criado_em = datetime.fromisoformat(linha["criado_em"])
-        if datetime.now() - criado_em > timedelta(seconds=SEGUNDOS_DE_VIDA_DO_TOKEN):
-            raise TokenInvalidoError("token expirado.")
-
-        usuario = conn.execute(
-            "SELECT id, email, papel FROM usuarios WHERE id = ?",
-            (linha["usuario_id"],),
-        ).fetchone()
-
-        sessao = secrets.token_urlsafe(32)
-        conn.execute(
-            "INSERT INTO sessoes_login (token, usuario_id, criado_em) VALUES (?, ?, ?)",
-            (sessao, usuario["id"], datetime.now().isoformat(timespec="seconds")),
-        )
-
-    return {
-        "sessao": sessao,
-        "usuario": {"id": usuario["id"], "email": usuario["email"], "papel": usuario["papel"]},
-    }
+    return {"sessao": sessao, "usuario": usuario}
 
 
 def usuario_da_sessao(sessao):
-    """Devolve {id, email, papel} da sessao, ou None se invalida."""
+    """Devolve {id, email, papel} da sessao, ou None.
+
+    None quando a sessao nao existe, venceu (DIAS_DE_VIDA_DA_SESSAO) ou e' de
+    uma conta desativada -- desativar a conta derruba as sessoes dela na hora,
+    sem precisar apagar nada.
+    """
+    if not sessao:
+        return None
     inicializar_banco()
+    limite = _agora_iso(menos=timedelta(days=DIAS_DE_VIDA_DA_SESSAO))
     with get_connection() as conn:
         linha = conn.execute(
             "SELECT u.id, u.email, u.papel FROM sessoes_login s "
             "JOIN usuarios u ON u.id = s.usuario_id "
-            "WHERE s.token = ?",
-            (sessao,),
+            "WHERE s.token = ? AND s.criado_em >= ? AND u.ativo = 1",
+            (_impressao_digital(sessao), limite),
         ).fetchone()
     return dict(linha) if linha is not None else None
 
 
-def registrar_tentativa_falha(ip):
-    """Grava uma tentativa de login errada, pra contagem do rate limit."""
+def encerrar_sessao(sessao):
+    """Logout: apaga a sessao. Idempotente -- sessao inexistente nao e' erro.
+
+    Idempotente de proposito: "sair" duas vezes (clique duplo, aba antiga)
+    tem que dar o mesmo resultado que uma, e quem chama nao ganha nada sabendo
+    se a sessao existia.
+    """
+    if not sessao:
+        return
     inicializar_banco()
     with get_connection() as conn:
         conn.execute(
-            "INSERT INTO tentativas_login_falhas (ip, ocorrido_em) VALUES (?, ?)",
-            (ip, datetime.now().isoformat(timespec="seconds")),
+            "DELETE FROM sessoes_login WHERE token = ?", (_impressao_digital(sessao),)
         )
 
 
-def excedeu_limite_de_tentativas(ip):
-    """True se o IP teve LIMITE_DE_TENTATIVAS+ falhas nos ultimos
-    JANELA_DE_TENTATIVAS_MINUTOS minutos."""
+def reservar_tentativa_de_login(ip, email):
+    """Reserva uma tentativa de login ANTES de conferir a senha. Devolve o id.
+
+    Levanta LimiteDeTentativasError se o IP ou a conta ja' estourou o limite.
+    Quem chama deve chamar liberar_tentativa_de_login(id) se o login der
+    certo; se der errado, a reserva fica e vira o registro da falha.
+
+    ## Por que reservar ANTES, e nao contar e so' registrar a falha depois
+
+    Contar -> bcrypt (~250ms) -> registrar deixa uma janela de 250ms em que as
+    falhas ainda nao existem no banco. Uma rajada de 50 requisicoes paralelas
+    passava INTEIRA pela contagem (todas viam zero) e testava 50 senhas. Com a
+    reserva gravada primeiro, cada requisicao ja' enxerga as outras.
+
+    A contagem ignora a propria reserva (`id <> ?`), entao o limite continua
+    sendo "N falhas anteriores". Numa rajada, as reservas se contam entre si e
+    o excesso e' barrado -- errar pro lado de barrar demais e' o lado certo.
+
+    Tentativa barrada NAO fica registrada: senao quem insiste depois do 429
+    empurraria o proprio desbloqueio pra frente pra sempre, e a pessoa de
+    verdade (que erra, espera e tenta de novo) nunca sairia do bloqueio.
+
+    Limpeza: toda reserva apaga as linhas mais velhas que a maior janela.
+    Nenhuma consulta olha pra tras alem dela, entao sao so' lixo.
+    """
     inicializar_banco()
-    limite_temporal = (
-        datetime.now() - timedelta(minutes=JANELA_DE_TENTATIVAS_MINUTOS)
-    ).isoformat(timespec="seconds")
+    email_normalizado = _normalizar_email(email)
+    agora = _agora_iso()
+    limite_ip = _agora_iso(menos=timedelta(minutes=JANELA_DE_TENTATIVAS_MINUTOS))
+    limite_conta = _agora_iso(
+        menos=timedelta(minutes=JANELA_DE_TENTATIVAS_POR_CONTA_MINUTOS)
+    )
+    maior_janela = max(JANELA_DE_TENTATIVAS_MINUTOS, JANELA_DE_TENTATIVAS_POR_CONTA_MINUTOS)
+    limite_limpeza = _agora_iso(menos=timedelta(minutes=maior_janela))
+
     with get_connection() as conn:
-        total = conn.execute(
+        # O INSERT vem PRIMEIRO no bloco: no SQLite local, o primeiro comando
+        # de escrita pega a trava de escrita do arquivo, e as outras
+        # requisicoes esperam na fila ate' este bloco terminar. Assim cada
+        # uma conta com as reservas anteriores ja' gravadas.
+        tentativa_id = conn.execute(
+            "INSERT INTO tentativas_login_falhas (ip, email, ocorrido_em) VALUES (?, ?, ?)",
+            (ip, email_normalizado, agora),
+        ).lastrowid
+        conn.execute(
+            "DELETE FROM tentativas_login_falhas WHERE ocorrido_em < ?", (limite_limpeza,)
+        )
+        falhas_do_ip = conn.execute(
             "SELECT COUNT(*) AS total FROM tentativas_login_falhas "
-            "WHERE ip = ? AND ocorrido_em > ?",
-            (ip, limite_temporal),
+            "WHERE ip = ? AND ocorrido_em >= ? AND id <> ?",
+            (ip, limite_ip, tentativa_id),
         ).fetchone()["total"]
-    return total >= LIMITE_DE_TENTATIVAS
+        falhas_da_conta = conn.execute(
+            "SELECT COUNT(*) AS total FROM tentativas_login_falhas "
+            "WHERE email = ? AND ocorrido_em >= ? AND id <> ?",
+            (email_normalizado, limite_conta, tentativa_id),
+        ).fetchone()["total"]
+
+        barrada = (
+            falhas_do_ip >= LIMITE_DE_TENTATIVAS
+            or falhas_da_conta >= LIMITE_DE_TENTATIVAS_POR_CONTA
+        )
+        if barrada:
+            conn.execute(
+                "DELETE FROM tentativas_login_falhas WHERE id = ?", (tentativa_id,)
+            )
+
+    # Fora do `with` pelo mesmo motivo de trocar_token_por_sessao: levantar
+    # la' dentro faria rollback -- aqui inofensivo, mas desfaria tambem a
+    # limpeza das linhas velhas.
+    if barrada:
+        raise LimiteDeTentativasError("muitas tentativas. aguarde alguns minutos.")
+    return tentativa_id
+
+
+def liberar_tentativa_de_login(tentativa_id):
+    """Apaga a reserva de um login que deu certo -- sucesso nao conta como falha."""
+    inicializar_banco()
+    with get_connection() as conn:
+        conn.execute(
+            "DELETE FROM tentativas_login_falhas WHERE id = ?", (tentativa_id,)
+        )

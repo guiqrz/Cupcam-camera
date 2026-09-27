@@ -505,6 +505,12 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_usuarios_email_unico
 -- ser possivel. Tabela separada de `usuarios`, mesmo principio de
 -- `transcricoes`/`lousas` -- dado efemero fica isolado do registro
 -- permanente, facil de expirar sem tocar na conta.
+--
+-- ⚠️ A coluna `token` guarda o SHA-256 (hex) do token, NUNCA o valor cru
+-- (26/09/2026). Quem tem o valor e' so' o cliente; o banco guarda a
+-- impressao digital. Assim um backup ou uma olhada no painel do Turso nao
+-- vira login de ninguem. O nome da coluna ficou `token` porque as tabelas ja'
+-- existiam (migracao 20) — renomear exigiria recriar a tabela por nada.
 CREATE TABLE IF NOT EXISTS tokens_login (
     token      TEXT PRIMARY KEY,
     usuario_id INTEGER NOT NULL REFERENCES usuarios(id) ON DELETE CASCADE,
@@ -513,22 +519,31 @@ CREATE TABLE IF NOT EXISTS tokens_login (
 );
 
 -- Sessao real do app-cupcam, depois de trocar o token acima. Token OPACO
--- (secrets.token_urlsafe), nao JWT -- mesma familia de exigir_chave em
--- api.py (comparacao constant-time), e revogar sessao vira um DELETE
--- simples, sem lidar com expiracao embutida em assinatura.
+-- (secrets.token_urlsafe), nao JWT -- revogar sessao vira um DELETE
+-- simples, sem lidar com expiracao embutida em assinatura. Mesma regra de
+-- tokens_login: `token` e' o SHA-256, nao o valor. A validade
+-- (DIAS_DE_VIDA_DA_SESSAO em gestao/usuarios.py) e' conferida na consulta.
 CREATE TABLE IF NOT EXISTS sessoes_login (
     token      TEXT PRIMARY KEY,
     usuario_id INTEGER NOT NULL REFERENCES usuarios(id) ON DELETE CASCADE,
     criado_em  TEXT NOT NULL
 );
 
--- Contador de tentativas de login erradas, por IP. Limpo por janela de
--- tempo na propria consulta (ver gestao/usuarios.py) -- sem job de limpeza
--- separado, mesmo espirito de tokens_login.
+-- Tentativas de login, por IP e por conta (`email`, sempre minusculo). Cada
+-- linha nasce como RESERVA antes do bcrypt e e' apagada se o login der certo
+-- — o que sobra sao as falhas. Linhas mais velhas que a maior janela sao
+-- apagadas a cada nova tentativa (ver gestao/usuarios.py), sem job separado.
+--
+-- ⚠️ O indice por `email` NAO mora aqui, mora na migracao 21
+-- (_migrar_email_nas_tentativas_de_login). Este SCHEMA roda ANTES das
+-- migracoes; num banco da versao 20 a tabela ainda nao tem `email`, e um
+-- CREATE INDEX sobre ela aqui estouraria "no such column" antes de a
+-- migracao ter a chance de criar a coluna.
 CREATE TABLE IF NOT EXISTS tentativas_login_falhas (
     id        INTEGER PRIMARY KEY AUTOINCREMENT,
     ip        TEXT NOT NULL,
-    ocorrido_em TEXT NOT NULL
+    ocorrido_em TEXT NOT NULL,
+    email     TEXT
 );
 
 CREATE INDEX IF NOT EXISTS idx_tentativas_login_ip
@@ -1479,15 +1494,6 @@ def _migrar_unique_nome_da_turma(conn):
     )
 
 
-# AS MIGRACOES, NA ORDEM EM QUE RODAM.
-#
-# E' uma lista, e nao uma sequencia de chamadas soltas, por um motivo pratico: o
-# TAMANHO dela e' a versao do schema (ver _VERSAO_DO_SCHEMA logo abaixo).
-# Acrescentar uma migracao aqui ja' sobe a versao, e o banco em producao migra
-# de novo sozinho no proximo deploy. Ninguem precisa lembrar de nada.
-#
-# ⚠️ A ORDEM E' PARTE DO CONTRATO. Tres pares dependem dela, e trocar qualquer um
-# quebra em silencio — sem excecao, sem log, so' uma coluna que some:
 def _migrar_tabelas_login(conn):
     """Cria as tabelas do login (fatia 1, 22/09/2026) num banco que ainda nao
     as tenha. Idempotente.
@@ -1551,6 +1557,45 @@ def _migrar_tabelas_login(conn):
     )
 
 
+def _migrar_email_nas_tentativas_de_login(conn):
+    """Acrescenta `email` em tentativas_login_falhas (26/09/2026). Idempotente.
+
+    POR QUE: o rate limit do login era so' por IP. Quem troca de IP (VPN,
+    botnet) tinha tentativas infinitas contra UMA conta. O limite por conta
+    (gestao/usuarios.py) precisa saber de qual email veio cada tentativa.
+
+    Migracao NOVA, e nao edicao da 20: a 20 ja' rodou em bancos reais e esta
+    carimbada neles. Mudar o que ela faz nao teria efeito nenhum la' — so'
+    uma migracao a mais sobe a versao e faz esses bancos migrarem de novo.
+
+    Checa `PRAGMA table_info` antes do ALTER: ler PRAGMA e' permitido no Turso
+    (o proibido e' ESCREVER `PRAGMA user_version`), e ALTER TABLE ADD COLUMN
+    numa coluna que ja' existe estoura "duplicate column".
+
+    O indice por email mora AQUI e nao no SCHEMA — ver o comentario de
+    tentativas_login_falhas no SCHEMA.
+    """
+    colunas = {
+        linha["name"]
+        for linha in conn.execute("PRAGMA table_info(tentativas_login_falhas)").fetchall()
+    }
+    if "email" not in colunas:
+        conn.execute("ALTER TABLE tentativas_login_falhas ADD COLUMN email TEXT")
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_tentativas_login_email "
+        "ON tentativas_login_falhas (email, ocorrido_em)"
+    )
+
+
+# AS MIGRACOES, NA ORDEM EM QUE RODAM.
+#
+# E' uma lista, e nao uma sequencia de chamadas soltas, por um motivo pratico: o
+# TAMANHO dela e' a versao do schema (ver _VERSAO_DO_SCHEMA logo abaixo).
+# Acrescentar uma migracao aqui ja' sobe a versao, e o banco em producao migra
+# de novo sozinho no proximo deploy. Ninguem precisa lembrar de nada.
+#
+# ⚠️ A ORDEM E' PARTE DO CONTRATO. Tres pares dependem dela, e trocar qualquer um
+# quebra em silencio — sem excecao, sem log, so' uma coluna que some:
 _MIGRACOES = (
     _migrar_coluna_foto_thumb,
     _migrar_coluna_aula_id,
@@ -1582,6 +1627,9 @@ _MIGRACOES = (
     # tabela velha, sem erro nenhum pra avisar.
     _migrar_unique_nome_da_turma,
     _migrar_tabelas_login,
+    # Depois de _migrar_tabelas_login: ela cria a tabela em banco que ainda nao
+    # a tinha (sem `email`), e esta acrescenta a coluna.
+    _migrar_email_nas_tentativas_de_login,
 )
 
 # A versao do schema que ESTE codigo sabe montar: uma por migracao registrada.
