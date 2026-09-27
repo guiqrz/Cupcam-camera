@@ -75,11 +75,10 @@ services:
       # ⚠️ LOGIN: a origem do site Strix (onde fica o login.html) TAMBEM
       # precisa entrar aqui, separada por virgula — as rotas /auth/* sao
       # chamadas direto do navegador dele, e sem a origem na lista o login e'
-      # barrado pelo CORS. O dominio de producao do Strix ainda nao foi
-      # decidido; quando for, fica assim (exemplo de formato):
-      #   "https://cupcam-app.vercel.app,https://<dominio-do-strix>"
+      # barrado pelo CORS. Origem do Strix em producao (27/09/2026):
+      # https://cupcam-strix.vercel.app
       - key: CUPCAM_ORIGENS_PERMITIDAS
-        value: "https://cupcam-app.vercel.app"
+        value: "https://cupcam-app.vercel.app,https://cupcam-strix.vercel.app"
 
       # --- Cup AI ---
       - key: GEMINI_API_KEY
