@@ -947,35 +947,79 @@ def test_quatro_alunos_sao_classificados_marcados_e_exibidos(monkeypatch, relogi
     assert dados_painel["total_esperado"] == 4
 
 
-def test_entrada_e_verificada_no_ritmo_configurado(monkeypatch, relogio):
-    """Fase 7: processar_entrada() roda no loop, no ritmo de
-    INTERVALO_VERIFICACAO_ENTRADA_SEGUNDOS — nao a cada frame."""
-    camera = CameraFalsa(frames=["frame1", "frame2", "frame3"])
-    extrator = ExtratorFalso()
+def test_preparar_banco_sobe_pendentes_antes_de_descer(monkeypatch):
+    """Descer primeiro apagaria do notebook uma aula que ainda nao subiu (spec, secao 5)."""
+    ordem = []
+    monkeypatch.setattr(m, "subir_sem_falhar", lambda *a: ordem.append("subir") or {})
+    monkeypatch.setattr(m, "descer_sem_falhar", lambda: ordem.append("descer") or True)
 
-    chamadas = []
+    m._preparar_banco_da_aula()
 
-    def ler_frame_avancando_relogio():
-        if camera._frames:
-            relogio["agora"] += 5.0  # 3 frames = 15s, cruza o intervalo de 10s uma vez
-            return camera._frames.pop(0)
-        return None
+    assert ordem == ["subir", "descer"]
 
-    camera.ler_frame = ler_frame_avancando_relogio
 
-    monkeypatch.setattr(m, "Camera", lambda: camera)
-    monkeypatch.setattr(m, "Detector", DetectorFalso)
-    monkeypatch.setattr(m, "ExtractorLandmarks", lambda: extrator)
-    monkeypatch.setattr(m, "Classificador", ClassificadorFalso)
-    monkeypatch.setattr(m, "Agregador", AgregadorFalso)
-    monkeypatch.setattr(m, "processar_entrada", lambda: chamadas.append(True))
-    monkeypatch.setattr(m, "INTERVALO_VERIFICACAO_ENTRADA_SEGUNDOS", 10)
-    _mockar_banco(monkeypatch)
-    _mockar_mqtt(monkeypatch)
+@pytest.mark.parametrize("resultado, esperado", [(True, False), (None, False), (False, True)])
+def test_cadastro_so_fica_desatualizado_quando_a_descida_falha(monkeypatch, resultado, esperado):
+    monkeypatch.setattr(m, "subir_sem_falhar", lambda *a: {})
+    monkeypatch.setattr(m, "descer_sem_falhar", lambda: resultado)
+
+    assert m._preparar_banco_da_aula() is esperado
+
+
+def test_subida_falhando_nao_desce(monkeypatch):
+    """Descer sem ter subido trocaria conteudo local nao enviado pela copia velha da nuvem."""
+    desceu = []
+    monkeypatch.setattr(m, "subir_sem_falhar", lambda *a: None)
+    monkeypatch.setattr(m, "descer_sem_falhar", lambda: desceu.append(True) or True)
+    monkeypatch.setattr(m, "ha_nuvem", lambda: True)
+
+    assert m._preparar_banco_da_aula() is True
+    assert desceu == []
+
+
+def test_sem_nuvem_nao_avisa_nem_desce(monkeypatch):
+    monkeypatch.setattr(m, "subir_sem_falhar", lambda *a: None)
+    monkeypatch.setattr(m, "descer_sem_falhar", lambda: pytest.fail("nao devia descer"))
+    monkeypatch.setattr(m, "ha_nuvem", lambda: False)
+
+    assert m._preparar_banco_da_aula() is False
+
+
+def test_aviso_de_cadastro_chega_no_estado_ao_vivo(monkeypatch, relogio):
+    _preparar_ciclo_com_modo(monkeypatch, relogio, modo_inicial=modos.AULA)
+    monkeypatch.setattr(m, "_preparar_banco_da_aula", lambda: True)
+    avisos = []
+    montar_real = m.montar_estado
+
+    def montar_espionado(**kwargs):
+        avisos.append(kwargs["cadastro_desatualizado"])
+        return montar_real(**kwargs)
+
+    monkeypatch.setattr(m, "montar_estado", montar_espionado)
+    monkeypatch.setattr(m, "escrever_estado", lambda caminho, estado: None)
 
     m.main()
 
-    assert len(chamadas) == 1  # so' liberou uma vez em 15s de "tempo" passado (limiar 10s)
+    assert avisos and all(avisos)
+
+
+def test_fim_da_aula_sobe_a_sessao(monkeypatch):
+    camera = CameraFalsa(frames=[])
+    monkeypatch.setattr(m, "Camera", lambda: camera)
+    monkeypatch.setattr(m, "Detector", DetectorFalso)
+    monkeypatch.setattr(m, "ExtractorLandmarks", lambda: ExtratorFalso())
+    monkeypatch.setattr(m, "Classificador", ClassificadorFalso)
+    monkeypatch.setattr(m, "Agregador", AgregadorFalso)
+    monkeypatch.setattr(m, "Reconhecedor", lambda turma_id: None)
+    _mockar_banco(monkeypatch, turma={"id": 1, "nome": "32TB - Biologia"}, sessao_id=7)
+    _mockar_mqtt(monkeypatch)
+    subidas = []
+    monkeypatch.setattr(m, "subir_sem_falhar", lambda sessao_ids=None: subidas.append(sessao_ids) or {})
+    monkeypatch.setattr(m, "descer_sem_falhar", lambda: True)
+
+    m.main()
+
+    assert [7] in subidas
 
 
 def test_encerrar_sessao_gera_insights(monkeypatch):
