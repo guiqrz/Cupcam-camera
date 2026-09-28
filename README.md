@@ -820,6 +820,8 @@ A câmera grava a aula **no notebook** (Wi-Fi que cai não perde dado) e o site 
 - 📴 Se a sincronização falhar ao ligar, a aula segue com o cadastro salvo e a tela avisa.
 - 🔐 Contas e sessões de login nunca sincronizam.
 - 🧹 Transcrição e lousa vencidas (60 dias) somem da nuvem também.
+- 🔁 Fim da aula e transcrição sobem quase juntos; se o Turso responder "ocupado" (`SQLITE_BUSY`), a subida espera e tenta de novo (até 3 vezes).
+- 📸 **Foto de aluno pelo site:** a API da nuvem não tem `insightface`, então o site manda a foto pro **notebook** (`POST /camera/rosto`, só calcula, não grava) e grava o rosto pronto na nuvem (`embedding` + `thumb` em `POST/PUT /admin/alunos`). Precisa do CUPCAM aberto no notebook; sem foto, o cadastro funciona sempre. O rosto chega na câmera no próximo "ligar".
 
 Subir na mão (aulas recentes + pendentes): `py -m tools.sincronizar_turso` (ou `--conferir` pra comparar os dois lados).
 

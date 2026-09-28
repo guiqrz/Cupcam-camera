@@ -18,6 +18,8 @@ config.API_KEY (definir CUPCAM_API_KEY no ambiente no dia — ver config.py).
 Rodar localmente:  py -m uvicorn cupcam.web.api:app --port 8000
 """
 
+import base64
+import binascii
 import contextlib
 import datetime
 import logging
@@ -135,6 +137,14 @@ LIMITE_CORPO_REQUISICAO_BYTES = (
 MultiPartParser.spool_max_size = LIMITE_CORPO_REQUISICAO_BYTES + 1024 * 1024
 
 CONTENT_TYPES_FOTO_PERMITIDOS = {"image/jpeg", "image/png"}
+
+# Rosto calculado no notebook e enviado pronto (campos `embedding` e `thumb` de
+# POST/PUT /admin/alunos). Os limites saem do que _embedding_da_imagem e
+# gerar_thumbnail_de_bytes produzem: 512 floats de 4 bytes (buffalo_l) e um JPEG
+# de no maximo 128px, que na pratica fica em ~2-3 KB — 64 KB e' folga, nao meta.
+TAMANHO_EMBEDDING_BYTES = 512 * 4
+TAMANHO_MAXIMO_THUMB_BYTES = 64 * 1024
+_ASSINATURA_JPEG = b"\xff\xd8\xff"
 
 # Teto do nome de arquivo que vai pro header Content-Disposition. Nao e' sobre
 # seguranca (a sanitizacao cuida disso) — e' pra nome de arquivo nao ficar
@@ -1286,12 +1296,55 @@ async def _processar_foto_enviada(foto: UploadFile):
     return embedding, thumb
 
 
+def _decodificar_base64(valor, campo):
+    try:
+        return base64.b64decode(valor, validate=True)
+    except (binascii.Error, ValueError):
+        raise HTTPException(status_code=422, detail=f"campo {campo} nao e' base64 valido")
+
+
+def _rosto_pre_calculado(embedding_b64, thumb_b64):
+    """(embedding, thumb) em bytes a partir do base64 que o notebook calculou.
+
+    Existe porque a API da nuvem (Render) nao tem insightface: quem calcula o
+    rosto e' o notebook (POST /camera/rosto), e o site repassa o resultado. A
+    validacao aqui e' de FORMATO, nao de origem — quem tem a chave da nuvem ja'
+    escreve no banco inteiro, entao conferir tamanho e assinatura e' o que
+    impede lixo de virar um "rosto" que a camera tentaria comparar.
+    """
+    if (embedding_b64 is None) != (thumb_b64 is None):
+        raise HTTPException(status_code=422, detail="embedding e thumb vao juntos")
+    embedding = _decodificar_base64(embedding_b64, "embedding")
+    thumb = _decodificar_base64(thumb_b64, "thumb")
+    if len(embedding) != TAMANHO_EMBEDDING_BYTES:
+        raise HTTPException(
+            status_code=422,
+            detail=f"embedding precisa ter {TAMANHO_EMBEDDING_BYTES} bytes, veio com {len(embedding)}",
+        )
+    if not thumb.startswith(_ASSINATURA_JPEG) or len(thumb) > TAMANHO_MAXIMO_THUMB_BYTES:
+        raise HTTPException(status_code=422, detail="thumb precisa ser um JPEG de ate' 64 KB")
+    return embedding, thumb
+
+
+async def _rosto_do_cadastro(foto, embedding_b64, thumb_b64):
+    """(embedding, thumb) do cadastro: da foto, do rosto pronto, ou (None, None)."""
+    if foto is not None and (embedding_b64 is not None or thumb_b64 is not None):
+        raise HTTPException(status_code=422, detail="envie a foto OU o rosto pronto, nao os dois")
+    if foto is not None:
+        return await _processar_foto_enviada(foto)
+    if embedding_b64 is None and thumb_b64 is None:
+        return None, None
+    return _rosto_pre_calculado(embedding_b64, thumb_b64)
+
+
 @app.post("/admin/alunos", status_code=201)
 async def cadastrar_aluno(
     ra: str = Form(...),
     nome: str = Form(...),
     turma_id: int = Form(...),
     foto: UploadFile | None = File(default=None),
+    embedding: str | None = Form(default=None),
+    thumb: str | None = Form(default=None),
 ):
     """Cadastra um aluno pela tela Administracao (rota mais sensivel do projeto em
     termos de privacidade).
@@ -1299,11 +1352,10 @@ async def cadastrar_aluno(
     A foto e' OPCIONAL: sem ela, o aluno existe mas nao e' reconhecido pela camera
     (sem embedding nem miniatura). Com foto, gera embedding + miniatura em memoria
     (a foto original nunca toca o disco — ver _processar_foto_enviada e CLAUDE.md).
+    Na nuvem, sem insightface, o site manda o rosto ja' calculado pelo notebook
+    em `embedding` + `thumb` (ver _rosto_do_cadastro).
     """
-    embedding = None
-    thumb = None
-    if foto is not None:
-        embedding, thumb = await _processar_foto_enviada(foto)
+    embedding, thumb = await _rosto_do_cadastro(foto, embedding, thumb)
 
     try:
         cadastrar_aluno_por_id(ra, nome, turma_id, embedding=embedding, thumb=thumb)
@@ -1365,6 +1417,8 @@ async def editar_aluno_rota(
     turma_id: int = Form(...),
     foto: UploadFile | None = File(default=None),
     remover_foto: bool = Form(default=False),
+    embedding: str | None = Form(default=None),
+    thumb: str | None = Form(default=None),
 ):
     """Edita nome/turma de um aluno pela tela Administracao (RA e' imutavel) e,
     opcionalmente, a foto.
@@ -1379,11 +1433,9 @@ async def editar_aluno_rota(
     if not consultas.aluno_existe(ra):
         raise HTTPException(status_code=404, detail=f"nenhum aluno cadastrado com RA {ra}.")
 
-    embedding = None
-    thumb = None
+    embedding, thumb = await _rosto_do_cadastro(foto, embedding, thumb)
     acao_foto = "manter"
-    if foto is not None:
-        embedding, thumb = await _processar_foto_enviada(foto)
+    if embedding is not None:
         acao_foto = "nova"
     elif remover_foto:
         acao_foto = "remover"
@@ -1941,6 +1993,23 @@ def modos_camera():
             }
             for modo in modos.MODOS
         ],
+    }
+
+
+@app.post("/camera/rosto")
+async def calcular_rosto(foto: UploadFile = File(...)):
+    """Calcula embedding + miniatura de uma foto. NAO grava nada.
+
+    Mora sob /camera/ porque so' o notebook tem insightface (o Render instala
+    requirements-nuvem.txt, sem ele): o site manda a foto pra ca', recebe o
+    rosto pronto e grava na nuvem por POST/PUT /admin/alunos com a chave da
+    nuvem. A chave da camera continua sem abrir o banco — esta rota devolve
+    numeros derivados da foto que o proprio chamador enviou.
+    """
+    embedding, thumb = await _processar_foto_enviada(foto)
+    return {
+        "embedding": base64.b64encode(embedding).decode("ascii"),
+        "thumb": base64.b64encode(thumb).decode("ascii"),
     }
 
 
