@@ -4,8 +4,17 @@
 
 A suite roda contra SQLite em memoria. Ela ja' mentiu duas vezes sobre o Turso
 (PRAGMA proibido, UNIQUE na primeira execucao real). Este roteiro e' a prova
-que falta, num banco separado — NUNCA o de producao: o script recusa rodar se
-a URL de teste for a mesma de CUPCAM_TURSO_URL.
+que falta, num banco separado — NUNCA o de producao. Dois guards independentes
+protegem a producao antes de qualquer DELETE:
+
+1. Compara o HOST (nao a string inteira) da URL de teste com o de
+   CUPCAM_TURSO_URL. O mesmo banco Turso e' alcancavel como "libsql://HOST",
+   "https://HOST", com ou sem barra final, em qualquer capitalizacao — uma
+   dessas variantes passava incolume pela comparacao de string exata antiga.
+2. Exige que o host de teste contenha a substring "teste" (o plano pede pra
+   nomear o banco "cupcam-teste"). Guard independente do primeiro: pega o
+   caso de uma URL de teste mal configurada que nem e' de producao, mas
+   tambem nao e' claramente um banco de teste.
 
 Precisa de CUPCAM_TURSO_TESTE_URL e CUPCAM_TURSO_TESTE_TOKEN no ambiente.
 APAGA o conteudo do banco de teste no comeco.
@@ -14,8 +23,8 @@ APAGA o conteudo do banco de teste no comeco.
 import datetime
 import os
 import sqlite3
-import sys
 import time
+from urllib.parse import urlsplit
 
 from cupcam.persistencia import banco
 from cupcam.persistencia.sincronizacao import preparar_banco_na_nuvem
@@ -29,15 +38,49 @@ def _conferir(descricao, ok):
     return ok
 
 
+def _host(url):
+    """Devolve o host em minusculas de uma URL do Turso, ou "" se vazia.
+
+    Aceita URL com ou sem esquema (libsql://, https://): com esquema,
+    urlsplit ja' separa o host em netloc; sem esquema, netloc fica vazio e
+    usamos o trecho antes da primeira barra. E' o que deixa "libsql://HOST" e
+    "https://host/" reconhecidos como o MESMO banco na comparacao do guard 1.
+    """
+    url = (url or "").strip()
+    if not url:
+        return ""
+    partes = urlsplit(url)
+    host = partes.netloc if partes.netloc else url.split("/", 1)[0]
+    return host.lower()
+
+
 def main():
     url = os.environ.get("CUPCAM_TURSO_TESTE_URL", "").strip()
     token = os.environ.get("CUPCAM_TURSO_TESTE_TOKEN", "").strip()
     if not url:
         print("Defina CUPCAM_TURSO_TESTE_URL e CUPCAM_TURSO_TESTE_TOKEN.")
         return 2
-    if url == os.environ.get("CUPCAM_TURSO_URL", "").strip():
-        print("RECUSADO: a URL de teste e' a mesma de producao.")
+
+    host_teste = _host(url)
+    if not host_teste:
+        print("RECUSADO: nao foi possivel identificar o host da URL de teste.")
         return 2
+
+    # Guard 1: mesmo host da producao, disfarcado de esquema/barra/capitalizacao.
+    url_producao = os.environ.get("CUPCAM_TURSO_URL", "").strip()
+    if url_producao and host_teste == _host(url_producao):
+        print("RECUSADO: o host de teste e' o mesmo de producao.")
+        return 2
+
+    # Guard 2: independente do 1 — host de teste precisa se anunciar como tal.
+    if "teste" not in host_teste:
+        print(
+            "RECUSADO: o host de teste precisa conter 'teste' no nome "
+            "(ex.: cupcam-teste-SEU-USUARIO.turso.io)."
+        )
+        return 2
+
+    print("Banco de TESTE: {} — sera' APAGADO".format(host_teste))
 
     import turso_serverless
 
