@@ -90,10 +90,98 @@ def test_ids_de_chamada_colidindo_nao_quebram(local, nuvem):
     popular_sessao(local, 2)  # pendente, chamada local id 1
     popular_cadastro(nuvem)
     popular_sessao(nuvem, 1)  # conhecida, chamada da nuvem id 1
+    # Confirmada: so' a chamada que o professor confirmou desce (revisao final F2).
+    nuvem.execute("UPDATE chamada SET confirmado_professor = 1 WHERE sessao_id = 1")
+    nuvem.commit()
     local.commit()
 
     descer(local, nuvem)
 
+    assert _contar(local, "chamada") == 2
+
+
+def _conteudo(conn, sessao_id, resumo, editado_em=None):
+    conn.execute(
+        "INSERT INTO conteudos_aula (sessao_id, resumo, fonte, gerado_em, editado_em)"
+        " VALUES (?, ?, 'transcricao', 'x', ?)",
+        (sessao_id, resumo, editado_em),
+    )
+    conn.commit()
+
+
+def test_conteudo_local_que_a_nuvem_nao_tem_sobrevive(local, nuvem):
+    """Revisao final F2: aulas coladas. O pos_sessao da aula anterior grava o
+    conteudo DEPOIS da subida do inicio da camera; a sessao ja' esta na nuvem,
+    o conteudo ainda nao. A descida nao pode apaga-lo."""
+    popular_cadastro(local)
+    popular_sessao(local, 1)
+    _conteudo(local, 1, "fotossintese")
+    popular_cadastro(nuvem)
+    popular_sessao(nuvem, 1)
+
+    descer(local, nuvem)
+
+    assert local.execute("SELECT resumo FROM conteudos_aula WHERE sessao_id = 1").fetchone()[0] == "fotossintese"
+
+
+def test_conteudo_nao_editado_da_nuvem_nao_sobrescreve_o_local(local, nuvem):
+    """A copia nao editada da nuvem e' a mesma geracao da IA, so' que mais
+    velha: o notebook e' dono dela e a proxima subida atualiza la'."""
+    popular_cadastro(local)
+    popular_sessao(local, 1)
+    _conteudo(local, 1, "novo do notebook")
+    popular_cadastro(nuvem)
+    popular_sessao(nuvem, 1)
+    _conteudo(nuvem, 1, "velho da nuvem")
+
+    descer(local, nuvem)
+
+    assert [l[0] for l in local.execute("SELECT resumo FROM conteudos_aula WHERE sessao_id = 1")] == [
+        "novo do notebook"
+    ]
+
+
+def test_conteudo_editado_pelo_professor_desce_e_substitui_o_local(local, nuvem):
+    popular_cadastro(local)
+    popular_sessao(local, 1)
+    _conteudo(local, 1, "da IA")
+    popular_cadastro(nuvem)
+    popular_sessao(nuvem, 1)
+    _conteudo(nuvem, 1, "do professor", editado_em="2026-09-28 16:00:00")
+
+    descer(local, nuvem)
+
+    assert [tuple(l) for l in local.execute("SELECT resumo, editado_em FROM conteudos_aula WHERE sessao_id = 1")] == [
+        ("do professor", "2026-09-28 16:00:00")
+    ]
+
+
+def test_chamada_confirmada_desce_e_a_nao_confirmada_nao_sobrescreve(local, nuvem):
+    """Confirmada = do site, desce substituindo a local pela chave natural.
+    Nao confirmada = a camera e' dona; a local (mais nova) fica."""
+    popular_cadastro(local)
+    local.execute("INSERT INTO alunos (ra, nome, turma_id) VALUES ('RA2', 'Bia', 1)")
+    popular_sessao(local, 1)
+    local.execute(
+        "INSERT INTO chamada (sessao_id, aluno_ra, detectado_automaticamente, presente) VALUES (1, 'RA2', 1, 1)"
+    )
+    local.commit()
+    popular_cadastro(nuvem)
+    nuvem.execute("INSERT INTO alunos (ra, nome, turma_id) VALUES ('RA2', 'Bia', 1)")
+    popular_sessao(nuvem, 1)
+    nuvem.execute("UPDATE chamada SET presente = 0, confirmado_professor = 1 WHERE aluno_ra = 'RA1'")
+    nuvem.execute(
+        "INSERT INTO chamada (sessao_id, aluno_ra, detectado_automaticamente, presente) VALUES (1, 'RA2', 0, 0)"
+    )
+    nuvem.commit()
+
+    descer(local, nuvem)
+
+    linhas = {
+        l[0]: (l[1], l[2])
+        for l in local.execute("SELECT aluno_ra, presente, confirmado_professor FROM chamada WHERE sessao_id = 1")
+    }
+    assert linhas == {"RA1": (0, 1), "RA2": (1, 0)}
     assert _contar(local, "chamada") == 2
 
 

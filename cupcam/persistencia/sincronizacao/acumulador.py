@@ -134,7 +134,9 @@ def ler_em_lote(conn, consultas):
     return saida
 
 
-def enfileirar_upsert(acumulador, tabela, colunas, linhas, chave, atualizar=None, so_se=None):
+def enfileirar_upsert(
+    acumulador, tabela, colunas, linhas, chave, atualizar=None, so_se=None, expressoes=None
+):
     """Enfileira `INSERT ... ON CONFLICT(chave) DO UPDATE`, varias linhas por statement.
 
     Upsert, e nao INSERT OR REPLACE: REPLACE apaga a linha antes de reinserir,
@@ -142,7 +144,9 @@ def enfileirar_upsert(acumulador, tabela, colunas, linhas, chave, atualizar=None
 
     `atualizar`: colunas trocadas no conflito (padrao: todas menos a chave).
     Vazio = DO NOTHING. `so_se`: condicao do DO UPDATE, ex.
-    "conteudos_aula.editado_em IS NULL". Devolve quantas linhas enfileirou.
+    "conteudos_aula.editado_em IS NULL". `expressoes`: {coluna: SQL} que
+    troca o `excluded."coluna"` padrao daquela coluna, ex. COALESCE pra um NULL
+    que chega nao apagar o valor que ja' esta la'. Devolve quantas linhas enfileirou.
     """
     recusar_tabela_so_da_nuvem(tabela)
     if not linhas:
@@ -152,9 +156,11 @@ def enfileirar_upsert(acumulador, tabela, colunas, linhas, chave, atualizar=None
     nomes = ", ".join('"{}"'.format(c) for c in colunas)
     marcadores = "({})".format(", ".join("?" for _ in colunas))
     conflito = ", ".join('"{}"'.format(c) for c in chave)
+    expressoes = expressoes or {}
     if atualizadas:
         acao = "DO UPDATE SET " + ", ".join(
-            '"{0}" = excluded."{0}"'.format(c) for c in atualizadas
+            '"{}" = {}'.format(c, expressoes.get(c, 'excluded."{}"'.format(c)))
+            for c in atualizadas
         )
         if so_se:
             acao += " WHERE " + so_se

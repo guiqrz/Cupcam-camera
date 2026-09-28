@@ -74,6 +74,37 @@ def test_sessao_pendente_sobe_sem_ser_pedida(local, nuvem):
     assert _contar(nuvem, "sessoes", "id = 2") == 1
 
 
+def _envelhecer(conn, sessao_id, iniciada_em="2026-07-01 14:00:00"):
+    """89 dias antes de AGORA: fora da janela de 60 dias da subida sem ids."""
+    conn.execute("UPDATE sessoes SET iniciada_em = ? WHERE id = ?", (iniciada_em, sessao_id))
+    conn.commit()
+
+
+def test_subida_sem_ids_nao_reenvia_sessao_velha_que_ja_esta_na_nuvem(local, nuvem):
+    """Revisao final F3: "todas" reenviava toda sessao da historia a cada
+    ligar da camera, 2 comandos por linha de chamada, numa transacao so'."""
+    _aula_no_notebook(local, nuvem, 1)
+    popular_sessao(local, 2)
+    _envelhecer(local, 1)
+    subir(local, nuvem, [1, 2], agora=AGORA)
+
+    enviadas = subir(local, nuvem, agora=AGORA)
+
+    assert enviadas["sessoes"] == 1  # so' a 2, recente
+    assert enviadas["chamada"] == 1
+
+
+def test_subida_sem_ids_leva_sessao_velha_ausente_na_nuvem(local, nuvem):
+    """Pendente nao tem prazo: aula velha que nunca subiu sobe mesmo assim."""
+    _aula_no_notebook(local, nuvem, 1)
+    _envelhecer(local, 1)
+
+    enviadas = subir(local, nuvem, agora=AGORA)
+
+    assert enviadas["sessoes"] == 1
+    assert _contar(nuvem, "sessoes", "id = 1") == 1
+
+
 def test_conteudo_gerado_depois_da_subida_sobe_sem_ids(local, nuvem):
     """pos_sessao sem Wi-Fi: a sessao ja' estava na nuvem, o conteudo nao.
     A subida do inicio da camera (sem ids) precisa leva-lo antes da descida."""
@@ -104,6 +135,20 @@ def test_sessao_existente_atualiza_o_fim_mas_nao_o_aula_id(local, nuvem):
     aula_id, fim = nuvem.execute("SELECT aula_id, encerrada_em FROM sessoes WHERE id = 1").fetchone()
     assert aula_id is None
     assert fim == "2026-09-28 15:00:00"
+
+
+def test_subida_nunca_reabre_sessao_encerrada_na_nuvem(local, nuvem):
+    """Revisao final F1: a API do notebook encerra sessao orfa DIRETO no Turso
+    (reconciliar_sessoes_abertas), e main/pos_sessao podem correr. Um NULL
+    local em encerrada_em nao pode reabrir ('AO VIVO' eterno no site)."""
+    _aula_no_notebook(local, nuvem)
+    subir(local, nuvem, [1], agora=AGORA)
+    nuvem.execute("UPDATE sessoes SET encerrada_em = '2026-09-28 15:00:00' WHERE id = 1")
+    nuvem.commit()
+
+    subir(local, nuvem, [1], agora=AGORA)  # local ainda com encerrada_em NULL
+
+    assert nuvem.execute("SELECT encerrada_em FROM sessoes WHERE id = 1").fetchone()[0] == "2026-09-28 15:00:00"
 
 
 def test_confirmacao_do_professor_vence_a_camera(local, nuvem):

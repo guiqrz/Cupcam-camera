@@ -6,11 +6,16 @@ cadastrada. Aqui nao ha' DELETE generico: so' upsert das sessoes, e os tres
 DELETE com regra explicita (limpeza por prazo) + o refazer do engajamento.
 
 Regras por tabela: spec 2026-09-27-sync-sem-apagar-a-nuvem, secao 6.2.
+
+Supoe UM notebook por banco na nuvem: sessoes e as filhas por id sobem por
+upsert de id, e dois notebooks gravando sessoes com o mesmo id se
+sobrescreveriam.
 """
 
 import datetime
 import logging
 
+from cupcam.config import TRANSCRICAO_DIAS_RETENCAO
 from cupcam.persistencia.sincronizacao.acumulador import (
     Acumulador,
     enfileirar_upsert,
@@ -26,6 +31,15 @@ logger = logging.getLogger(__name__)
 # subir de novo devolveria o id apagado. `chamada_aberta_em` e' do site (F6).
 _COLUNAS_DA_CAMERA_EM_SESSAO = ("encerrada_em",)
 
+# A subida NUNCA reabre sessao: NULL local nao apaga o fim que a nuvem ja' tem.
+# A API do notebook encerra sessao orfa direto no Turso
+# (reconciliar_sessoes_abertas, web/camera_control.py), e main e pos_sessao
+# podem correr entre si. Sem o COALESCE, um NULL do notebook devolvia a
+# sessao pra "AO VIVO" no site (revisao final, F1).
+_ENCERRADA_EM_NUNCA_REABRE = {
+    "encerrada_em": 'COALESCE(excluded."encerrada_em", sessoes."encerrada_em")'
+}
+
 # Filhas de sessao so' da camera, por upsert de id. `transcricoes` muda de
 # estado com o MESMO id ('transcrevendo' -> 'pronta'), dai' upsert com todas as
 # colunas. `lousas` e' excecao (ver _ATUALIZAR_NO_CONFLITO_DAS_FILHAS): o site
@@ -40,18 +54,28 @@ _FILHAS_POR_ID = ("insights", "lousas", "sessao_modos", "transcricoes")
 _ATUALIZAR_NO_CONFLITO_DAS_FILHAS = {"lousas": ()}
 
 # Formato de `expira_em`, gravado por datetime('now','localtime','+N days').
+# `sessoes.iniciada_em` usa o mesmo (datetime('now','localtime')).
 _FORMATO_EXPIRA_EM = "%Y-%m-%d %H:%M:%S"
+
+# Janela da subida sem ids (ligar a camera): sessoes ja' na nuvem so' sobem de
+# novo se comecaram nos ultimos N dias. O que se gera DEPOIS da subida de uma
+# aula (conteudo, transcricao, lousa do pos_sessao) so' importa enquanto a aula
+# e' recente — e 60 e' o prazo da transcricao e da lousa, as mais tardias
+# delas: passado isso, elas nem existem mais. Sem teto, cada ligar reenviava a
+# historia inteira, 2 comandos por linha de chamada (revisao final, F3).
+_DIAS_QUE_AINDA_SOBEM = TRANSCRICAO_DIAS_RETENCAO
 
 
 def subir(conn_local, conn_nuvem, sessao_ids=None, agora=None):
     """Sobe sessoes do notebook pra nuvem.
 
-    `sessao_ids=None` sobe TODAS as sessoes locais: e' o que roda ao ligar a
-    camera, antes da descida. Precisa ser todas, e nao so' as ausentes na
-    nuvem: o pos_sessao gera conteudo/transcricao DEPOIS de a sessao ja' ter
-    subido, e se a subida dele falhou, essa sessao nao e' "ausente" — a
-    descida seguinte apagaria o conteudo local. Upsert e' idempotente e as
-    travas do site (confirmacao, editado_em, aula_id) valem igual.
+    `sessao_ids=None` e' o que roda ao ligar a camera, antes da descida: sobe
+    toda sessao local dos ultimos `_DIAS_QUE_AINDA_SOBEM` dias (pelo relogio
+    `agora`) + toda sessao local ausente na nuvem, de qualquer idade. As
+    recentes, e nao so' as ausentes: o pos_sessao gera conteudo/transcricao
+    DEPOIS de a sessao ja' ter subido, e se a subida dele falhou, essa sessao
+    nao e' "ausente". Upsert e' idempotente e as travas do site (confirmacao,
+    editado_em, aula_id, encerrada_em) valem igual.
 
     Com lista: sobe essas + toda sessao local ausente na nuvem.
 
@@ -75,7 +99,7 @@ def subir(conn_local, conn_nuvem, sessao_ids=None, agora=None):
         if not conn_nuvem.in_transaction:
             conn_nuvem.execute("BEGIN")
         referencias = _ler_referencias_da_nuvem(conn_nuvem)
-        sessoes = _sessoes_a_subir(conn_local, referencias, sessao_ids)
+        sessoes = _sessoes_a_subir(conn_local, referencias, sessao_ids, agora)
         acumulador = Acumulador(conn_nuvem)
 
         enviadas = {
@@ -126,8 +150,8 @@ def _ler_referencias_da_nuvem(conn_nuvem):
     }
 
 
-def _sessoes_a_subir(conn_local, referencias, sessao_ids):
-    """Pedidas + pendentes, menos as de turma que nao existe na nuvem.
+def _sessoes_a_subir(conn_local, referencias, sessao_ids, agora):
+    """Pedidas (ou as recentes, sem ids) + pendentes, menos as de turma que nao existe na nuvem.
 
     Turma apagada no site: a sessao nao tem como subir (FK). Pular com log, em
     vez de falhar, e' o que impede UMA sessao orfa de travar todas as outras
@@ -135,10 +159,14 @@ def _sessoes_a_subir(conn_local, referencias, sessao_ids):
     """
     turma_da_sessao = {l[0]: l[1] for l in conn_local.execute("SELECT id, turma_id FROM sessoes")}
     if sessao_ids is None:
-        alvo = set(turma_da_sessao)
+        desde = (agora - datetime.timedelta(days=_DIAS_QUE_AINDA_SOBEM)).strftime(_FORMATO_EXPIRA_EM)
+        alvo = {
+            l[0] for l in conn_local.execute("SELECT id FROM sessoes WHERE iniciada_em >= ?", (desde,))
+        }
     else:
         alvo = {s for s in sessao_ids if s in turma_da_sessao}
-        alvo |= set(turma_da_sessao) - referencias["sessoes"]
+    # Pendentes entram sempre, de qualquer idade.
+    alvo |= set(turma_da_sessao) - referencias["sessoes"]
 
     sobem = []
     for sessao in sorted(alvo):
@@ -180,7 +208,13 @@ def _enfileirar_sessoes(conn_local, acumulador, sessoes, aulas_na_nuvem):
         for linha in linhas
     ]
     return enfileirar_upsert(
-        acumulador, "sessoes", colunas, ajustadas, chave=("id",), atualizar=_COLUNAS_DA_CAMERA_EM_SESSAO
+        acumulador,
+        "sessoes",
+        colunas,
+        ajustadas,
+        chave=("id",),
+        atualizar=_COLUNAS_DA_CAMERA_EM_SESSAO,
+        expressoes=_ENCERRADA_EM_NUNCA_REABRE,
     )
 
 

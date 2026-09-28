@@ -51,12 +51,14 @@ def _ler_local(conn_local, desde_id):
 
 
 def _ler_marca(conn_nuvem):
-    try:
-        linha = conn_nuvem.execute(
-            "SELECT ultimo_id FROM sincronizacao_marcas WHERE tabela = ?", (TABELA,)
-        ).fetchone()
-    except Exception:
-        return 0
+    """Sem try de proposito: a tabela acabou de ser criada (IF NOT EXISTS), entao
+    erro aqui e' rede/servidor, nunca "sem marca". Engolido, ele virava marca
+    zero -> espelho "divergente" -> DELETE da tabela inteira + reenvio. Deixar
+    subir faz a subida desfazer e a proxima tentar de novo (revisao final, F4).
+    """
+    linha = conn_nuvem.execute(
+        "SELECT ultimo_id FROM sincronizacao_marcas WHERE tabela = ?", (TABELA,)
+    ).fetchone()
     return linha[0] if linha else 0
 
 
@@ -74,13 +76,14 @@ def _espelho_confere(conn_local, conn_nuvem, marca):
     Marca zero NAO e' "espelho vazio", e' "nao sei nada": so' segue incremental
     se a nuvem tambem estiver vazia (regressao de 21/08/2026, UNIQUE constraint).
     Contagem divergente = linha antiga apagada no local (privacidade): refaz.
+
+    Erro de leitura NAO e' divergencia: sobe pra quem chamou (ver _ler_marca).
+    Sem a tabela engajamento na nuvem, falhar tambem e' o certo — o schema
+    dela nao foi criado, e refazer nao conserta isso.
     """
-    try:
-        if not marca:
-            return _contar(conn_nuvem) == 0
-        return _contar(conn_local, marca) == _contar(conn_nuvem, marca)
-    except Exception:
-        return False
+    if not marca:
+        return _contar(conn_nuvem) == 0
+    return _contar(conn_local, marca) == _contar(conn_nuvem, marca)
 
 
 def _gravar_marca(acumulador, ultimo_id):

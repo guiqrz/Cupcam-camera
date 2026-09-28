@@ -95,3 +95,33 @@ def test_engajamento_tem_id_e_nenhuma_chave_estrangeira(local):
     colunas = local.execute("PRAGMA table_info(engajamento)").fetchall()
     assert [c[1] for c in colunas if c[5]] == ["id"]
     assert not local.execute("PRAGMA foreign_key_list(engajamento)").fetchall()
+
+
+class _NuvemQueCaiNaLeitura:
+    """Rede que cai no meio: o SELECT indicado levanta, o resto passa."""
+
+    def __init__(self, conn, trecho):
+        self._conn = conn
+        self._trecho = trecho
+
+    def execute(self, sql, parametros=()):
+        if self._trecho in sql:
+            raise ConnectionError("rede caiu")
+        return self._conn.execute(sql, parametros)
+
+
+@pytest.mark.parametrize("trecho", ["SELECT ultimo_id", "SELECT COUNT"])
+def test_rede_caindo_na_leitura_propaga_em_vez_de_refazer_o_espelho(local, nuvem, trecho):
+    """Revisao final F4: engolir o erro virava "espelho divergiu" -> DELETE da
+    tabela inteira + reenvio completo. Erro de rede tem que subir: a subida
+    desfaz e a proxima tenta de novo."""
+    _engajamento(local, "05")
+    _subir(local, nuvem)
+    _engajamento(local, "06")
+    acumulador = Acumulador(nuvem)
+
+    with pytest.raises(ConnectionError):
+        enfileirar_engajamento(local, _NuvemQueCaiNaLeitura(nuvem, trecho), acumulador)
+
+    nuvem.rollback()
+    assert _contar(nuvem) == 1
