@@ -156,3 +156,54 @@ def test_producao_schemeless_nao_desliga_o_guard_1(monkeypatch, capsys):
     saida = capsys.readouterr().out
     assert "RECUSADO" in saida
     assert "host de producao" in saida
+
+
+def test_host_descarta_o_ponto_final_de_fqdn():
+    """Revisao final F7: "HOST." (FQDN com ponto final) e' o MESMO host."""
+    assert validar._host("libsql://cupcam-teste-x.turso.io.") == "cupcam-teste-x.turso.io"
+
+
+def test_ponto_final_nao_disfarca_o_host_de_producao(monkeypatch, capsys):
+    """Host de producao contem "teste" de proposito: se o ponto final
+    enganasse o guard 1, o guard 2 deixaria passar e o script iria pra rede."""
+    monkeypatch.setenv("CUPCAM_TURSO_URL", "libsql://cupcam-prod-teste.turso.io")
+    monkeypatch.setenv("CUPCAM_TURSO_TESTE_URL", "libsql://cupcam-prod-teste.turso.io.")
+    monkeypatch.setenv("CUPCAM_TURSO_TESTE_TOKEN", "token-qualquer")
+
+    assert validar.main() == 2
+    assert "mesmo de producao" in capsys.readouterr().out
+
+
+# --- roteiros novos (revisao final F7), rodados contra SQLite em memoria ---
+# Os mesmos passos que o script roda no Turso de teste, aqui sem rede: prova
+# que o roteiro em si esta' certo antes de alguem aponta-lo pro banco de teste.
+
+
+def _local_e_nuvem():
+    from apoio_sincronizacao import NuvemQueContaViagens, banco_completo, popular_cadastro
+    from cupcam.persistencia.sincronizacao.descida import descer
+
+    interno = banco_completo()
+    popular_cadastro(interno)
+    nuvem = NuvemQueContaViagens(interno)
+    local = banco_completo()
+    descer(local, nuvem)
+    return local, nuvem
+
+
+def test_cenario_do_inicio_da_camera_passa_com_a_sync_atual(capsys):
+    local, nuvem = _local_e_nuvem()
+
+    assert validar._cenario_inicio_da_camera(local, nuvem) is True
+    assert "FALHOU" not in capsys.readouterr().out
+
+
+def test_medicao_de_volume_semeia_pelo_local_e_sobe_tudo(capsys):
+    local, nuvem = _local_e_nuvem()
+
+    tempos = validar._medir_volume(local, nuvem, sessoes=5, alunos=3)
+
+    assert len(tempos) == 3
+    assert nuvem.execute("SELECT COUNT(*) FROM sessoes").fetchone()[0] == 5
+    assert nuvem.execute("SELECT COUNT(*) FROM chamada").fetchone()[0] == 15
+    assert "5 sessoes x 3 chamada" in capsys.readouterr().out

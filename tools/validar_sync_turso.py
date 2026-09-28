@@ -36,6 +36,11 @@ schemeless: uma URL sem "://" nunca e' tratada como se tivesse host, porque
 tratar esse caso como valido foi outro jeito de escapar do guard 1 (um host
 mal-formado que o script assumia igual ao dele mesmo).
 
+Depois dos guards e do roteiro basico, roda tambem (revisao final, F7):
+- o ligar da camera com uma aula que ja' subiu e ganhou conteudo depois;
+- uma medicao de tempo com volume realista (200 sessoes x 30 de chamada,
+  semeadas pelo lado local), imprimindo quanto levam subir(None) e descer.
+
 Precisa de CUPCAM_TURSO_TESTE_URL e CUPCAM_TURSO_TESTE_TOKEN no ambiente.
 APAGA o conteudo do banco de teste no comeco.
 """
@@ -67,7 +72,7 @@ def _host(url):
     esquema, esquema desconhecido, ou host vazio) devolve "". `.hostname` (ao
     contrario de `.netloc`) ja' descarta "usuario@" e ":porta" sozinho — e' o
     que fecha o desvio por userinfo/porta que passava pela comparacao com
-    `.netloc` ou com string exata.
+    `.netloc` ou com string exata. O ponto final de FQDN tambem sai.
     """
     url = (url or "").strip()
     if not url:
@@ -75,7 +80,9 @@ def _host(url):
     partes = urlsplit(url)
     if partes.scheme not in _ESQUEMAS_ACEITOS:
         return ""
-    return (partes.hostname or "").lower()
+    # rstrip("."): "HOST." (FQDN com ponto final) resolve pro MESMO banco, e
+    # sem isto passava pelo guard 1 como host diferente (revisao final, F7).
+    return (partes.hostname or "").lower().rstrip(".")
 
 
 def main():
@@ -188,9 +195,107 @@ def main():
     ok &= _conferir("conteudo editado sobreviveu", nuvem.execute("SELECT resumo FROM conteudos_aula WHERE sessao_id = 1").fetchone()[0] == "do professor")
     ok &= _conferir("chamada nao duplicou", nuvem.execute("SELECT COUNT(*) FROM chamada").fetchone()[0] == 1)
 
+    ok &= _cenario_inicio_da_camera(local, nuvem)
+    _medir_volume(local, nuvem)
+
     print()
     print("TUDO CERTO" if ok else "ALGO FALHOU — nao ligar a camera ainda")
     return 0 if ok else 1
+
+
+def _cenario_inicio_da_camera(local, nuvem, agora=None):
+    """A sequencia do ligar da camera com uma aula que ja' subiu.
+
+    A sessao ja' esta na nuvem, e o pos_sessao gerou o conteudo DEPOIS dessa
+    subida (e a subida dele falhou). subir(None) + descer (o que
+    _preparar_banco_da_aula faz) tem que deixar o conteudo nos DOIS lados: a
+    subida sem ids precisa leva-lo (sessao recente, dentro da janela de 60
+    dias), e a descida nao pode apaga-lo do notebook.
+    """
+    agora = agora or datetime.datetime.now()
+    sessao = 2
+    local.execute(
+        "INSERT INTO sessoes (id, turma_id, aula_id, iniciada_em) VALUES (?, 1, 1, ?)",
+        (sessao, (agora - datetime.timedelta(hours=1)).strftime("%Y-%m-%d %H:%M:%S")),
+    )
+    local.execute(
+        "INSERT INTO chamada (sessao_id, aluno_ra, detectado_automaticamente, presente) VALUES (?, 'RA1', 1, 1)",
+        (sessao,),
+    )
+    local.commit()
+    subir(local, nuvem, [sessao], agora=agora)
+
+    local.execute(
+        "INSERT INTO conteudos_aula (sessao_id, resumo, fonte, gerado_em) VALUES (?, 'depois da subida', 'transcricao', 'x')",
+        (sessao,),
+    )
+    local.commit()
+    subir(local, nuvem, agora=agora)
+    descer(local, nuvem)
+
+    sql = "SELECT resumo FROM conteudos_aula WHERE sessao_id = ?"
+    ok = _conferir(
+        "ligar a camera: conteudo gerado depois da subida chegou na nuvem",
+        (nuvem.execute(sql, (sessao,)).fetchone() or [None])[0] == "depois da subida",
+    )
+    ok &= _conferir(
+        "ligar a camera: conteudo continua no notebook depois da descida",
+        (local.execute(sql, (sessao,)).fetchone() or [None])[0] == "depois da subida",
+    )
+    return ok
+
+
+# Volume realista pra medir o ligar da camera: um semestre de aulas dentro da
+# janela de 60 dias da subida sem ids, com uma turma de 30.
+_SESSOES_DO_VOLUME = 200
+_ALUNOS_DO_VOLUME = 30
+_PRIMEIRA_SESSAO_DO_VOLUME = 1000
+
+
+def _medir_volume(local, nuvem, agora=None, sessoes=_SESSOES_DO_VOLUME, alunos=_ALUNOS_DO_VOLUME):
+    """Semeia pelo lado LOCAL (a camera grava) e cronometra subir(None) e descer.
+
+    Os alunos nascem na nuvem ("o site") e descem, senao a chamada nem subiria.
+    Devolve {etapa: segundos}; so' mede, nao reprova — o numero e' pra decidir
+    se o ligar da camera ficou lento demais.
+    """
+    agora = agora or datetime.datetime.now()
+    ras = ["VOL{:03d}".format(i) for i in range(alunos)]
+    # Um INSERT so': no Turso cada comando e' uma viagem de ~1s.
+    nuvem.execute(
+        "INSERT INTO alunos (ra, nome, turma_id) VALUES {}".format(
+            ", ".join("(?, 'Volume', 1)" for _ in ras)
+        ),
+        tuple(ras),
+    )
+    nuvem.commit()
+    descer(local, nuvem)
+
+    for n in range(sessoes):
+        sessao = _PRIMEIRA_SESSAO_DO_VOLUME + n
+        # Espalhadas nos ultimos ~50 dias: todas dentro da janela de 60.
+        inicio = agora - datetime.timedelta(days=n % 50, hours=1)
+        local.execute(
+            "INSERT INTO sessoes (id, turma_id, aula_id, iniciada_em, encerrada_em) VALUES (?, 1, 1, ?, ?)",
+            (sessao, inicio.strftime("%Y-%m-%d %H:%M:%S"), inicio.strftime("%Y-%m-%d %H:%M:%S")),
+        )
+        local.executemany(
+            "INSERT INTO chamada (sessao_id, aluno_ra, detectado_automaticamente, presente) VALUES (?, ?, 1, 1)",
+            [(sessao, ra) for ra in ras],
+        )
+    local.commit()
+
+    tempos = {}
+    for etapa, rodar in (
+        ("subir(None), 1a vez (tudo ausente na nuvem)", lambda: subir(local, nuvem, agora=agora)),
+        ("subir(None), de novo (o ligar de todo dia)", lambda: subir(local, nuvem, agora=agora)),
+        ("descer", lambda: descer(local, nuvem)),
+    ):
+        inicio = time.perf_counter()
+        rodar()
+        tempos[etapa] = time.perf_counter() - inicio
+        print("  {} sessoes x {} chamada - {}: {:.2f}s".format(sessoes, alunos, etapa, tempos[etapa]))
+    return tempos
 
 
 if __name__ == "__main__":
