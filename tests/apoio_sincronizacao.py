@@ -59,13 +59,31 @@ class NuvemQueContaViagens:
     as viagens. `comandos` guarda todo SQL recebido, pra teste que precisa
     provar o que NAO foi mandado. Usa encode/decode da propria biblioteca: um
     codificador escrito a mao aqui testaria a si mesmo, nao o protocolo.
+
+    `como_hrana=True` (fix round 1, achado da revisao): o modo padrao usa o
+    sqlite3 comum, que abre transacao implicita sozinho e mascarava a falta
+    de um BEGIN explicito em `subida.subir`. O Hrana de verdade e' autocommit
+    puro (cada passo do batch comita sozinho, SEM transacao) e um passo que
+    falha NAO aborta os seguintes — so' fica marcado em `step_errors`. Este
+    modo reproduz as duas coisas pra provar que o BEGIN e' de fato necessario.
     """
 
-    def __init__(self, conn):
+    def __init__(self, conn, como_hrana=False):
         self.viagens = 0
         self.comandos = []
         self._interno = conn
         self._session = self
+        self._como_hrana = como_hrana
+        if como_hrana:
+            # Sem isolation_level=None o proprio driver Python abriria uma
+            # transacao implicita no primeiro DML, e o BEGIN que estamos
+            # testando ficaria redundante — o bug nao apareceria.
+            conn.isolation_level = None
+
+    @property
+    def in_transaction(self):
+        """Delegado pro sqlite3 interno, nos dois modos (fix round 1)."""
+        return self._interno.in_transaction
 
     def execute_pipeline(self, requisicoes):
         from turso_serverless.protocol import decode_value, encode_value
@@ -74,17 +92,30 @@ class NuvemQueContaViagens:
         saida = []
         for requisicao in requisicoes:
             resultados = []
+            erros = []
             for passo in requisicao["batch"]["steps"]:
                 comando = passo["stmt"]
                 self.comandos.append(comando["sql"])
                 argumentos = [decode_value(a) for a in comando.get("args", [])]
-                cursor = self._interno.execute(comando["sql"], argumentos)
+                try:
+                    cursor = self._interno.execute(comando["sql"], argumentos)
+                except Exception as erro:
+                    if not self._como_hrana:
+                        raise
+                    # Hrana de verdade: o passo que falha fica marcado em
+                    # step_errors, e o batch CONTINUA pros passos seguintes
+                    # (sem transacao explicita, os anteriores ja' comitaram
+                    # sozinhos — e' exatamente o que expoe o bug).
+                    resultados.append({"cols": [], "rows": []})
+                    erros.append(str(erro))
+                    continue
                 if comando.get("want_rows"):
                     colunas = [{"name": d[0]} for d in (cursor.description or [])]
                     linhas = [[encode_value(v) for v in tuple(l)] for l in cursor.fetchall()]
                 else:
                     colunas, linhas = [], []
                 resultados.append({"cols": colunas, "rows": linhas})
+                erros.append(None)
             saida.append(
                 {
                     "type": "ok",
@@ -92,7 +123,7 @@ class NuvemQueContaViagens:
                         "type": "batch",
                         "result": {
                             "step_results": resultados,
-                            "step_errors": [None] * len(resultados),
+                            "step_errors": erros,
                         },
                     },
                 }

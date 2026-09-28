@@ -27,8 +27,17 @@ logger = logging.getLogger(__name__)
 _COLUNAS_DA_CAMERA_EM_SESSAO = ("encerrada_em",)
 
 # Filhas de sessao so' da camera, por upsert de id. `transcricoes` muda de
-# estado com o MESMO id ('transcrevendo' -> 'pronta'), dai' upsert e nao insert.
+# estado com o MESMO id ('transcrevendo' -> 'pronta'), dai' upsert com todas as
+# colunas. `lousas` e' excecao (ver _ATUALIZAR_NO_CONFLITO_DAS_FILHAS): o site
+# escreve texto/estado/erro na MESMA linha depois do OCR (ia/lousa.py), e a
+# imagem e' imutavel — upsert completo reverteria a leitura do site a cada
+# subida (fix round 1, achado da revisao).
 _FILHAS_POR_ID = ("insights", "lousas", "sessao_modos", "transcricoes")
+
+# Excecoes ao upsert completo de `_FILHAS_POR_ID`, por tabela. Ausente = todas
+# as colunas trocam no conflito (padrao de enfileirar_upsert). `lousas`: () =
+# DO NOTHING, so' insere se a linha e' nova.
+_ATUALIZAR_NO_CONFLITO_DAS_FILHAS = {"lousas": ()}
 
 # Formato de `expira_em`, gravado por datetime('now','localtime','+N days').
 _FORMATO_EXPIRA_EM = "%Y-%m-%d %H:%M:%S"
@@ -55,6 +64,16 @@ def subir(conn_local, conn_nuvem, sessao_ids=None, agora=None):
     """
     agora = agora or datetime.datetime.now()
     try:
+        # O Hrana manda cada passo do batch em AUTOCOMMIT: sem transacao
+        # explicita, um erro no meio deixa os passos anteriores gravados na
+        # nuvem, e commit()/rollback() da Connection viram no-op (so' agem se
+        # `in_transaction` for verdadeiro). Abrir aqui faz leituras E escritas
+        # da subida inteira andarem dentro da MESMA transacao, pra
+        # commit/rollback do bloco except abaixo serem reais (fix round 1,
+        # achado da revisao — reproduzido em teste com NuvemQueContaViagens
+        # em modo autocommit puro).
+        if not conn_nuvem.in_transaction:
+            conn_nuvem.execute("BEGIN")
         referencias = _ler_referencias_da_nuvem(conn_nuvem)
         sessoes = _sessoes_a_subir(conn_local, referencias, sessao_ids)
         acumulador = Acumulador(conn_nuvem)
@@ -66,7 +85,14 @@ def subir(conn_local, conn_nuvem, sessao_ids=None, agora=None):
         }
         for tabela in _FILHAS_POR_ID:
             colunas, linhas = _ler(conn_local, tabela, "sessao_id", sessoes)
-            enviadas[tabela] = enfileirar_upsert(acumulador, tabela, colunas, linhas, chave=("id",))
+            enviadas[tabela] = enfileirar_upsert(
+                acumulador,
+                tabela,
+                colunas,
+                linhas,
+                chave=("id",),
+                atualizar=_ATUALIZAR_NO_CONFLITO_DAS_FILHAS.get(tabela),
+            )
         enviadas["transcricao_trechos"] = _enfileirar_trechos(conn_local, acumulador, sessoes)
         enviadas["engajamento"] = enfileirar_engajamento(conn_local, conn_nuvem, acumulador)
         _enfileirar_limpeza_por_prazo(acumulador, agora)

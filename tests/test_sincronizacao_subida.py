@@ -250,6 +250,25 @@ def test_limpeza_usa_o_relogio_do_notebook(local, nuvem):
     assert _contar(nuvem, "lousas") == 0
 
 
+def test_lousas_nao_volta_pra_lendo_quando_o_site_ja_leu(local, nuvem):
+    """Fix round 1: ia/lousa.py (o site) grava texto/estado na MESMA linha
+    depois do OCR. Upsert completo devolvia a linha pra 'lendo' a cada subida
+    (agora todas as sessoes, sempre) e o Gemini lia o quadro de novo."""
+    _aula_no_notebook(local, nuvem)
+    local.execute(
+        "INSERT INTO lousas (sessao_id, imagem, capturada_em, expira_em) VALUES (1, X'00', 'x', '2026-11-27 14:00:00')"
+    )
+    local.commit()
+    subir(local, nuvem, [1], agora=AGORA)
+    nuvem.execute("UPDATE lousas SET estado = 'pronta', texto = 'fotossintese' WHERE sessao_id = 1")
+    nuvem.commit()
+
+    subir(local, nuvem, agora=AGORA)  # local ainda 'lendo': e' o que a camera sempre sobe agora
+
+    estado, texto = nuvem.execute("SELECT estado, texto FROM lousas WHERE sessao_id = 1").fetchone()
+    assert (estado, texto) == ("pronta", "fotossintese")
+
+
 def test_subida_so_apaga_o_que_a_regra_permite(local):
     """Trava contra a volta do bug: todo DELETE enviado tem que ser um dos permitidos."""
     interno = banco_completo()
@@ -296,6 +315,34 @@ def test_falha_no_meio_nao_deixa_a_nuvem_pela_metade(local, nuvem, monkeypatch):
         subir(local, nuvem, [1], agora=AGORA)
 
     assert _contar(nuvem, "sessoes") == 0
+
+
+def test_falha_no_meio_do_batch_hrana_desfaz_os_passos_anteriores(local, monkeypatch):
+    """Fix round 1: prova o BEGIN explicito. O Hrana de verdade manda cada
+    passo do batch em AUTOCOMMIT, e um passo que falha NAO aborta os que vem
+    depois — so' fica marcado em step_errors. Sem transacao explicita, os
+    passos que rodaram ANTES do que falhou (sessao, chamada, engajamento...)
+    ja' teriam comitado, e o rollback() do bloco except vira no-op. O sqlite3
+    comum do resto da suite abre transacao implicita sozinho e mascarava
+    esse bug — por isso aqui o teste usa `como_hrana=True`."""
+    interno = banco_completo()
+    popular_cadastro(interno)
+    nuvem = NuvemQueContaViagens(interno, como_hrana=True)
+    _aula_no_notebook(local, nuvem)
+
+    def explodir(acumulador, agora):
+        # Substitui a limpeza por prazo por um passo invalido DENTRO do MESMO
+        # batch dos passos anteriores: todos so' viajam juntos no
+        # acumulador.enviar() no fim de subir().
+        acumulador.adicionar("INSERT INTO tabela_que_nao_existe VALUES (1)")
+
+    monkeypatch.setattr(subida, "_enfileirar_limpeza_por_prazo", explodir)
+
+    with pytest.raises(ErroDeSincronizacao):
+        subir(local, nuvem, [1], agora=AGORA)
+
+    assert _contar(nuvem, "sessoes") == 0
+    assert _contar(nuvem, "engajamento") == 0
 
 
 def test_contas_do_login_ficam_intocadas(local, nuvem):
