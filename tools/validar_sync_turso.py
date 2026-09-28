@@ -4,17 +4,31 @@
 
 A suite roda contra SQLite em memoria. Ela ja' mentiu duas vezes sobre o Turso
 (PRAGMA proibido, UNIQUE na primeira execucao real). Este roteiro e' a prova
-que falta, num banco separado — NUNCA o de producao. Dois guards independentes
+que falta, num banco separado — NUNCA o de producao. Tres guards independentes
 protegem a producao antes de qualquer DELETE:
 
-1. Compara o HOST (nao a string inteira) da URL de teste com o de
+0. Recusa se a URL de teste tiver "@" (userinfo, tipo "user@host"). Userinfo
+   nao tem uso legitimo aqui e ja' foi usado pra escapar do guard 1: um host
+   tipo "teste@cupcam-prod.turso.io" contem a palavra "teste" (passaria o
+   guard 2) e e' string diferente da URL de producao (passaria uma comparacao
+   ingenua) — mas continua sendo o MESMO banco.
+1. Compara o HOST — de verdade, via `urlsplit(...).hostname`, que descarta
+   userinfo e porta e ja' devolve em minusculas — da URL de teste com o de
    CUPCAM_TURSO_URL. O mesmo banco Turso e' alcancavel como "libsql://HOST",
-   "https://HOST", com ou sem barra final, em qualquer capitalizacao — uma
-   dessas variantes passava incolume pela comparacao de string exata antiga.
+   "https://HOST", com ou sem porta, com ou sem barra final, em qualquer
+   capitalizacao — todas essas variantes tem que cair no mesmo host.
 2. Exige que o host de teste contenha a substring "teste" (o plano pede pra
-   nomear o banco "cupcam-teste"). Guard independente do primeiro: pega o
-   caso de uma URL de teste mal configurada que nem e' de producao, mas
-   tambem nao e' claramente um banco de teste.
+   nomear o banco "cupcam-teste"). Guard independente do 1: pega o caso de
+   uma URL de teste mal configurada que nem e' de producao, mas tambem nao e'
+   claramente um banco de teste.
+
+`_host` so' aceita esquema libsql/https/wss/http; qualquer outra coisa
+(sem esquema, esquema desconhecido, ou host vazio mesmo com esquema valido —
+ex.: "libsql://") devolve "" e cai no guard de host vazio. NAO ha fallback
+schemeless: uma URL sem "://" nunca e' tratada como se tivesse host, porque
+"cupcam-teste.turso.io" sozinho (sem esquema) e' host None pro urlsplit, e
+tratar esse caso como valido foi outro jeito de escapar do guard 1 (um host
+mal-formado que o script assumia igual ao dele mesmo).
 
 Precisa de CUPCAM_TURSO_TESTE_URL e CUPCAM_TURSO_TESTE_TOKEN no ambiente.
 APAGA o conteudo do banco de teste no comeco.
@@ -32,6 +46,8 @@ from cupcam.persistencia.sincronizacao.descida import descer
 from cupcam.persistencia.sincronizacao.subida import subir
 from cupcam.persistencia.sincronizacao.tabelas import ORDEM_PAI_FILHO
 
+_ESQUEMAS_ACEITOS = ("libsql", "https", "wss", "http")
+
 
 def _conferir(descricao, ok):
     print("  {} {}".format("ok  " if ok else "FALHOU", descricao))
@@ -39,19 +55,21 @@ def _conferir(descricao, ok):
 
 
 def _host(url):
-    """Devolve o host em minusculas de uma URL do Turso, ou "" se vazia.
+    """Devolve o host (sem userinfo, sem porta, minusculas) de uma URL do Turso.
 
-    Aceita URL com ou sem esquema (libsql://, https://): com esquema,
-    urlsplit ja' separa o host em netloc; sem esquema, netloc fica vazio e
-    usamos o trecho antes da primeira barra. E' o que deixa "libsql://HOST" e
-    "https://host/" reconhecidos como o MESMO banco na comparacao do guard 1.
+    So' reconhece esquema em _ESQUEMAS_ACEITOS; qualquer outra coisa (sem
+    esquema, esquema desconhecido, ou host vazio) devolve "". `.hostname` (ao
+    contrario de `.netloc`) ja' descarta "usuario@" e ":porta" sozinho — e' o
+    que fecha o desvio por userinfo/porta que passava pela comparacao com
+    `.netloc` ou com string exata.
     """
     url = (url or "").strip()
     if not url:
         return ""
     partes = urlsplit(url)
-    host = partes.netloc if partes.netloc else url.split("/", 1)[0]
-    return host.lower()
+    if partes.scheme not in _ESQUEMAS_ACEITOS:
+        return ""
+    return (partes.hostname or "").lower()
 
 
 def main():
@@ -61,12 +79,18 @@ def main():
         print("Defina CUPCAM_TURSO_TESTE_URL e CUPCAM_TURSO_TESTE_TOKEN.")
         return 2
 
+    # Guard 0: userinfo nao tem uso legitimo aqui — so' serviu pra escapar
+    # dos guards 1 e 2 ao mesmo tempo (ver docstring do modulo).
+    if "@" in url:
+        print("RECUSADO: a URL de teste nao pode conter '@' (userinfo).")
+        return 2
+
     host_teste = _host(url)
     if not host_teste:
         print("RECUSADO: nao foi possivel identificar o host da URL de teste.")
         return 2
 
-    # Guard 1: mesmo host da producao, disfarcado de esquema/barra/capitalizacao.
+    # Guard 1: mesmo host da producao, disfarcado de esquema/porta/barra/capitalizacao.
     url_producao = os.environ.get("CUPCAM_TURSO_URL", "").strip()
     if url_producao and host_teste == _host(url_producao):
         print("RECUSADO: o host de teste e' o mesmo de producao.")
