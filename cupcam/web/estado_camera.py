@@ -78,9 +78,10 @@ def montar_estado(
         # nunca por omissao — gravar sem o professor ver seria gravacao
         # silenciosa de uma sala com menores.
         "audio_ativo": bool(audio_ativo),
-        # A descida do cadastro falhou ao ligar (sem internet): a aula segue
-        # com a copia do notebook, e aluno cadastrado pelo site ha' pouco pode
-        # nao ser reconhecido. O professor precisa saber (spec, decisao D2).
+        # A sincronizacao falhou ao ligar (subida ou descida, qualquer causa:
+        # rede, Turso, schema): a aula segue com a copia do notebook, e aluno
+        # cadastrado pelo site ha' pouco pode nao ser reconhecido. O professor
+        # precisa saber (spec, decisao D2).
         "cadastro_desatualizado": bool(cadastro_desatualizado),
     }
 

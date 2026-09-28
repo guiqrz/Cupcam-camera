@@ -365,14 +365,15 @@ def _configurar_logging():
 
 
 def _preparar_banco_da_aula():
-    """Sobe a aula pendente e desce o cadastro da nuvem. True = cadastro pode estar velho.
+    """Sobe as aulas recentes/pendentes e desce o cadastro da nuvem. True = cadastro pode estar velho.
 
     Nessa ordem, e nao ao contrario: a descida substitui sessoes que a nuvem
     conhece, e subir antes garante que uma aula que ficou sem Wi-Fi ja' esteja
     la' (spec 2026-09-27-sync-sem-apagar-a-nuvem, secao 5).
 
-    Sem internet a aula NAO e' bloqueada (decisao dele, 27/09/2026): segue com
-    a copia do notebook e a tela de Camera avisa.
+    Se a sincronizacao falhar (qualquer causa: rede, Turso, schema), a aula
+    NAO e' bloqueada (decisao dele, 27/09/2026): segue com a copia do notebook
+    e a tela de Camera avisa.
     """
     if subir_sem_falhar() is None:
         # Subida falhou (ou nao ha' nuvem). Descer agora poderia trocar

@@ -811,17 +811,17 @@ A câmera grava a aula **no notebook** (Wi-Fi que cai não perde dado) e o site 
 
 | Quando | O que acontece |
 |---|---|
-| 🎬 Liga a câmera | Sobe aulas que ficaram pendentes e **desce o cadastro** do site (turmas, alunos, rostos, aulas, agenda…) |
+| 🎬 Liga a câmera | Sobe as aulas dos **últimos 60 dias** + qualquer aula que nunca chegou na nuvem, e **desce o cadastro** do site (turmas, alunos, rostos, aulas, agenda…) |
 | 🔴 Durante a aula | Tudo no `cupcam.db` local |
 | ⏹️ Fim da aula / da transcrição | Sobe **só a aula** (sessão, chamada, engajamento, insights, lousas, transcrição, conteúdo) |
 
 - 🚫 A subida **nunca apaga** o que o site gravou. Até 27/09/2026 ela apagava a nuvem e regravava a cópia do notebook.
 - 👩‍🏫 Presença confirmada e conteúdo editado pelo professor **vencem** a câmera.
-- 📴 Sem internet ao ligar, a aula segue com o cadastro salvo e a tela avisa.
+- 📴 Se a sincronização falhar ao ligar, a aula segue com o cadastro salvo e a tela avisa.
 - 🔐 Contas e sessões de login nunca sincronizam.
 - 🧹 Transcrição e lousa vencidas (60 dias) somem da nuvem também.
 
-Subir pendentes na mão: `py -m tools.sincronizar_turso` (ou `--conferir` pra comparar os dois lados).
+Subir na mão (aulas recentes + pendentes): `py -m tools.sincronizar_turso` (ou `--conferir` pra comparar os dois lados).
 
 ## Critérios de aceitação
 

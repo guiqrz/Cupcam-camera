@@ -1,11 +1,13 @@
-"""Sobe pro Turso as aulas que ficaram so' no notebook. Use quando quiser forcar.
+"""Sobe pro Turso as aulas do notebook. Use quando quiser forcar.
 
-    py -m tools.sincronizar_turso            sobe as sessoes pendentes
+    py -m tools.sincronizar_turso            sobe as aulas recentes e as pendentes
     py -m tools.sincronizar_turso --criar    cria o schema na nuvem antes (1a vez)
     py -m tools.sincronizar_turso --conferir so' mostra o que ha' dos dois lados
 
-No dia a dia isto roda sozinho: a camera sobe as pendentes e desce o cadastro
-ao ligar, e sobe a aula ao encerrar e ao terminar a transcricao.
+No dia a dia isto roda sozinho: ao ligar, a camera sobe as aulas dos ultimos
+60 dias + toda aula que nunca chegou na nuvem (qualquer idade) e desce o
+cadastro; sobe a aula ao encerrar e ao terminar a transcricao. Recentes, e nao
+so' pendentes: conteudo e transcricao nascem DEPOIS de a aula ja' ter subido.
 
 ⚠️ Desde 27/09/2026 NAO existe mais "subir o banco inteiro": ele apagava na
 nuvem tudo o que o site gravou. So' sobe o que a aula produziu.
@@ -91,7 +93,7 @@ def main(argumentos):
         preparar_banco_na_nuvem()
         print("Schema criado.")
 
-    print("Subindo as aulas pendentes para {}...".format(TURSO_URL))
+    print("Subindo as aulas recentes (60 dias) e as pendentes para {}...".format(TURSO_URL))
     enviadas = subir_sem_falhar()
     if enviadas is None:
         print()
