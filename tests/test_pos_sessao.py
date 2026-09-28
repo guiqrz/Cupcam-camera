@@ -618,3 +618,57 @@ def test_nao_registra_quando_a_transcricao_falhou(tmp_path):
     )
 
     assert chamadas == []
+
+
+# --- Falha tambem sobe pra nuvem (28/09/2026) --------------------------------
+#
+# A sessao ja' foi publicada como 'transcrevendo' antes de transcrever. Se o
+# 'falhou' ficasse so' no notebook, o site mostraria "transcrevendo" pra sempre
+# — visto na sessao 65 (aula com o microfone mudo: "nenhuma fala reconhecida").
+
+
+@pytest.fixture
+def subidas(monkeypatch):
+    import cupcam.persistencia.sincronizacao as sincronizacao
+
+    chamadas = []
+
+    def espia(sessao_ids=None):
+        chamadas.append(sessao_ids)
+        return {"sessoes": 1}
+
+    monkeypatch.setattr(sincronizacao, "subir_sem_falhar", espia)
+    return chamadas
+
+
+def _quebrado(caminho):
+    raise ErroDeTranscricao("modelo nao carregou")
+
+
+def _concluir_quebrado(**kwargs):
+    raise RuntimeError("banco travado")
+
+
+@pytest.mark.parametrize(
+    "transcrever, quebrar_concluir",
+    [
+        (lambda c: {"texto": "   ", "modelo": "f", "trechos": []}, False),
+        (_quebrado, False),
+        (lambda c: {"texto": "x", "modelo": "f", "trechos": []}, True),
+    ],
+    ids=["sem-fala", "erro-ao-transcrever", "erro-ao-gravar"],
+)
+def test_falha_sobe_pra_nuvem_pra_tela_nao_ficar_em_transcrevendo(
+    tmp_path, subidas, transcrever, quebrar_concluir
+):
+    wav = tmp_path / "sessao-9.wav"
+    wav.write_bytes(b"audio")
+    espia = _Espia()
+    if quebrar_concluir:
+        espia.concluir = _concluir_quebrado
+
+    assert _processar(wav, espia, transcrever) is None
+
+    assert len(espia.falhou) == 1
+    # 1a subida publica 'transcrevendo'; a ULTIMA precisa levar o 'falhou'.
+    assert subidas == [[9], [9]]
