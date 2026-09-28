@@ -1673,4 +1673,45 @@ def test_migracao_do_nome_e_idempotente(banco_temporario):
 def test_migracao_do_nome_e_a_22a(banco_temporario):
     """Migracao nova vai no FIM: as anteriores ja' rodaram em bancos reais."""
     assert banco._MIGRACOES[21] is banco._migrar_nome_nos_usuarios
-    assert len(banco._MIGRACOES) == 22
+
+
+# --- migracao 23: indice da chamada por (sessao_id, aluno_ra) (28/09/2026) ---
+
+
+def _indices_da_chamada(conn):
+    return {linha["name"]: linha["unique"] for linha in conn.execute("PRAGMA index_list(chamada)")}
+
+
+def test_banco_novo_ja_nasce_com_indice_da_chamada(banco_temporario):
+    with banco.get_connection() as conn:
+        indices = _indices_da_chamada(conn)
+    # NAO unico de proposito (spec 6.4): unico travaria o boot com duplicata.
+    assert indices.get("idx_chamada_sessao_aluno") == 0
+
+
+def test_banco_na_versao_22_ganha_o_indice_da_chamada_mesmo_com_duplicata(banco_temporario):
+    """O caso de producao: banco ja' na 22, e uma duplicata nao pode travar o boot."""
+    with banco.get_connection() as conn:
+        conn.execute("DROP INDEX IF EXISTS idx_chamada_sessao_aluno")
+        banco._marcar_versao_do_schema(conn, banco._CHAVE_SCHEMA_COMPLETO, 22)
+        conn.execute("INSERT INTO turmas (id, nome, sala_id) VALUES (1, '8A', 'sala_32A')")
+        conn.execute("INSERT INTO alunos (ra, nome, turma_id) VALUES ('RA1', 'Ana', 1)")
+        conn.execute("INSERT INTO sessoes (id, turma_id, iniciada_em) VALUES (1, 1, 'x')")
+        for _ in range(2):
+            conn.execute(
+                "INSERT INTO chamada (sessao_id, aluno_ra, detectado_automaticamente, presente)"
+                " VALUES (1, 'RA1', 0, 0)"
+            )
+
+    banco.esquecer_migracao_aplicada()
+    banco.inicializar_banco()
+
+    with banco.get_connection() as conn:
+        assert "idx_chamada_sessao_aluno" in _indices_da_chamada(conn)
+        assert conn.execute("SELECT COUNT(*) FROM chamada").fetchone()[0] == 2
+
+
+def test_migracao_do_indice_da_chamada_e_a_23a(banco_temporario):
+    """Migracao nova vai no FIM: as anteriores ja' rodaram em bancos reais."""
+    assert banco._MIGRACOES[22] is banco._migrar_indice_da_chamada
+    assert len(banco._MIGRACOES) == 23

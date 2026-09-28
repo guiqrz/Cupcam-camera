@@ -100,7 +100,7 @@ def processar_audio_da_sessao(
     pronta, porque e' dela que ele se alimenta.
     """
     from cupcam.ia.registro_aula import registrar_conteudo_da_sessao
-    from cupcam.persistencia.sincronizacao import sincronizar_sem_falhar
+    from cupcam.persistencia.sincronizacao import subir_sem_falhar
     from cupcam.persistencia.banco import (
         concluir_transcricao,
         falhar_transcricao,
@@ -135,7 +135,7 @@ def processar_audio_da_sessao(
 
     # SOBE AGORA, com a linha ainda em 'transcrevendo' (21/08/2026).
     #
-    # Sem esta sincronizacao a aula com audio so' chegava ao site quando TUDO
+    # Sem esta subida a aula com audio so' chegava ao site quando TUDO
     # terminava — carregar o modelo (~670 MB), transcrever, chamar o Gemini pro
     # conteudo. Minutos em que o professor abria o relatorio e nao via a aula
     # que acabara de dar, sem nada explicando a ausencia.
@@ -146,11 +146,9 @@ def processar_audio_da_sessao(
     # processando" e' melhor que uma aula ausente.
     #
     # sem_falhar porque a rede aqui nao pode derrubar a transcricao: se falhar,
-    # a sincronizacao do fim sobe tudo junto, que e' o comportamento de antes.
+    # a subida do fim sobe esta sessao junto, que e' o comportamento de antes.
     try:
-        from cupcam.persistencia.sincronizacao import sincronizar_sem_falhar as _subir
-
-        if _subir() is not None:
+        if subir_sem_falhar([sessao_id]) is not None:
             logger.info(
                 f"[turso] sessao {sessao_id} publicada como 'transcrevendo' — "
                 "a aula ja' aparece no site enquanto o audio e' processado"
@@ -200,17 +198,17 @@ def processar_audio_da_sessao(
             f"[conteudo] falha ao registrar o conteudo da sessao {sessao_id}: {erro!r}"
         )
 
-    # A SEGUNDA sincronizacao desta aula. O main ja' subiu o banco quando a
-    # sessao encerrou, mas naquele momento a transcricao e o conteudo ainda nao
+    # A SEGUNDA subida desta aula. O main ja' subiu a sessao quando ela
+    # encerrou, mas naquele momento a transcricao e o conteudo ainda nao
     # existiam — eles nascem aqui, minutos depois, neste processo separado. Sem
     # esta chamada, toda aula COM audio ficaria no site sem os dois.
     #
     # `sem_falhar` pelo mesmo motivo do main: a transcricao acabou de dar certo
     # e nao pode parecer perdida porque a rede oscilou.
-    enviadas = sincronizar_sem_falhar()
+    enviadas = subir_sem_falhar([sessao_id])
     if enviadas is not None:
         logger.info(
-            f"[turso] banco sincronizado apos transcrever a sessao {sessao_id}: "
+            f"[turso] aula enviada apos transcrever a sessao {sessao_id}: "
             f"{sum(enviadas.values())} linhas"
         )
 

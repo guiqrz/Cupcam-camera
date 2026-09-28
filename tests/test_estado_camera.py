@@ -179,3 +179,19 @@ def test_sem_sessao_o_inicio_e_nulo():
     )
 
     assert estado["iniciada_em"] is None
+
+
+def test_cadastro_desatualizado_e_false_por_padrao():
+    estado = montar_estado(
+        pid=1, turma=None, sessao_id=None, presentes=0, total=0,
+        resultado={}, fps=None, mqtt=False,
+    )
+    assert estado["cadastro_desatualizado"] is False
+
+
+def test_cadastro_desatualizado_quando_a_descida_falhou():
+    estado = montar_estado(
+        pid=1, turma=None, sessao_id=None, presentes=0, total=0,
+        resultado={}, fps=None, mqtt=False, cadastro_desatualizado=True,
+    )
+    assert estado["cadastro_desatualizado"] is True

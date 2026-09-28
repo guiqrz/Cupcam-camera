@@ -805,6 +805,24 @@ O teste de 30/07 foi a ~1 m, em sala quieta: prova que a pilha funciona, **não*
 
 **Por que Parakeet e não Whisper:** o motivo decisivo não é velocidade, é o **silêncio**. O Whisper inventa frases em trechos sem fala; numa aula com prova, exercício e pausa isso encheria o resumo de coisa que ninguém disse. O Parakeet é transducer/CTC — emite vazio. (Não afirmamos que ele é mais preciso em português: os números comparativos que existem são WER em inglês.) O modelo é trocável por `CUPCAM_MODELO_ASR`, justamente pra comparar os dois com o áudio da sala real.
 
+## ☁️ Sincronização com a nuvem (Turso)
+
+A câmera grava a aula **no notebook** (Wi-Fi que cai não perde dado) e o site lê e escreve **no Turso**. Cada tabela anda pro lado do seu dono:
+
+| Quando | O que acontece |
+|---|---|
+| 🎬 Liga a câmera | Sobe as aulas dos **últimos 60 dias** + qualquer aula que nunca chegou na nuvem, e **desce o cadastro** do site (turmas, alunos, rostos, aulas, agenda…) |
+| 🔴 Durante a aula | Tudo no `cupcam.db` local |
+| ⏹️ Fim da aula / da transcrição | Sobe **só a aula** (sessão, chamada, engajamento, insights, lousas, transcrição, conteúdo) |
+
+- 🚫 A subida **nunca apaga** o que o site gravou. Até 27/09/2026 ela apagava a nuvem e regravava a cópia do notebook.
+- 👩‍🏫 Presença confirmada e conteúdo editado pelo professor **vencem** a câmera.
+- 📴 Se a sincronização falhar ao ligar, a aula segue com o cadastro salvo e a tela avisa.
+- 🔐 Contas e sessões de login nunca sincronizam.
+- 🧹 Transcrição e lousa vencidas (60 dias) somem da nuvem também.
+
+Subir na mão (aulas recentes + pendentes): `py -m tools.sincronizar_turso` (ou `--conferir` pra comparar os dois lados).
+
 ## Critérios de aceitação
 
 Checklist verificado em 03/07/2026 e revisado em 06/07/2026, com base no escopo descrito neste README e nas regras de privacidade do projeto.

@@ -21,7 +21,6 @@ from cupcam.audio.pos_sessao import apagar_wavs_orfaos
 from cupcam.capture.camera import Camera
 from cupcam.capture.quadro import codificar_jpeg
 from cupcam.comunicacao.mqtt import CupcamMQTT
-from cupcam.gestao.entrada import processar_entrada
 from cupcam.persistencia.banco import (
     apagar_lousas_expiradas,
     apagar_transcricoes_expiradas,
@@ -29,6 +28,7 @@ from cupcam.persistencia.banco import (
     buscar_turma_por_id,
     encerrar_sessao,
     forcar_banco_local,
+    ha_nuvem,
     inicializar_banco,
     iniciar_sessao,
     ler_inicio_da_sessao,
@@ -37,7 +37,7 @@ from cupcam.persistencia.banco import (
     registrar_lousa,
     registrar_modo,
 )
-from cupcam.persistencia.sincronizacao import sincronizar_sem_falhar
+from cupcam.persistencia.sincronizacao import descer_sem_falhar, subir_sem_falhar
 from cupcam.reconhecimento.reconhecedor import Reconhecedor
 from cupcam.vision.detector import Detector
 from cupcam.vision.landmarks import ExtractorLandmarks
@@ -52,7 +52,6 @@ from cupcam.config import (
     COMANDO_AUDIO_PATH,
     ESTADO_CAMERA_PATH,
     FPS_ALVO,
-    INTERVALO_VERIFICACAO_ENTRADA_SEGUNDOS,
     LOG_PATH,
     MODO_CALIBRACAO,
     MOSTRAR_DEBUG,
@@ -365,6 +364,25 @@ def _configurar_logging():
     return logger
 
 
+def _preparar_banco_da_aula():
+    """Sobe as aulas recentes/pendentes e desce o cadastro da nuvem. True = cadastro pode estar velho.
+
+    Nessa ordem, e nao ao contrario: a descida substitui sessoes que a nuvem
+    conhece, e subir antes garante que uma aula que ficou sem Wi-Fi ja' esteja
+    la' (spec 2026-09-27-sync-sem-apagar-a-nuvem, secao 5).
+
+    Se a sincronizacao falhar (qualquer causa: rede, Turso, schema), a aula
+    NAO e' bloqueada (decisao dele, 27/09/2026): segue com a copia do notebook
+    e a tela de Camera avisa.
+    """
+    if subir_sem_falhar() is None:
+        # Subida falhou (ou nao ha' nuvem). Descer agora poderia trocar
+        # conteudo local ainda nao enviado pela versao velha da nuvem — entao
+        # nao desce. Com nuvem configurada, isso e' cadastro desatualizado.
+        return ha_nuvem()
+    return descer_sem_falhar() is False
+
+
 def main():
     logger = _configurar_logging()
 
@@ -379,7 +397,7 @@ def main():
     # Durante a aula seria pior: escrita por rede a cada frame perde dado quando
     # o Wi-Fi oscila, que e' o motivo de a captura ser local desde o inicio.
     #
-    # Nao apaga CUPCAM_TURSO_URL: sincronizar_sem_falhar, no fim da sessao,
+    # Nao apaga CUPCAM_TURSO_URL: subir_sem_falhar, no fim da sessao,
     # continua achando o destino pela mesma variavel (ver ha_nuvem no banco.py).
     forcar_banco_local()
 
@@ -424,6 +442,9 @@ def main():
     audio_em_vigor = (
         AUDIO_ATIVO or _audio_inicial() or ler_comando_audio(COMANDO_AUDIO_PATH)
     )
+    # Fora do try pelo mesmo motivo de gravador_audio: o ciclo do estado ao
+    # vivo le esta variavel.
+    cadastro_desatualizado = False
 
     try:
         camera = Camera()
@@ -443,6 +464,9 @@ def main():
             logger.warning("MQTT indisponivel — sistema continua sem tempo real (SQLite segue normalmente).")
 
         inicializar_banco()
+        # Antes de ler QUALQUER cadastro (aula em curso, roster do
+        # reconhecedor): e' aqui que o aluno cadastrado pelo site chega.
+        cadastro_desatualizado = _preparar_banco_da_aula()
         # Selecao: por padrao automatica pela AULA em curso (sala+dia+horario);
         # se a API disparou com turma escolhida a mao (CUPCAM_TURMA_ID), essa
         # vence e a sessao fica sem aula (aula_id None). A turma escolhida que
@@ -466,7 +490,6 @@ def main():
         reconhecedor = None
         ras_presentes = set()
         ultimo_reconhecimento = time.monotonic()
-        ultima_verificacao_entrada = time.monotonic()
         # Modo de operacao (ver cupcam/modos.py). Comeca no escolhido a mao pela
         # tela de Camera, ou em Aula; dali em diante o professor troca ao vivo e
         # o main le o pedido no ritmo do agregador, nunca por frame.
@@ -684,12 +707,9 @@ def main():
                         },
                     )
 
-                # Fase 7: fila de cadastro/gestao automatico (entrada/) — checada num
-                # ritmo bem mais espacado que reconhecimento/engajamento, ja que
-                # cadastro nao e' uma operacao com pressa de segundos.
-                if time.monotonic() - ultima_verificacao_entrada >= INTERVALO_VERIFICACAO_ENTRADA_SEGUNDOS:
-                    ultima_verificacao_entrada = time.monotonic()
-                    processar_entrada()
+                # A pasta entrada/ (Fase 7) nao roda mais aqui desde 27/09/2026:
+                # ela gravava cadastro so' no notebook, e a descida apagaria na
+                # aula seguinte. Cadastro e' pelo site.
 
                 # A checagem de modo aqui e' redundante na pratica (sem pose
                 # ninguem alimenta o agregador, entao ele nao fecha janela), mas
@@ -818,6 +838,7 @@ def main():
                                 modo=modo_atual,
                                 audio_ativo=gravador_audio is not None,
                                 iniciada_em=sessao_iniciada_em,
+                                cadastro_desatualizado=cadastro_desatualizado,
                             ),
                         )
                     except Exception as erro:
@@ -903,20 +924,20 @@ def main():
                     "sessao",
                     {"evento": "fim", "sessao_id": sessao_id, "timestamp": _agora_iso()},
                 )
-            # Sobe o banco pro Turso, pra o professor ver esta aula no site sem
-            # o notebook ligado. Vai DEPOIS dos insights de proposito: eles sao
+            # Sobe esta aula pro Turso, pra o professor ver ela no site sem o
+            # notebook ligado. Vai DEPOIS dos insights de proposito: eles sao
             # parte do que ele abre pra ver.
             #
             # Quando a aula teve audio, a transcricao e o conteudo ainda estao
-            # sendo processados noutro processo — quem sincroniza aquilo e' o
+            # sendo processados noutro processo — quem sobe aquilo e' o
             # pos_sessao, quando termina.
             #
             # `sem_falhar` porque Wi-Fi caindo agora nao pode impedir a camera de
-            # encerrar limpo; a proxima sincronizacao sobe tudo o que ficou.
-            enviadas = sincronizar_sem_falhar()
+            # encerrar limpo; a proxima subida leva esta sessao como pendente.
+            enviadas = subir_sem_falhar([sessao_id])
             if enviadas is not None:
                 logger.info(
-                    f"[turso] banco sincronizado ao encerrar a sessao {sessao_id}: "
+                    f"[turso] aula enviada ao encerrar a sessao {sessao_id}: "
                     f"{sum(enviadas.values())} linhas"
                 )
         if camera is not None:

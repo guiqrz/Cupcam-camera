@@ -19,7 +19,7 @@ Sem validacao de email nesta fatia -- fora de escopo (spec de 22/09).
 - Rate limit por IP E por conta, com a tentativa reservada ANTES do bcrypt.
 
 ⚠️ Estas 4 tabelas sao escritas pela API na NUVEM e nunca sincronizam com o
-banco do notebook -- ver TABELAS_SO_DA_NUVEM em persistencia/sincronizacao.py.
+banco do notebook -- ver TABELAS_SO_DA_NUVEM em persistencia/sincronizacao/tabelas.py.
 """
 
 import hashlib

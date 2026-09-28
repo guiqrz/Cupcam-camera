@@ -28,6 +28,7 @@ def montar_estado(
     modo=modos.PADRAO,
     audio_ativo=False,
     iniciada_em=None,
+    cadastro_desatualizado=False,
 ):
     """Dict do estado ao vivo. Campos anonimos exceto a chamada N/M (presenca).
 
@@ -77,6 +78,11 @@ def montar_estado(
         # nunca por omissao — gravar sem o professor ver seria gravacao
         # silenciosa de uma sala com menores.
         "audio_ativo": bool(audio_ativo),
+        # A sincronizacao falhou ao ligar (subida ou descida, qualquer causa:
+        # rede, Turso, schema): a aula segue com a copia do notebook, e aluno
+        # cadastrado pelo site ha' pouco pode nao ser reconhecido. O professor
+        # precisa saber (spec, decisao D2).
+        "cadastro_desatualizado": bool(cadastro_desatualizado),
     }
 
 

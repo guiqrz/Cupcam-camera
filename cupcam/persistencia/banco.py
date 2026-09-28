@@ -1611,6 +1611,25 @@ def _migrar_nome_nos_usuarios(conn):
         conn.execute("ALTER TABLE usuarios ADD COLUMN nome TEXT NOT NULL DEFAULT ''")
 
 
+def _migrar_indice_da_chamada(conn):
+    """Indice em chamada (sessao_id, aluno_ra) (28/09/2026). Idempotente.
+
+    POR QUE: a sincronizacao casa chamada pela chave natural, nunca pelo id —
+    a subida manda um UPDATE e um INSERT ... WHERE NOT EXISTS por linha, e a
+    descida apaga a linha local pela mesma chave. Sem indice, cada um desses
+    comandos varre a tabela inteira, dentro de uma transacao de escrita no
+    Turso (revisao final da sync, F3).
+
+    NAO unico, de proposito (spec da sync, 6.4): um UNIQUE falharia o boot em
+    qualquer banco que ja' tenha uma duplicata, e a sync nao depende da
+    unicidade — so' da busca rapida. CREATE INDEX IF NOT EXISTS e' permitido
+    no Turso (o proibido e' escrever PRAGMA).
+    """
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_chamada_sessao_aluno ON chamada (sessao_id, aluno_ra)"
+    )
+
+
 # AS MIGRACOES, NA ORDEM EM QUE RODAM.
 #
 # E' uma lista, e nao uma sequencia de chamadas soltas, por um motivo pratico: o
@@ -1657,6 +1676,7 @@ _MIGRACOES = (
     # Depois de _migrar_tabelas_login, pelo mesmo motivo da de cima: ela cria
     # `usuarios` sem `nome` em banco que ainda nao tinha a tabela.
     _migrar_nome_nos_usuarios,
+    _migrar_indice_da_chamada,
 )
 
 # A versao do schema que ESTE codigo sabe montar: uma por migracao registrada.
