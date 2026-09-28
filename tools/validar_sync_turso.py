@@ -16,7 +16,13 @@ protegem a producao antes de qualquer DELETE:
    userinfo e porta e ja' devolve em minusculas — da URL de teste com o de
    CUPCAM_TURSO_URL. O mesmo banco Turso e' alcancavel como "libsql://HOST",
    "https://HOST", com ou sem porta, com ou sem barra final, em qualquer
-   capitalizacao — todas essas variantes tem que cair no mesmo host.
+   capitalizacao — todas essas variantes tem que cair no mesmo host. Fail
+   CLOSED: se nao der pra identificar o host de producao (variavel vazia OU
+   fora do formato libsql://...), o script RECUSA em vez de pular a
+   comparacao — nao da' pra provar que teste != producao sem saber qual e' a
+   producao. A versao anterior desligava este guard nesse caso (fail OPEN) e
+   um CUPCAM_TURSO_URL vazio ou schemeless deixava passar um host de teste
+   igual ao de producao sem nenhum aviso.
 2. Exige que o host de teste contenha a substring "teste" (o plano pede pra
    nomear o banco "cupcam-teste"). Guard independente do 1: pega o caso de
    uma URL de teste mal configurada que nem e' de producao, mas tambem nao e'
@@ -91,8 +97,16 @@ def main():
         return 2
 
     # Guard 1: mesmo host da producao, disfarcado de esquema/porta/barra/capitalizacao.
-    url_producao = os.environ.get("CUPCAM_TURSO_URL", "").strip()
-    if url_producao and host_teste == _host(url_producao):
+    # Fail CLOSED: producao vazia ou mal formada NAO desliga o guard, recusa.
+    host_producao = _host(os.environ.get("CUPCAM_TURSO_URL", ""))
+    if not host_producao:
+        print(
+            "RECUSADO: nao consegui identificar o host de producao "
+            "(CUPCAM_TURSO_URL vazia ou fora do formato libsql://...) — sem ele "
+            "nao da' pra garantir que o banco de teste nao e' o de producao."
+        )
+        return 2
+    if host_teste == host_producao:
         print("RECUSADO: o host de teste e' o mesmo de producao.")
         return 2
 

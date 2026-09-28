@@ -2,8 +2,9 @@
 
 Cobre os tres guards que impedem apagar producao (ver docstring do modulo):
 userinfo na URL de teste ("@"), host de teste == host de producao (mesmo por
-baixo de esquema/porta/barra/capitalizacao diferentes) e host de teste sem a
-substring "teste". Nenhum destes cenarios pode alcancar a rede -- por isso
+baixo de esquema/porta/barra/capitalizacao diferentes, e fail CLOSED quando o
+host de producao nao da' pra identificar) e host de teste sem a substring
+"teste". Nenhum destes cenarios pode alcancar a rede -- por isso
 preparar_banco_na_nuvem e' monkeypatchada pra falhar o teste se for chamada,
 e nenhum teste importa turso_serverless.
 """
@@ -48,13 +49,21 @@ def test_mesmo_host_de_producao_recusa_apesar_do_esquema_diferente(monkeypatch, 
 
 
 def test_host_de_teste_sem_a_palavra_teste_recusa(monkeypatch, capsys):
-    """Guard independente do de producao: host de teste precisa se anunciar como tal."""
-    monkeypatch.delenv("CUPCAM_TURSO_URL", raising=False)
+    """Guard independente do de producao: host de teste precisa se anunciar como tal.
+
+    CUPCAM_TURSO_URL precisa estar valida e DIFERENTE do host de teste aqui —
+    do contrario (fix round 3, fail CLOSED) quem dispara primeiro e' o guard
+    de producao ausente/invalida, e este teste deixaria de exercitar o guard
+    2, que e' o que ele quer provar.
+    """
+    monkeypatch.setenv("CUPCAM_TURSO_URL", "libsql://cupcam-prod.turso.io")
     monkeypatch.setenv("CUPCAM_TURSO_TESTE_URL", "libsql://cupcamdb.turso.io")
     monkeypatch.setenv("CUPCAM_TURSO_TESTE_TOKEN", "token-qualquer")
 
     assert validar.main() == 2
-    assert "RECUSADO" in capsys.readouterr().out
+    saida = capsys.readouterr().out
+    assert "RECUSADO" in saida
+    assert "'teste' no nome" in saida
 
 
 def test_userinfo_na_url_de_teste_recusa(monkeypatch, capsys):
@@ -107,3 +116,43 @@ def test_url_sem_esquema_recusa_por_host_vazio(monkeypatch, capsys):
 def test_host_extrai_host_minusculo_sem_userinfo_nem_porta():
     """Checagem positiva de _host, direto, sem passar por main() nem rede."""
     assert validar._host("libsql://cupcam-teste-X.turso.io") == "cupcam-teste-x.turso.io"
+
+
+def test_producao_ausente_recusa_por_fail_closed(monkeypatch, capsys):
+    """Guard 1 fail CLOSED: sem host de producao valido, o script recusa de vez.
+
+    URL de teste aqui e' impecavel (esquema valido, contem "teste", sem "@")
+    de proposito -- se o guard de producao fosse fail-OPEN (versao do fix
+    round 2), este cenario passaria direto pros guards seguintes e chegaria
+    em preparar_banco_na_nuvem. Nao da' pra provar teste != producao sem
+    saber qual e' a producao.
+    """
+    monkeypatch.delenv("CUPCAM_TURSO_URL", raising=False)
+    monkeypatch.setenv("CUPCAM_TURSO_TESTE_URL", "libsql://cupcam-teste-x.turso.io")
+    monkeypatch.setenv("CUPCAM_TURSO_TESTE_TOKEN", "token-qualquer")
+
+    assert validar.main() == 2
+    saida = capsys.readouterr().out
+    assert "RECUSADO" in saida
+    assert "host de producao" in saida
+
+
+def test_producao_schemeless_nao_desliga_o_guard_1(monkeypatch, capsys):
+    """O bypass reproduzido no fix round 3.
+
+    CUPCAM_TURSO_URL sem esquema -> `_host(producao)` devolve "". No codigo do
+    fix round 2, a condicao era `if url_producao and host_teste == _host(...)`,
+    e como a STRING url_producao nao era vazia mas `_host(url_producao)` sim,
+    a comparacao `host_teste == ""` dava falso e o guard 1 NUNCA disparava —
+    mesmo com o host de teste identico ao de producao. Pra piorar, o host
+    escolhido contem "teste" (guard 2 tambem deixava passar). O script ia
+    direto pra preparar_banco_na_nuvem.
+    """
+    monkeypatch.setenv("CUPCAM_TURSO_URL", "cupcam-prod-teste.turso.io")
+    monkeypatch.setenv("CUPCAM_TURSO_TESTE_URL", "libsql://cupcam-prod-teste.turso.io")
+    monkeypatch.setenv("CUPCAM_TURSO_TESTE_TOKEN", "token-qualquer")
+
+    assert validar.main() == 2
+    saida = capsys.readouterr().out
+    assert "RECUSADO" in saida
+    assert "host de producao" in saida
