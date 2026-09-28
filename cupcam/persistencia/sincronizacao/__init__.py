@@ -15,6 +15,7 @@ site gravou. Esse caminho (sincronizar) foi removido de proposito.
 
 import logging
 import sqlite3
+import time
 
 from cupcam.persistencia import banco
 from cupcam.persistencia.sincronizacao.descida import descer
@@ -26,6 +27,18 @@ from cupcam.persistencia.sincronizacao.tabelas import (  # noqa: F401
 )
 
 logger = logging.getLogger(__name__)
+
+# Fim da aula e transcricao sobem a MESMA sessao com segundos de diferenca, e a
+# subida roda numa transacao explicita (BEGIN): o Turso recusa a segunda na
+# hora com SQLITE_BUSY em vez de esperar (visto em 28/09/2026, sessao 64). A
+# outra transacao termina em segundos, entao esperar e repetir resolve.
+_TENTATIVAS_COM_NUVEM_OCUPADA = 3
+_ESPERA_BASE_SEGUNDOS = 3
+
+
+def _nuvem_ocupada(erro):
+    texto = str(erro)
+    return "SQLITE_BUSY" in texto or "database is locked" in texto
 
 
 def _abrir_nuvem():
@@ -85,17 +98,27 @@ def subir_sem_falhar(sessao_ids=None):
             "Defina a variavel e rode a sincronizacao de novo pra recuperar."
         )
         return None
-    conn_local = conn_nuvem = None
-    try:
-        # Somente leitura: subir nunca modifica o banco da camera.
-        conn_local = sqlite3.connect("file:{}?mode=ro".format(banco.DB_PATH), uri=True)
-        conn_nuvem = _abrir_nuvem()
-        return subir(conn_local, conn_nuvem, sessao_ids)
-    except Exception as erro:
-        logger.warning("[turso] subida falhou (a proxima tenta de novo): {}".format(erro))
-        return None
-    finally:
-        _fechar(conn_local, conn_nuvem)
+    for tentativa in range(1, _TENTATIVAS_COM_NUVEM_OCUPADA + 1):
+        conn_local = conn_nuvem = None
+        try:
+            # Somente leitura: subir nunca modifica o banco da camera.
+            conn_local = sqlite3.connect("file:{}?mode=ro".format(banco.DB_PATH), uri=True)
+            conn_nuvem = _abrir_nuvem()
+            return subir(conn_local, conn_nuvem, sessao_ids)
+        except Exception as erro:
+            if _nuvem_ocupada(erro) and tentativa < _TENTATIVAS_COM_NUVEM_OCUPADA:
+                logger.info(
+                    "[turso] nuvem ocupada por outra subida; tentando de novo ({}/{})".format(
+                        tentativa + 1, _TENTATIVAS_COM_NUVEM_OCUPADA
+                    )
+                )
+            else:
+                logger.warning("[turso] subida falhou (a proxima tenta de novo): {}".format(erro))
+                return None
+        finally:
+            _fechar(conn_local, conn_nuvem)
+        time.sleep(_ESPERA_BASE_SEGUNDOS * tentativa)
+    return None
 
 
 def preparar_banco_na_nuvem():

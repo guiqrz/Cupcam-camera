@@ -91,3 +91,68 @@ def test_subir_com_erro_devolve_none(monkeypatch, banco_temporario):
 def test_o_caminho_que_apagava_a_nuvem_nao_existe_mais():
     assert not hasattr(sincronizacao, "sincronizar")
     assert not hasattr(sincronizacao, "sincronizar_sem_falhar")
+
+
+# --- Duas subidas ao mesmo tempo (fim da aula + transcricao) -----------------
+#
+# A subida abre transacao explicita no Turso (BEGIN). O fim da aula e o
+# processo da transcricao sobem a MESMA sessao com segundos de diferenca, e o
+# segundo a chegar leva SQLITE_BUSY na hora — visto em 28/09/2026 na sessao 64.
+# Esperar e tentar de novo resolve: a outra transacao termina em segundos.
+
+_ERRO_OCUPADO = "{'message': 'SQLite error: database is locked', 'code': 'SQLITE_BUSY'}"
+
+
+def _nuvem_configurada(monkeypatch):
+    monkeypatch.setattr(banco, "TURSO_URL", "libsql://banco-falso")
+    monkeypatch.setattr(sincronizacao, "_abrir_nuvem", lambda: sqlite3.connect(":memory:"))
+    esperas = []
+    monkeypatch.setattr(sincronizacao.time, "sleep", esperas.append)
+    return esperas
+
+
+def test_subir_tenta_de_novo_quando_a_nuvem_esta_ocupada(monkeypatch, banco_temporario):
+    esperas = _nuvem_configurada(monkeypatch)
+    chamadas = []
+
+    def subir_ocupado_uma_vez(conn_local, conn_nuvem, sessao_ids):
+        chamadas.append(sessao_ids)
+        if len(chamadas) == 1:
+            raise sincronizacao.ErroDeSincronizacao(_ERRO_OCUPADO)
+        return {"sessoes": 1}
+
+    monkeypatch.setattr(sincronizacao, "subir", subir_ocupado_uma_vez)
+
+    assert sincronizacao.subir_sem_falhar([64]) == {"sessoes": 1}
+    assert chamadas == [[64], [64]]
+    assert len(esperas) == 1
+
+
+def test_subir_desiste_depois_de_3_tentativas_ocupadas(monkeypatch, banco_temporario):
+    esperas = _nuvem_configurada(monkeypatch)
+    chamadas = []
+
+    def sempre_ocupado(conn_local, conn_nuvem, sessao_ids):
+        chamadas.append(sessao_ids)
+        raise sincronizacao.ErroDeSincronizacao(_ERRO_OCUPADO)
+
+    monkeypatch.setattr(sincronizacao, "subir", sempre_ocupado)
+
+    assert sincronizacao.subir_sem_falhar([64]) is None
+    assert len(chamadas) == 3
+    assert len(esperas) == 2
+
+
+def test_subir_nao_repete_erro_que_nao_e_de_ocupado(monkeypatch, banco_temporario):
+    esperas = _nuvem_configurada(monkeypatch)
+    chamadas = []
+
+    def falha_de_verdade(conn_local, conn_nuvem, sessao_ids):
+        chamadas.append(sessao_ids)
+        raise sincronizacao.ErroDeSincronizacao("FOREIGN KEY constraint failed")
+
+    monkeypatch.setattr(sincronizacao, "subir", falha_de_verdade)
+
+    assert sincronizacao.subir_sem_falhar([64]) is None
+    assert len(chamadas) == 1
+    assert esperas == []
