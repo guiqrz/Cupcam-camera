@@ -316,7 +316,7 @@ def test_sincronizar_sem_falhar_devolve_none_quando_nao_ha_nuvem():
 
 def test_sincronizar_sem_falhar_engole_erro_de_rede(monkeypatch):
     """Wi-Fi caindo no fim da aula nao pode derrubar o encerramento da sessao."""
-    import cupcam.persistencia.sincronizacao as modulo
+    import cupcam.persistencia.sincronizacao._legado as modulo
 
     monkeypatch.setattr(modulo, "usando_turso", lambda: True)
 
@@ -339,7 +339,7 @@ def test_falha_no_meio_nao_deixa_a_nuvem_pela_metade(local, nuvem, monkeypatch):
     )
     local.commit()
 
-    import cupcam.persistencia.sincronizacao as modulo
+    import cupcam.persistencia.sincronizacao._legado as modulo
 
     original = modulo._escrever_tabela
 
@@ -388,7 +388,7 @@ def test_sincronizar_sem_falhar_avisa_quando_nao_ha_destino(monkeypatch, caplog)
     """
     import logging
 
-    import cupcam.persistencia.sincronizacao as modulo
+    import cupcam.persistencia.sincronizacao._legado as modulo
 
     monkeypatch.setattr(modulo, "ha_nuvem", lambda: False)
 

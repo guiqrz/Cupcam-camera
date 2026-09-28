@@ -59,6 +59,13 @@ from cupcam.persistencia.banco import (
     ha_nuvem,
     usando_turso,
 )
+from cupcam.persistencia.sincronizacao.acumulador import (
+    LINHAS_POR_LOTE,
+    PASSOS_POR_VIAGEM,
+    Acumulador as _Acumulador,
+    conferir_resultados as _conferir_resultados,
+)
+from cupcam.persistencia.sincronizacao.erros import ErroDeSincronizacao
 
 logger = logging.getLogger(__name__)
 
@@ -118,39 +125,6 @@ TABELAS_SO_DA_NUVEM = frozenset(
     }
 )
 
-# Quantas linhas cabem num MESMO statement (`VALUES (?,?),(?,?),...`).
-#
-# ⚠️ NAO use executemany() do cliente aqui. Ele parece um lote mas nao e': por
-# dentro faz um laco e dispara UM REQUEST HTTP POR LINHA. Medido em 19/08/2026,
-# subir as 4.073 linhas do banco real assim passava de 10 MINUTOS e nao tinha
-# terminado — 4.073 viagens de rede, uma por linha.
-#
-# ⚠️ E agrupar as VIAGENS tambem nao basta, o que so' a medicao de 21/08/2026
-# mostrou: o servidor executa cada statement do batch individualmente. Os 905
-# statements de um ciclo, mesmo numa viagem so', custaram 20,3s. Os MESMOS
-# dados agrupados em statements multi-linha: 200 separados = 4,9s contra 1,5s
-# num unico — 3,3x.
-#
-# Sao dois agrupamentos diferentes e complementares, entao: linhas por
-# statement (esta constante) e statements por viagem (PASSOS_POR_VIAGEM).
-#
-# 200 e' um meio termo deliberado: statement grande demais faz um corpo HTTP
-# enorme (as lousas guardam o frame da aula em BLOB) e um timeout perde o lote
-# inteiro. O limite de variaveis do SQLite (999 por statement em builds
-# antigas, 32.766 nas atuais) tambem pesa: 200 linhas x 10 colunas = 2.000
-# marcadores, confortavel no limite moderno.
-LINHAS_POR_LOTE = 200
-
-# Teto de comandos por viagem de rede. Medido em 21/08/2026: cada ida ao Turso
-# custa ~1,1s independente do tamanho, entao o certo e' mandar o maximo de uma
-# vez — mas nao infinito. `lousas` guarda o frame inteiro da aula em BLOB, e um
-# corpo HTTP gigante estoura timeout, perdendo a viagem toda.
-#
-# 1.000 e' folgado o bastante pra um ciclo comum caber numa viagem so' (~890
-# comandos no banco real de 21/08) e apertado o bastante pra um lote de lousas
-# nao virar um request de dezenas de MB.
-PASSOS_POR_VIAGEM = 1000
-
 # Tabelas que so' GANHAM linhas — nunca editam as que ja' existem. Delas sobe
 # apenas o que passou da ultima marca d'agua; as demais vao inteiras a cada
 # ciclo, como antes.
@@ -197,10 +171,6 @@ CREATE TABLE IF NOT EXISTS sincronizacao_marcas (
     ultimo_id INTEGER NOT NULL
 )
 """
-
-
-class ErroDeSincronizacao(Exception):
-    """Falha ao subir o banco. Quem chama decide se e' fatal (nunca e', na camera)."""
 
 
 def _tabelas_do_banco_local(conn):
@@ -342,87 +312,6 @@ def _limpar_tabelas(acumulador, tabelas):
         _recusar_tabela_so_da_nuvem(tabela)
     for tabela in reversed(tabelas):
         acumulador.adicionar('DELETE FROM "{}"'.format(tabela))
-
-
-class _Acumulador:
-    """Junta os comandos de uma sincronizacao e os manda numa viagem de rede so'.
-
-    POR QUE (medido em 21/08/2026 contra o Turso real): cada ida ao Turso custa
-    ~1,1s, independente do que carrega — `alunos`, com 7 linhas, levou 1,2s, o
-    mesmo que um lote de 200. Com ~63 viagens, o ciclo levava 94,7s. O custo
-    e' por VIAGEM, nao por volume, entao o que adianta e' agrupar.
-
-    O acumulador atravessa a sincronizacao inteira: DELETEs da limpeza, INSERTs
-    de todas as tabelas e a gravacao das marcas entram na mesma fila, na ordem
-    em que foram pedidos — e a ordem importa, porque as chaves estrangeiras
-    exigem PAI antes de FILHO, e a limpeza inteira antes de qualquer insert.
-
-    Contra sqlite3 comum (os testes que injetam conexao) nao ha' o que agrupar:
-    o comando roda direto, que la' e' local e instantaneo.
-    """
-
-    def __init__(self, conn_nuvem):
-        self._conn = conn_nuvem
-        self._sessao = getattr(conn_nuvem, "_session", None)
-        self._passos = []
-
-    @property
-    def agrupa(self):
-        """Da' pra agrupar? Falso contra sqlite3 puro (os testes)."""
-        return self._sessao is not None
-
-    def adicionar(self, sql, argumentos=()):
-        """Enfileira um comando (ou executa direto, se nao da' pra agrupar)."""
-        if not self.agrupa:
-            self._conn.execute(sql, argumentos)
-            return
-
-        from turso_serverless.protocol import build_batch_step
-
-        # Os valores vao como ARGUMENTOS LIGADOS, nunca concatenados no SQL: o
-        # cliente nao expoe funcao de escape, e montar a query com o valor
-        # dentro seria injecao de SQL na certa (basta um nome de turma com
-        # aspas).
-        self._passos.append(
-            build_batch_step(sql, args=list(argumentos), want_rows=False)
-        )
-        # Teto por viagem: `lousas` guarda o frame da aula em BLOB, e um corpo
-        # HTTP gigante estoura timeout — perdendo a viagem INTEIRA, que agora
-        # carrega bem mais que antes. O teto mantem o ganho (o caso comum cabe
-        # numa viagem so') sem apostar tudo num request unico e enorme.
-        if len(self._passos) >= PASSOS_POR_VIAGEM:
-            self.enviar()
-
-    def enviar(self):
-        """Manda tudo o que esta na fila. Idempotente: fila vazia nao viaja."""
-        if not self._passos:
-            return
-
-        passos, self._passos = self._passos, []
-        # "batch" e' o tipo de request do Hrana v3 que carrega varios steps de
-        # uma vez; e' o mesmo que o cliente usa por baixo do execute_stmt, so'
-        # que aqui com a sincronizacao inteira em vez de um statement.
-        resultados = self._sessao.execute_pipeline(
-            [{"type": "batch", "batch": {"steps": passos}}]
-        )
-        _conferir_resultados(resultados)
-
-
-def _conferir_resultados(resultados):
-    """Levanta se algum passo do batch falhou.
-
-    O protocolo devolve o erro DENTRO do resultado em vez de levantar. Sem esta
-    checagem, uma falha de insercao viraria sincronizacao "bem-sucedida" com
-    dado faltando na nuvem — o pior tipo de falha, a silenciosa.
-    """
-    for resultado in resultados:
-        if resultado.get("type") == "error":
-            raise ErroDeSincronizacao(str(resultado.get("error")))
-        resposta = resultado.get("response") or {}
-        resultado_do_batch = resposta.get("result") or {}
-        for passo in resultado_do_batch.get("step_errors") or []:
-            if passo:
-                raise ErroDeSincronizacao(str(passo))
 
 
 def _escrever_tabela(acumulador, tabela, colunas, linhas):
