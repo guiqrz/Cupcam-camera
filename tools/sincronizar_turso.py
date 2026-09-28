@@ -1,13 +1,14 @@
-"""Sobe o banco local pro Turso na mao. Use quando quiser forcar, ou na 1a vez.
+"""Sobe pro Turso as aulas que ficaram so' no notebook. Use quando quiser forcar.
 
-    py -m tools.sincronizar_turso            sobe o banco
+    py -m tools.sincronizar_turso            sobe as sessoes pendentes
     py -m tools.sincronizar_turso --criar    cria o schema na nuvem antes (1a vez)
     py -m tools.sincronizar_turso --conferir so' mostra o que ha' dos dois lados
 
-No dia a dia isto roda sozinho, ao fim de cada aula (cupcam/main.py) e ao fim
-da transcricao (cupcam/audio/pos_sessao.py). Este script existe pra primeira
-carga, pra depurar, e pra quando o notebook ficou offline e voce quer subir
-agora em vez de esperar a proxima aula.
+No dia a dia isto roda sozinho: a camera sobe as pendentes e desce o cadastro
+ao ligar, e sobe a aula ao encerrar e ao terminar a transcricao.
+
+⚠️ Desde 27/09/2026 NAO existe mais "subir o banco inteiro": ele apagava na
+nuvem tudo o que o site gravou. So' sobe o que a aula produziu.
 
 Precisa das duas variaveis no ambiente:
 
@@ -18,12 +19,8 @@ Precisa das duas variaveis no ambiente:
 import sys
 
 from cupcam.persistencia.banco import TURSO_URL, usando_turso
-from cupcam.persistencia.sincronizacao import (
-    ORDEM_DAS_TABELAS,
-    ErroDeSincronizacao,
-    preparar_banco_na_nuvem,
-    sincronizar,
-)
+from cupcam.persistencia.sincronizacao import preparar_banco_na_nuvem, subir_sem_falhar
+from cupcam.persistencia.sincronizacao.tabelas import ORDEM_PAI_FILHO
 
 
 def _exigir_configuracao():
@@ -59,7 +56,7 @@ def _conferir():
         print("  {:<24} {:>8} {:>8}".format("tabela", "local", "nuvem"))
         print("  " + "-" * 42)
         divergentes = 0
-        for tabela in ORDEM_DAS_TABELAS:
+        for tabela in ORDEM_PAI_FILHO:
             try:
                 aqui = local.execute('SELECT COUNT(*) FROM "{}"'.format(tabela)).fetchone()[0]
             except sqlite3.OperationalError:
@@ -94,13 +91,11 @@ def main(argumentos):
         preparar_banco_na_nuvem()
         print("Schema criado.")
 
-    print("Subindo o banco local para {}...".format(TURSO_URL))
-    try:
-        enviadas = sincronizar()
-    except ErroDeSincronizacao as erro:
+    print("Subindo as aulas pendentes para {}...".format(TURSO_URL))
+    enviadas = subir_sem_falhar()
+    if enviadas is None:
         print()
-        print("FALHOU: {}".format(erro))
-        print()
+        print("FALHOU. O motivo esta' no log (cupcam.log) e acima.")
         print("Se a mensagem fala em tabela inexistente, rode antes:")
         print("  py -m tools.sincronizar_turso --criar")
         return 1
@@ -111,7 +106,6 @@ def main(argumentos):
             print("  {:<24} {:>6} linhas".format(tabela, quantidade))
     print()
     print("Pronto: {} linhas no total.".format(sum(enviadas.values())))
-    print("O site ja' pode ler isto com o notebook desligado.")
     return 0
 
 

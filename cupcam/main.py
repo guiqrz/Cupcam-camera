@@ -37,7 +37,7 @@ from cupcam.persistencia.banco import (
     registrar_lousa,
     registrar_modo,
 )
-from cupcam.persistencia.sincronizacao import sincronizar_sem_falhar
+from cupcam.persistencia.sincronizacao import subir_sem_falhar
 from cupcam.reconhecimento.reconhecedor import Reconhecedor
 from cupcam.vision.detector import Detector
 from cupcam.vision.landmarks import ExtractorLandmarks
@@ -379,7 +379,7 @@ def main():
     # Durante a aula seria pior: escrita por rede a cada frame perde dado quando
     # o Wi-Fi oscila, que e' o motivo de a captura ser local desde o inicio.
     #
-    # Nao apaga CUPCAM_TURSO_URL: sincronizar_sem_falhar, no fim da sessao,
+    # Nao apaga CUPCAM_TURSO_URL: subir_sem_falhar, no fim da sessao,
     # continua achando o destino pela mesma variavel (ver ha_nuvem no banco.py).
     forcar_banco_local()
 
@@ -903,20 +903,20 @@ def main():
                     "sessao",
                     {"evento": "fim", "sessao_id": sessao_id, "timestamp": _agora_iso()},
                 )
-            # Sobe o banco pro Turso, pra o professor ver esta aula no site sem
-            # o notebook ligado. Vai DEPOIS dos insights de proposito: eles sao
+            # Sobe esta aula pro Turso, pra o professor ver ela no site sem o
+            # notebook ligado. Vai DEPOIS dos insights de proposito: eles sao
             # parte do que ele abre pra ver.
             #
             # Quando a aula teve audio, a transcricao e o conteudo ainda estao
-            # sendo processados noutro processo — quem sincroniza aquilo e' o
+            # sendo processados noutro processo — quem sobe aquilo e' o
             # pos_sessao, quando termina.
             #
             # `sem_falhar` porque Wi-Fi caindo agora nao pode impedir a camera de
-            # encerrar limpo; a proxima sincronizacao sobe tudo o que ficou.
-            enviadas = sincronizar_sem_falhar()
+            # encerrar limpo; a proxima subida leva esta sessao como pendente.
+            enviadas = subir_sem_falhar([sessao_id])
             if enviadas is not None:
                 logger.info(
-                    f"[turso] banco sincronizado ao encerrar a sessao {sessao_id}: "
+                    f"[turso] aula enviada ao encerrar a sessao {sessao_id}: "
                     f"{sum(enviadas.values())} linhas"
                 )
         if camera is not None:
