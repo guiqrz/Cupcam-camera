@@ -162,11 +162,13 @@ def processar_audio_da_sessao(
         # WAV preservado de proposito: e' o que torna o "tentar de novo" possivel.
         logger.warning(f"[audio] falha ao transcrever a sessao {sessao_id}: {erro!r}")
         _marcar_falha(falhar, transcricao_id, erro)
+        _publicar_falha(subir_sem_falhar, sessao_id)
         return None
 
     if not resultado.get("texto", "").strip():
         logger.info(f"[audio] sessao {sessao_id} sem fala reconhecida; audio descartado")
         _marcar_falha(falhar, transcricao_id, "nenhuma fala reconhecida no audio")
+        _publicar_falha(subir_sem_falhar, sessao_id)
         _apagar(caminho_wav)
         return None
 
@@ -183,6 +185,7 @@ def processar_audio_da_sessao(
             f"[audio] falha ao gravar a transcricao da sessao {sessao_id}: {erro!r}"
         )
         _marcar_falha(falhar, transcricao_id, erro)
+        _publicar_falha(subir_sem_falhar, sessao_id)
         return None
 
     _apagar(caminho_wav)
@@ -339,6 +342,19 @@ def _transcricao_viva(transcricao, agora, fator, piso, estado_transcrevendo):
         # campo corrompido e' o erro caro; manter o arquivo mais um ciclo nao e'.
         return True
     return (agora - inicio).total_seconds() <= prazo
+
+
+def _publicar_falha(subir, sessao_id):
+    """Leva o 'falhou' pra nuvem.
+
+    A sessao ja' subiu como 'transcrevendo' antes de transcrever. Sem esta
+    subida, o site mostrava "transcrevendo" pra sempre numa aula cuja
+    transcricao ja' tinha falhado no notebook — visto em 28/09/2026 na sessao
+    65 (microfone mudo, "nenhuma fala reconhecida"). Nunca levanta: e' o mesmo
+    `sem_falhar` do resto do arquivo.
+    """
+    if subir([sessao_id]) is None:
+        logger.warning(f"[turso] a falha da transcricao da sessao {sessao_id} nao subiu agora")
 
 
 def _marcar_falha(falhar, transcricao_id, erro):
