@@ -43,6 +43,29 @@ def _texto_das_lousas(sessao_id):
     return "\n\n".join(texto for texto in textos if texto)
 
 
+def _transcricao_pronta(sessao_id):
+    """Texto da transcricao PRONTA da aula, "" se nao ha, None se a leitura falhou."""
+    try:
+        aula = consultas.montar_transcricao_da_sessao(sessao_id)
+    except Exception as erro:
+        logger.warning(f"[conteudo] falha ao ler a sessao {sessao_id}: {erro!r}")
+        return None
+    # `montar_transcricao_da_sessao` devolve None tanto pra sessao inexistente
+    # quanto pra sessao sem audio — as duas viram "", e quem chama separa.
+    if aula is None or aula.get("estado") != banco.ESTADO_PRONTA:
+        return ""
+    return (aula.get("texto") or "").strip()
+
+
+def tem_fonte(sessao_id):
+    """True se a aula tem transcricao pronta ou texto de quadro pra resumir.
+
+    Existe pra rota de "gerar de novo" separar "a IA falhou, tente de novo" de
+    "nao ha o que resumir" — as duas terminam em registro vazio.
+    """
+    return bool(_transcricao_pronta(sessao_id)) or bool(_texto_das_lousas(sessao_id))
+
+
 def registrar_conteudo_da_sessao(sessao_id, gerar=None):
     """Registra o conteudo da aula. Devolve o id do registro, ou None.
 
@@ -58,15 +81,12 @@ def registrar_conteudo_da_sessao(sessao_id, gerar=None):
     """
     gerar = gerar or gerar_conteudo
 
-    try:
-        aula = consultas.montar_transcricao_da_sessao(sessao_id)
-    except Exception as erro:
-        logger.warning(f"[conteudo] falha ao ler a sessao {sessao_id}: {erro!r}")
+    transcricao = _transcricao_pronta(sessao_id)
+    if transcricao is None:
         return None
 
-    # `montar_transcricao_da_sessao` devolve None tanto pra sessao inexistente
-    # quanto pra sessao sem audio — precisamos separar os dois, porque a segunda
-    # ainda pode ter lousa.
+    # Sessao inexistente e sessao sem audio chegam iguais ate aqui ("") —
+    # precisamos separar as duas, porque a segunda ainda pode ter lousa.
     sessao = None
     try:
         with banco.get_connection() as conn:
@@ -86,10 +106,6 @@ def registrar_conteudo_da_sessao(sessao_id, gerar=None):
     if sessao is None:
         logger.warning(f"[conteudo] sessao {sessao_id} nao existe")
         return None
-
-    transcricao = ""
-    if aula is not None and aula.get("estado") == banco.ESTADO_PRONTA:
-        transcricao = (aula.get("texto") or "").strip()
 
     lousa = _texto_das_lousas(sessao_id)
 

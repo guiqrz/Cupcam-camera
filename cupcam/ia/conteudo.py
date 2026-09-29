@@ -19,6 +19,7 @@ import json
 import logging
 import os
 import re
+import time
 
 from cupcam.ia import chat, preferencias
 from cupcam.ia.prompt import montar_prompt_do_conteudo
@@ -38,6 +39,24 @@ LIMITE_DE_TOPICOS = 30
 # Cerca de codigo que o Gemini poe em volta do JSON mesmo quando mandado nao
 # por. Tirar isso aqui e' mais barato que insistir no prompt.
 _CERCA_DE_CODIGO = re.compile(r"^\s*```(?:json)?\s*|\s*```\s*$")
+
+
+# Erro do Gemini que passa sozinho: cota por minuto, sobrecarga ("503 high
+# demand") e falha interna. Chave invalida ou prompt recusado NAO entram —
+# esperar nao conserta.
+_STATUS_TRANSITORIOS = frozenset({429, 500, 502, 503, 504})
+
+# Espera antes de cada NOVA tentativa no mesmo modelo.
+#
+# POR QUE (medido em 28/09/2026): as aulas 63, 64, 66 e 67 ficaram TODAS sem
+# conteudo por "503 UNAVAILABLE ... high demand" — uma tentativa so', e o
+# registro vazio nunca era refeito. A sobrecarga costuma passar em segundos.
+_ESPERAS_ENTRE_TENTATIVAS = (4, 12)
+
+# Modelo de reserva quando o escolhido segue sobrecarregado depois das
+# tentativas. Geracao anterior do Flash-Lite: outra fila no Google, e o mais
+# barato da lista curada (ver ia/modelos.py) — resumo de aula nao precisa de mais.
+MODELO_DE_RESERVA = "gemini-3.1-flash-lite"
 
 
 class ErroDeConteudo(Exception):
@@ -78,6 +97,43 @@ def _topicos_validos(valor):
     return limpos[:LIMITE_DE_TOPICOS]
 
 
+def _erro_transitorio(erro):
+    """True se o erro do SDK e' do tipo que passa esperando (ver _STATUS_TRANSITORIOS)."""
+    return getattr(erro, "code", None) in _STATUS_TRANSITORIOS
+
+
+def _enviar_com_tentativas(enviar, prompt, modelo, chave, dormir):
+    """Manda o prompt insistindo em erro transitorio. Devolve (texto, modelo que respondeu).
+
+    Tenta o modelo escolhido com as esperas de _ESPERAS_ENTRE_TENTATIVAS e,
+    se ele seguir fora do ar, o MODELO_DE_RESERVA do mesmo jeito. Pior caso
+    ~35s de espera: aceitavel porque roda no processo da transcricao ou num
+    clique explicito do professor, nunca no caminho da camera.
+
+    Erro NAO transitorio sobe na primeira vez. O ultimo erro transitorio sobe
+    quando as tentativas acabam.
+    """
+    modelos = [modelo] if modelo == MODELO_DE_RESERVA else [modelo, MODELO_DE_RESERVA]
+    ultimo_erro = None
+    for modelo_da_vez in modelos:
+        for tentativa in range(len(_ESPERAS_ENTRE_TENTATIVAS) + 1):
+            if tentativa:
+                dormir(_ESPERAS_ENTRE_TENTATIVAS[tentativa - 1])
+            try:
+                return enviar(prompt, modelo_da_vez, chave), modelo_da_vez
+            except Exception as erro:
+                if not _erro_transitorio(erro):
+                    raise
+                ultimo_erro = erro
+                logger.info(
+                    "[ia] %s sobrecarregado (tentativa %d): %r",
+                    modelo_da_vez,
+                    tentativa + 1,
+                    getattr(erro, "code", None),
+                )
+    raise ultimo_erro
+
+
 def gerar_conteudo(
     transcricao=None,
     texto_da_lousa=None,
@@ -85,6 +141,7 @@ def gerar_conteudo(
     materia=None,
     data=None,
     enviar=None,
+    dormir=time.sleep,
 ):
     """Pede ao modelo o registro da aula. Devolve topicos, resumo, ate_onde e modelo.
 
@@ -94,7 +151,8 @@ def gerar_conteudo(
     historico, so' sem conteudo.
 
     `enviar` e' injetavel pro teste rodar sem rede, mesmo padrao de
-    chat.responder_na_conversa e chat.enviar_imagem.
+    chat.responder_na_conversa e chat.enviar_imagem. `dormir` idem, pro teste
+    das novas tentativas nao esperar de verdade.
     """
     # Sem fonte nao chamamos o modelo. Pedir o registro de uma aula sem material
     # nenhum e' o cenario que produz alucinacao pura: ele descreveria uma aula
@@ -119,7 +177,9 @@ def gerar_conteudo(
     )
 
     try:
-        bruto = enviar(prompt, modelo, os.environ["GEMINI_API_KEY"].strip())
+        bruto, modelo = _enviar_com_tentativas(
+            enviar, prompt, modelo, os.environ["GEMINI_API_KEY"].strip(), dormir
+        )
     except Exception as erro:
         # Mensagem fixa, nao str(erro): o erro cru do SDK carrega o
         # response_json inteiro da API do Google, e uma falha de transporte traz

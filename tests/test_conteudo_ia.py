@@ -167,3 +167,94 @@ def test_gerar_conteudo_corta_campo_absurdamente_longo():
     resultado = modulo_conteudo.gerar_conteudo(transcricao="x", enviar=enviar)
 
     assert len(resultado["resumo"]) <= modulo_conteudo.LIMITE_DE_TEXTO
+
+
+class _ErroDoGemini(Exception):
+    """Imita o ServerError/ClientError do SDK: o status vem em `.code`."""
+
+    def __init__(self, code):
+        super().__init__(f"{code} do Gemini")
+        self.code = code
+
+
+def _enviar_em_sequencia(respostas, chamadas):
+    """Duble que devolve (ou levanta) cada item de `respostas`, em ordem.
+
+    Anota o modelo de cada chamada em `chamadas` pra o teste saber quem foi usado.
+    """
+    fila = list(respostas)
+
+    def enviar(prompt, modelo, chave, arquivos=None):
+        chamadas.append(modelo)
+        resposta = fila.pop(0)
+        if isinstance(resposta, Exception):
+            raise resposta
+        return resposta
+
+    return enviar
+
+
+_REGISTRO_OK = json.dumps({"topicos": ["mitose"], "resumo": "r", "ate_onde": "a"})
+
+
+def test_gerar_conteudo_tenta_de_novo_quando_o_gemini_esta_sobrecarregado(monkeypatch):
+    # Caso real das aulas 63-67 (28/09/2026): 503 "high demand" na primeira.
+    monkeypatch.setattr(modulo_conteudo.preferencias, "ler_modelo", lambda: "gemini-3.5-flash-lite")
+    chamadas, esperas = [], []
+    enviar = _enviar_em_sequencia([_ErroDoGemini(503), _REGISTRO_OK], chamadas)
+
+    resultado = modulo_conteudo.gerar_conteudo(transcricao="x", enviar=enviar, dormir=esperas.append)
+
+    assert resultado["topicos"] == ["mitose"]
+    assert chamadas == ["gemini-3.5-flash-lite", "gemini-3.5-flash-lite"]
+    assert esperas == [4]
+    assert resultado["modelo"] == "gemini-3.5-flash-lite"
+
+
+def test_gerar_conteudo_cai_no_modelo_de_reserva_e_registra_quem_respondeu(monkeypatch):
+    monkeypatch.setattr(modulo_conteudo.preferencias, "ler_modelo", lambda: "gemini-3.5-flash-lite")
+    chamadas = []
+    enviar = _enviar_em_sequencia(
+        [_ErroDoGemini(503), _ErroDoGemini(503), _ErroDoGemini(429), _REGISTRO_OK], chamadas
+    )
+
+    resultado = modulo_conteudo.gerar_conteudo(transcricao="x", enviar=enviar, dormir=lambda s: None)
+
+    assert chamadas == ["gemini-3.5-flash-lite"] * 3 + [modulo_conteudo.MODELO_DE_RESERVA]
+    # O registro guarda o modelo que DE FATO escreveu o resumo, nao o escolhido.
+    assert resultado["modelo"] == modulo_conteudo.MODELO_DE_RESERVA
+
+
+def test_gerar_conteudo_desiste_depois_de_esgotar_os_dois_modelos(monkeypatch):
+    monkeypatch.setattr(modulo_conteudo.preferencias, "ler_modelo", lambda: "gemini-3.5-flash-lite")
+    chamadas = []
+    enviar = _enviar_em_sequencia([_ErroDoGemini(503)] * 6, chamadas)
+
+    with pytest.raises(modulo_conteudo.ErroDeConteudo):
+        modulo_conteudo.gerar_conteudo(transcricao="x", enviar=enviar, dormir=lambda s: None)
+
+    assert len(chamadas) == 6
+
+
+def test_gerar_conteudo_nao_insiste_em_erro_que_esperar_nao_conserta(monkeypatch):
+    # Chave invalida (400/403): tentar de novo so' gasta tempo.
+    chamadas = []
+    enviar = _enviar_em_sequencia([_ErroDoGemini(403)], chamadas)
+
+    with pytest.raises(modulo_conteudo.ErroDeConteudo):
+        modulo_conteudo.gerar_conteudo(transcricao="x", enviar=enviar, dormir=lambda s: None)
+
+    assert len(chamadas) == 1
+
+
+def test_gerar_conteudo_sem_reserva_repetida_quando_o_escolhido_ja_e_a_reserva(monkeypatch):
+    monkeypatch.setattr(
+        modulo_conteudo.preferencias, "ler_modelo", lambda: modulo_conteudo.MODELO_DE_RESERVA
+    )
+    chamadas = []
+    enviar = _enviar_em_sequencia([_ErroDoGemini(503)] * 3, chamadas)
+
+    with pytest.raises(modulo_conteudo.ErroDeConteudo):
+        modulo_conteudo.gerar_conteudo(transcricao="x", enviar=enviar, dormir=lambda s: None)
+
+    assert len(chamadas) == 3

@@ -19,6 +19,7 @@ import glob
 import logging
 import os
 import re
+import time
 import wave
 
 from cupcam.audio import transcricao as modulo_transcricao
@@ -156,6 +157,7 @@ def processar_audio_da_sessao(
     except Exception as erro:
         logger.warning(f"[turso] nao deu pra publicar o estado 'transcrevendo': {erro!r}")
 
+    inicio = time.perf_counter()
     try:
         resultado = transcrever(caminho_wav)
     except Exception as erro:
@@ -164,6 +166,15 @@ def processar_audio_da_sessao(
         _marcar_falha(falhar, transcricao_id, erro)
         _publicar_falha(subir_sem_falhar, sessao_id)
         return None
+
+    # Cronometro por etapa (29/09/2026): a aula 66 levou ~75s so' pra
+    # transcrever 87s de audio, contra 7,5s medidos isolados no mesmo WAV.
+    # Sem o tempo no log nao da' pra saber qual etapa pesou.
+    gasto = time.perf_counter() - inicio
+    logger.info(
+        f"[audio] sessao {sessao_id}: {duracao or 0:.0f}s de audio transcritos em "
+        f"{gasto:.1f}s (inclui carregar o modelo)"
+    )
 
     if not resultado.get("texto", "").strip():
         logger.info(f"[audio] sessao {sessao_id} sem fala reconhecida; audio descartado")
@@ -190,30 +201,33 @@ def processar_audio_da_sessao(
 
     _apagar(caminho_wav)
 
+    # A transcricao SOBE ANTES do conteudo (29/09/2026). O resumo depende do
+    # Gemini, que agora insiste ate ~35s quando esta sobrecarregado (ver
+    # ia/conteudo.py) — segurar a transcricao pronta atras dele deixaria o
+    # professor olhando "transcrevendo" a toa. Custa uma subida a mais.
+    _subir_e_logar(subir_sem_falhar, sessao_id, "apos transcrever")
+
     # Registro do conteudo (feature C): a transcricao esta pronta e o texto ja
     # esta no banco, entao esta e' a hora. Try/except proprio pelo mesmo motivo
     # dos insights no main: o registro e' acessorio, e uma falha aqui nao pode
     # fazer a transcricao que acabou de dar certo parecer perdida.
+    inicio = time.perf_counter()
     try:
-        registrar(sessao_id)
+        conteudo_id = registrar(sessao_id)
     except Exception as erro:
+        conteudo_id = None
         logger.warning(
             f"[conteudo] falha ao registrar o conteudo da sessao {sessao_id}: {erro!r}"
         )
+    logger.info(
+        f"[conteudo] sessao {sessao_id}: resumo tratado em {time.perf_counter() - inicio:.1f}s"
+    )
 
-    # A SEGUNDA subida desta aula. O main ja' subiu a sessao quando ela
-    # encerrou, mas naquele momento a transcricao e o conteudo ainda nao
-    # existiam — eles nascem aqui, minutos depois, neste processo separado. Sem
-    # esta chamada, toda aula COM audio ficaria no site sem os dois.
-    #
-    # `sem_falhar` pelo mesmo motivo do main: a transcricao acabou de dar certo
-    # e nao pode parecer perdida porque a rede oscilou.
-    enviadas = subir_sem_falhar([sessao_id])
-    if enviadas is not None:
-        logger.info(
-            f"[turso] aula enviada apos transcrever a sessao {sessao_id}: "
-            f"{sum(enviadas.values())} linhas"
-        )
+    # A SEGUNDA subida desta aula, so' se o conteudo nasceu: o main ja' subiu a
+    # sessao quando ela encerrou, e o conteudo nasce aqui, neste processo
+    # separado. Sem conteudo novo nao ha o que levar.
+    if conteudo_id is not None:
+        _subir_e_logar(subir_sem_falhar, sessao_id, "com o conteudo")
 
     logger.info(f"[audio] sessao {sessao_id} transcrita (transcricao {transcricao_id})")
     return transcricao_id
@@ -342,6 +356,17 @@ def _transcricao_viva(transcricao, agora, fator, piso, estado_transcrevendo):
         # campo corrompido e' o erro caro; manter o arquivo mais um ciclo nao e'.
         return True
     return (agora - inicio).total_seconds() <= prazo
+
+
+def _subir_e_logar(subir, sessao_id, momento):
+    """Sobe a aula pro Turso e registra quantas linhas foram. `sem_falhar`: nunca levanta."""
+    inicio = time.perf_counter()
+    enviadas = subir([sessao_id])
+    if enviadas is not None:
+        logger.info(
+            f"[turso] aula enviada {momento} a sessao {sessao_id}: "
+            f"{sum(enviadas.values())} linhas em {time.perf_counter() - inicio:.1f}s"
+        )
 
 
 def _publicar_falha(subir, sessao_id):

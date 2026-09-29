@@ -13,6 +13,7 @@ from logging.handlers import RotatingFileHandler
 from cupcam.audio.pos_sessao import processar_audio_da_sessao
 from cupcam.config import LOG_PATH
 from cupcam.persistencia.banco import forcar_banco_local
+from cupcam.prioridade_cpu import desligar_limitacao_de_energia
 
 
 def _configurar_logging():
@@ -56,6 +57,13 @@ if __name__ == "__main__":
         raise SystemExit(2)
 
     logger = _configurar_logging()
+
+    # Mesmo freio que a captura desliga (ver cupcam/prioridade_cpu.py): este
+    # processo nasce sem janela, e o Windows o joga pros nucleos lentos. O
+    # filho NAO herda o que o main desligou. Medido em 29/09/2026 no WAV real
+    # da aula 66: carregar o Parakeet caiu de 36,7s pra 14,9s.
+    if desligar_limitacao_de_energia():
+        logger.info("[cpu] limitacao de energia do Windows desligada para a transcricao")
 
     # ESTE PROCESSO GRAVA NO ARQUIVO LOCAL, igual a captura que o disparou.
     #

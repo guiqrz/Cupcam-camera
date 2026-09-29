@@ -65,6 +65,7 @@ from cupcam.ia import resumo_do_aluno
 from cupcam.ia import lousa as lousa_ia
 from cupcam.ia import modelos as ia_modelos
 from cupcam.ia import preferencias as ia_preferencias
+from cupcam.ia import registro_aula
 from cupcam.questoes import listas as listas_exercicios
 from cupcam.gestao import aulas as gestao_aulas
 from cupcam.gestao import fichas
@@ -2885,6 +2886,45 @@ def editar_conteudo_da_aula(sessao_id: int, corpo: ConteudoEditado):
             status_code=404, detail=f"sessao {sessao_id} ainda nao tem conteudo registrado"
         )
     return banco.buscar_conteudo_da_sessao(sessao_id)
+
+
+@app.post("/sessoes/{sessao_id}/conteudo/gerar")
+def gerar_conteudo_da_aula(sessao_id: int):
+    """Gera (de novo) o resumo da aula quando o automatico nao saiu.
+
+    POR QUE EXISTE (29/09/2026): o resumo nasce sozinho no fim da transcricao,
+    mas se o Gemini estiver fora do ar a aula fica com registro vazio pra
+    sempre — as aulas 63-67 ficaram assim por "503 high demand". Este e' o
+    botao "Gerar resumo" do relatorio.
+
+    Pode demorar ~40s no pior caso (o gerador insiste quando o Gemini esta
+    sobrecarregado). Codigos:
+    - 404 sessao nao existe
+    - 409 o professor ja' editou (a versao dele nunca e' sobrescrita) ou a aula
+      nao tem transcricao nem quadro pra resumir
+    - 503 a IA segue indisponivel: tente de novo em instantes
+    """
+    if banco.ler_inicio_da_sessao(sessao_id) is None:
+        raise HTTPException(status_code=404, detail=f"sessao {sessao_id} nao encontrada")
+
+    atual = banco.buscar_conteudo_da_sessao(sessao_id)
+    if atual is not None and atual["editado_em"] is not None:
+        raise HTTPException(
+            status_code=409, detail="o resumo desta aula foi editado pelo professor e foi mantido"
+        )
+    if not registro_aula.tem_fonte(sessao_id):
+        raise HTTPException(
+            status_code=409, detail="esta aula não tem transcrição nem quadro para resumir"
+        )
+
+    registro_aula.registrar_conteudo_da_sessao(sessao_id)
+    registro = banco.buscar_conteudo_da_sessao(sessao_id)
+    if registro is None or registro["fonte"] == banco.FONTE_NENHUMA:
+        raise HTTPException(
+            status_code=503,
+            detail="a IA está sobrecarregada agora; tente de novo em alguns instantes",
+        )
+    return registro
 
 
 # ---------------------------------------------------------- exportacao (IA)

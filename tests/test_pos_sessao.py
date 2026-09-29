@@ -672,3 +672,45 @@ def test_falha_sobe_pra_nuvem_pra_tela_nao_ficar_em_transcrevendo(
     assert len(espia.falhou) == 1
     # 1a subida publica 'transcrevendo'; a ULTIMA precisa levar o 'falhou'.
     assert subidas == [[9], [9]]
+
+
+# --- Transcricao sobe ANTES do conteudo (29/09/2026) --------------------------
+#
+# O resumo depende do Gemini, que pode insistir por ~35s quando esta
+# sobrecarregado. A transcricao pronta nao pode ficar presa atras dele.
+
+
+def _sucesso_registrando(tmp_path, eventos, subidas, conteudo_id):
+    wav = tmp_path / "sessao-9-1.wav"
+    wav.write_bytes(b"audio")
+
+    def registrar(sessao_id):
+        eventos.append(("registrou", len(subidas)))
+        return conteudo_id
+
+    pos_sessao.processar_audio_da_sessao(
+        9,
+        str(wav),
+        transcrever=lambda c: {"texto": "falei de mitose", "modelo": "p", "trechos": []},
+        iniciar=lambda *a, **k: 1,
+        concluir=lambda **k: None,
+        falhar=lambda *a: None,
+        registrar=registrar,
+    )
+
+
+def test_transcricao_sobe_antes_de_pedir_o_resumo(tmp_path, subidas):
+    eventos = []
+    _sucesso_registrando(tmp_path, eventos, subidas, conteudo_id=5)
+
+    # Quando o resumo comecou, ja' tinham subido o 'transcrevendo' E a transcricao.
+    assert eventos == [("registrou", 2)]
+    # E o conteudo novo subiu numa terceira viagem.
+    assert subidas == [[9], [9], [9]]
+
+
+def test_sem_conteudo_novo_nao_sobe_de_novo(tmp_path, subidas):
+    eventos = []
+    _sucesso_registrando(tmp_path, eventos, subidas, conteudo_id=None)
+
+    assert subidas == [[9], [9]]

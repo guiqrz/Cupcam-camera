@@ -2728,6 +2728,89 @@ def test_conteudo_exige_chave_de_api(cliente):
     assert cliente.get(f"/sessoes/{sessao_id}/conteudo").status_code == 401
 
 
+# --- POST /sessoes/{id}/conteudo/gerar: botao "Gerar resumo" (29/09/2026) ----
+
+
+def _sessao_sem_conteudo():
+    turma_id = _criar_turma()
+    with banco.get_connection() as conn:
+        return conn.execute(
+            "INSERT INTO sessoes (turma_id, iniciada_em) "
+            "VALUES (?, datetime('now', 'localtime'))",
+            (turma_id,),
+        ).lastrowid
+
+
+def _gerar_que_devolve(monkeypatch, gerar):
+    """Troca o gerador real (Gemini) e finge que a aula tem transcricao."""
+    import cupcam.ia.registro_aula as registro_aula
+
+    monkeypatch.setattr(registro_aula, "gerar_conteudo", gerar)
+    monkeypatch.setattr(registro_aula, "_transcricao_pronta", lambda s: "falei de mitose")
+
+
+def test_gerar_conteudo_preenche_o_registro_vazio(cliente, monkeypatch):
+    sessao_id = _sessao_sem_conteudo()
+    banco.registrar_conteudo(sessao_id, [], "", "", banco.FONTE_NENHUMA)
+    _gerar_que_devolve(
+        monkeypatch,
+        lambda **k: {"topicos": ["mitose"], "resumo": "r", "ate_onde": "a", "modelo": "m"},
+    )
+
+    resposta = cliente.post(f"/sessoes/{sessao_id}/conteudo/gerar", headers=HEADERS)
+
+    assert resposta.status_code == 200
+    assert resposta.json()["topicos"] == ["mitose"]
+    assert resposta.json()["fonte"] == banco.FONTE_TRANSCRICAO
+
+
+def test_gerar_conteudo_503_quando_a_ia_segue_fora(cliente, monkeypatch):
+    from cupcam.ia.conteudo import ErroDeConteudo
+
+    sessao_id = _sessao_sem_conteudo()
+
+    def gerar_que_falha(**k):
+        raise ErroDeConteudo("Nao foi possivel registrar o conteudo da aula agora.")
+
+    _gerar_que_devolve(monkeypatch, gerar_que_falha)
+
+    resposta = cliente.post(f"/sessoes/{sessao_id}/conteudo/gerar", headers=HEADERS)
+
+    assert resposta.status_code == 503
+
+
+def test_gerar_conteudo_409_sem_transcricao_nem_quadro(cliente):
+    sessao_id = _sessao_sem_conteudo()
+
+    resposta = cliente.post(f"/sessoes/{sessao_id}/conteudo/gerar", headers=HEADERS)
+
+    assert resposta.status_code == 409
+
+
+def test_gerar_conteudo_nunca_sobrescreve_a_edicao_do_professor(cliente, monkeypatch):
+    sessao_id = _sessao_com_conteudo()
+    banco.editar_conteudo(sessao_id, ["minha versao"], "do professor", "")
+    _gerar_que_devolve(
+        monkeypatch,
+        lambda **k: {"topicos": ["IA"], "resumo": "IA", "ate_onde": "", "modelo": "m"},
+    )
+
+    resposta = cliente.post(f"/sessoes/{sessao_id}/conteudo/gerar", headers=HEADERS)
+
+    assert resposta.status_code == 409
+    assert banco.buscar_conteudo_da_sessao(sessao_id)["topicos"] == ["minha versao"]
+
+
+def test_gerar_conteudo_404_sessao_inexistente(cliente):
+    assert cliente.post("/sessoes/9999/conteudo/gerar", headers=HEADERS).status_code == 404
+
+
+def test_gerar_conteudo_exige_chave_de_api(cliente):
+    sessao_id = _sessao_sem_conteudo()
+
+    assert cliente.post(f"/sessoes/{sessao_id}/conteudo/gerar").status_code == 401
+
+
 # --- GET /turmas/{id}/continuidade (feature D) -------------------------------
 #
 # A garantia que estes testes protegem: FALHA DE IA NUNCA VIRA ERRO DA ROTA. Os
