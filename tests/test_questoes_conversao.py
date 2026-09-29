@@ -189,3 +189,24 @@ def test_bluex_day2_descarta_numero_repetido_e_day1_converte_normal():
     with pytest.raises(conversao.Descarte) as erro:
         conversao.converter_bluex({**BLUEX_REAL, "id": "UNICAMP_2021_47_day2"}, {})
     assert erro.value.motivo == "numero repetido na origem"
+
+
+# --- chave_bluex: usada por tools/importar_questoes.py pra checar idempotencia
+# ANTES de baixar/gravar imagem (sem repetir o parsing do id de converter_bluex).
+
+def test_chave_bluex_usp_e_unicamp():
+    assert conversao.chave_bluex({"id": "USP_2023_35"}) == ("fuvest", 2023, 35)
+    assert conversao.chave_bluex({"id": "UNICAMP_2021_47"}) == ("unicamp", 2021, 47)
+    assert conversao.chave_bluex({"id": "UNICAMP_2021_47_day1"}) == ("unicamp", 2021, 47)
+
+
+def test_chave_bluex_day2_em_diante_devolve_none():
+    # Day 2+ nunca deve casar com uma questao ja' existente pela chave --
+    # converter_bluex e' quem decide que ela e' "numero repetido na origem".
+    assert conversao.chave_bluex({"id": "UNICAMP_2021_47_day2"}) is None
+
+
+def test_chave_bluex_id_invalido_ou_ausente_devolve_none():
+    assert conversao.chave_bluex({"id": "algo-fora-do-padrao"}) is None
+    assert conversao.chave_bluex({"id": None}) is None
+    assert conversao.chave_bluex({}) is None
