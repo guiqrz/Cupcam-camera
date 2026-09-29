@@ -1,3 +1,4 @@
+import base64
 import copy
 
 import pytest
@@ -85,8 +86,14 @@ def test_bluex_unicamp_e_alternativa_em_imagem():
 # 3) As imagens do BLUEX NAO vem por URL: `associated_images`, quando existe,
 #    e' uma lista de string com os BYTES da imagem em base64, direto na linha
 #    do dataset (confirmado nas 566 linhas com imagem, das 1422 no total).
-#    Por isso `urls_de_imagem_do_bluex` nao tem URL pra devolver, e
-#    `converter_bluex` descarta a questao que precisaria da imagem.
+#    `imagens_do_bluex` decodifica esses bytes (mesma fonte, so' embutida) e
+#    `urls_de_imagem_do_bluex` devolve uma chave sintetica por imagem pro
+#    importador ligar a imagem gravada de volta a' questao.
+# 4) Alguns ids da Unicamp 2021 repetem numero entre dois dias de prova
+#    (`..._day1` e `..._day2` = questoes DIFERENTES, mesma chave no banco).
+#    `_day1`/sem sufixo converte normal; `_day2` em diante descarta.
+
+PNG_1X1 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNgYGBgAAAABQABh6FO1AAAAABJRU5ErkJggg=="
 
 BLUEX_REAL = {
     "id": "USP_2021_58", "number": 58,
@@ -110,16 +117,51 @@ def test_converter_bluex_aceita_lista_de_verdade_e_bool_de_verdade():
     assert q["alternativas"][0]["texto"] == "verificar se sua composicao se assemelha a do Sol."
 
 
-def test_urls_de_imagem_do_bluex_esta_sempre_vazio():
-    # A linha real tem bytes base64 em vez de URL: nada aqui e' baixavel.
-    linha = {**BLUEX_REAL, "has_associated_images": True,
-             "associated_images": ["/9j/4AAQSkZJRgABAQAAAQABAAD..."]}
-    assert conversao.urls_de_imagem_do_bluex(linha) == []
+def test_urls_de_imagem_do_bluex_devolve_chave_sintetica_por_imagem():
+    linha = {**BLUEX_REAL, "id": "USP_2021_58", "has_associated_images": True,
+             "associated_images": [PNG_1X1]}
+    assert conversao.urls_de_imagem_do_bluex(linha) == ["bluex:USP_2021_58:0"]
 
 
-def test_bluex_com_imagem_associada_descarta_por_nao_ter_como_baixar():
-    linha = {**BLUEX_REAL, "has_associated_images": True,
-             "associated_images": ["/9j/4AAQSkZJRgABAQAAAQABAAD..."]}
+def test_imagens_do_bluex_decodifica_base64_e_reconhece_o_png():
+    linha = {**BLUEX_REAL, "id": "USP_2021_58", "has_associated_images": True,
+             "associated_images": [PNG_1X1]}
+    imagens = conversao.imagens_do_bluex(linha)
+    assert len(imagens) == 1
+    chave, dados, mime = imagens[0]
+    assert chave == "bluex:USP_2021_58:0"
+    assert dados == base64.b64decode(PNG_1X1)
+    assert mime == "image/png"
+
+
+def test_converter_bluex_com_imagem_ligada_poe_marcador_no_enunciado():
+    linha = {**BLUEX_REAL, "id": "USP_2021_58", "has_associated_images": True,
+             "associated_images": [PNG_1X1]}
+    q = conversao.converter_bluex(linha, {"bluex:USP_2021_58:0": 99})
+    assert "[[imagem:99]]" in q["enunciado"]
+    assert q["imagem_ids"] == [99]
+
+
+def test_bluex_com_imagem_nao_baixada_descarta():
+    linha = {**BLUEX_REAL, "id": "USP_2021_58", "has_associated_images": True,
+             "associated_images": [PNG_1X1]}
     with pytest.raises(conversao.Descarte) as erro:
         conversao.converter_bluex(linha, {})
     assert erro.value.motivo == "imagem nao baixada"
+
+
+def test_imagem_do_bluex_com_base64_lixo_descarta_por_imagem_quebrada():
+    linha = {**BLUEX_REAL, "id": "USP_2021_58", "has_associated_images": True,
+             "associated_images": ["isto nao e base64 valido!!"]}
+    with pytest.raises(conversao.Descarte) as erro:
+        conversao.imagens_do_bluex(linha)
+    assert erro.value.motivo == "imagem quebrada"
+
+
+def test_bluex_day2_descarta_numero_repetido_e_day1_converte_normal():
+    dia1 = conversao.converter_bluex({**BLUEX_REAL, "id": "UNICAMP_2021_47_day1"}, {})
+    assert (dia1["vestibular"], dia1["ano"], dia1["numero"]) == ("unicamp", 2021, 47)
+
+    with pytest.raises(conversao.Descarte) as erro:
+        conversao.converter_bluex({**BLUEX_REAL, "id": "UNICAMP_2021_47_day2"}, {})
+    assert erro.value.motivo == "numero repetido na origem"

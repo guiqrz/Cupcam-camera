@@ -19,25 +19,45 @@ nao previa:
     outras fontes/versoes e a API pode voltar a mudar.
   - `has_associated_images` chega como bool de verdade (True/False).
 
-E uma que MUDA o comportamento: as imagens do BLUEX nao vem por URL.
-`associated_images`, quando a linha tem imagem, e' uma lista de string com os
-BYTES da imagem em base64 direto na linha do dataset (checado nas 566 linhas
-com imagem, das 1422 da base toda -- todas base64, nenhuma URL nem caminho).
-Sem URL pra baixar, `urls_de_imagem_do_bluex` nao tem o que devolver: decidir
-como tratar bytes ja' embutidos (decodificar e gravar direto, por exemplo) e'
-decisao de quem desenhar o importador, fora desta task. Por ora, toda questao
-que precisaria de uma imagem assim e' descartada.
+Achado revisto em 29/09/2026 (2a passada): as imagens do BLUEX nao vem por
+URL -- `associated_images`, quando a linha tem imagem, e' uma lista de string
+com os BYTES da imagem em base64 direto na linha do dataset (checado nas 566
+linhas com imagem, das 1422 da base toda -- todas base64, nenhuma URL nem
+caminho). Isso e' a MESMA fonte (BLUEX), so' que embutida em vez de linkada:
+nao e' "inventar outra fonte" decodificar o que a propria linha ja' traz.
+`imagens_do_bluex` decodifica cada string em bytes + mime (pela assinatura do
+arquivo); `urls_de_imagem_do_bluex` devolve uma CHAVE SINTETICA por imagem
+(nao uma URL de verdade, ja' que nao existe) na mesma ordem. Quem grava
+(tools/importar_questoes.py, Task 6) chama `imagens_do_bluex`, grava os bytes
+com `repositorio.gravar_imagem` e povoa `imagem_por_url` com essa chave
+sintetica -- so' assim `converter_bluex` liga a imagem certa a' questao certa.
+Base64 que nao decodifica, ou que decodifica pra algo sem assinatura de
+PNG/JPEG/GIF conhecida, e' "imagem quebrada" (mesmo motivo do enem.dev pra
+imagem corrompida).
+
+Segundo achado: alguns ids da Unicamp 2021 repetem numero de questao entre
+dois dias de prova (`UNICAMP_2021_47_day1` e `UNICAMP_2021_47_day2` sao DUAS
+questoes diferentes, mas cairiam na MESMA chave (vestibular, ano, numero) que
+`repositorio.gravar_questao` usa pra idempotencia -- a segunda seria perdida
+em silencio, tratada como "questao repetida"). `_day1` (ou nenhum sufixo)
+converte normal; `_day2` em diante descarta com o motivo novo
+"numero repetido na origem" em vez de arriscar a colisao.
 """
 
 import ast
+import base64
+import binascii
 import re
 
 MOTIVOS = ("sem gabarito", "alternativa faltando", "imagem nao baixada",
-           "imagem quebrada", "formato desconhecido")
+           "imagem quebrada", "formato desconhecido", "numero repetido na origem")
 _LETRAS = ("A", "B", "C", "D", "E")
 _IMAGEM_MARKDOWN = re.compile(r"!\[[^\]]*\]\(([^)\s]+)\)")
 _PREFIXO_DA_ALTERNATIVA = re.compile(r"^\s*[a-eA-E]\)\s*")
-_ID_BLUEX = re.compile(r"^(USP|UNICAMP)_(\d{4})_(\d+)")
+_ID_BLUEX = re.compile(r"^(USP|UNICAMP)_(\d{4})_(\d+)(?:_day(\d+))?$")
+_ASSINATURA_PNG = b"\x89PNG\r\n\x1a\n"
+_ASSINATURA_JPEG = b"\xff\xd8\xff"
+_ASSINATURAS_GIF = (b"GIF87a", b"GIF89a")
 
 
 class Descarte(Exception):
@@ -125,19 +145,45 @@ def _lista_python(valor):
     return lido if isinstance(lido, list) else []
 
 
-def _tem_imagem_associada(linha):
-    """`has_associated_images` e' bool na API viva; fixtures antigas usam string."""
-    valor = linha.get("has_associated_images")
-    return valor is True or valor == "True"
-
-
 def urls_de_imagem_do_bluex(linha):
-    """Sempre vazia: o BLUEX nao tem imagem por URL (ver o achado no topo do
+    """Uma chave sintetica por imagem, na ordem de `associated_images`.
 
-    modulo). `associated_images` e' base64 cru embutido na linha, nao um link
-    nem um caminho -- nao ha' nada aqui pra baixar.
+    Nao e' URL de verdade (o BLUEX nao tem uma -- ver o topo do modulo): e' so'
+    o identificador que liga cada imagem decodificada por `imagens_do_bluex` a'
+    posicao dela na linha, pro importador povoar `imagem_por_url` e
+    `converter_bluex` achar a imagem certa.
     """
-    return []
+    quantidade = len(_lista_python(linha.get("associated_images")))
+    return [f"bluex:{linha['id']}:{i}" for i in range(quantidade)]
+
+
+def imagens_do_bluex(linha):
+    """Decodifica as imagens da linha (base64 cru, ver o topo do modulo).
+
+    Devolve (chave, bytes, mime) na mesma ordem/chave de
+    `urls_de_imagem_do_bluex`. O mime vem da assinatura dos bytes decodificados
+    (PNG/JPEG/GIF), nao do texto: e' o jeito de confirmar que o base64 virou
+    uma imagem de verdade, nao lixo. Base64 invalido ou sem assinatura
+    conhecida e' "imagem quebrada" -- mesmo motivo do enem.dev pra imagem
+    corrompida, porque o problema e' o mesmo (a imagem que a questao precisa
+    nao esta usavel).
+    """
+    imagens = []
+    for i, codificado in enumerate(_lista_python(linha.get("associated_images"))):
+        try:
+            dados = base64.b64decode(str(codificado), validate=True)
+        except (ValueError, binascii.Error):
+            raise Descarte("imagem quebrada")
+        if dados.startswith(_ASSINATURA_PNG):
+            mime = "image/png"
+        elif dados.startswith(_ASSINATURA_JPEG):
+            mime = "image/jpeg"
+        elif dados.startswith(_ASSINATURAS_GIF):
+            mime = "image/gif"
+        else:
+            raise Descarte("imagem quebrada")
+        imagens.append((f"bluex:{linha['id']}:{i}", dados, mime))
+    return imagens
 
 
 def converter_bluex(linha, imagem_por_url):
@@ -146,14 +192,15 @@ def converter_bluex(linha, imagem_por_url):
     origem = _ID_BLUEX.match(linha.get("id") or "")
     if origem is None or linha.get("alternatives_type") != "string":
         raise Descarte("formato desconhecido")
+    dia = origem.group(4)
+    if dia is not None and int(dia) > 1:
+        # UNICAMP_2021_47_day1 e UNICAMP_2021_47_day2 sao questoes DIFERENTES
+        # mas cairiam na mesma chave (vestibular, ano, numero) do banco -- a
+        # segunda seria perdida em silencio pela idempotencia de
+        # repositorio.gravar_questao. Descarta em vez de colidir.
+        raise Descarte("numero repetido na origem")
 
     urls = urls_de_imagem_do_bluex(linha)
-    if _tem_imagem_associada(linha) and not urls:
-        # A questao depende de uma imagem que so' existe embutida em base64:
-        # sem URL pra baixar, ela fica sem a figura. Descarta em vez de
-        # publicar uma questao incompleta.
-        raise Descarte("imagem nao baixada")
-
     gabarito = (linha.get("answer") or "").strip().upper()
     if gabarito not in _LETRAS:
         raise Descarte("sem gabarito")
