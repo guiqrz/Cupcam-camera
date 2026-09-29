@@ -51,9 +51,15 @@ def existe_questao(vestibular, ano, numero):
 
 def gravar_questao(q):
     """Grava a questao e liga as imagens a ela. None se ja' existia (idempotente)."""
-    if existe_questao(q["vestibular"], q["ano"], q["numero"]):
-        return None
+    inicializar_banco()
     with get_connection() as conn:
+        # Verifica existencia dentro da mesma conexao
+        if conn.execute(
+            "SELECT 1 FROM questoes WHERE vestibular = ? AND ano = ? AND numero = ?",
+            (q["vestibular"], q["ano"], q["numero"]),
+        ).fetchone() is not None:
+            return None
+
         questao_id = conn.execute(
             "INSERT INTO questoes (vestibular, ano, numero, area, materia, enunciado, "
             "alternativas, gabarito, fonte_dataset, importada_em) "
@@ -64,9 +70,14 @@ def gravar_questao(q):
                 q["gabarito"], q["fonte_dataset"], _agora(),
             ),
         ).lastrowid
-        for imagem_id in q.get("imagem_ids", []):
+
+        # Linga todas as imagens de uma vez, se houver
+        imagem_ids = q.get("imagem_ids", [])
+        if imagem_ids:
+            placeholders = ','.join('?' * len(imagem_ids))
             conn.execute(
-                "UPDATE questao_imagens SET questao_id = ? WHERE id = ?", (questao_id, imagem_id)
+                f"UPDATE questao_imagens SET questao_id = ? WHERE id IN ({placeholders})",
+                (questao_id, *imagem_ids)
             )
     return questao_id
 
@@ -185,12 +196,13 @@ def buscar_candidatas(nomes, materia=None, vestibulares=None, ano_de=None, ano_a
                 ids,
             ).fetchall():
                 por_questao.setdefault(l["questao_id"], []).append(l["assunto"])
+        # Aplica os mesmos filtros para encontrar quais assuntos tem questao
+        com_questao_sql = (
+            f"SELECT DISTINCT qa.assunto FROM questao_assuntos qa JOIN questoes q ON q.id = qa.questao_id "
+            f"WHERE {' AND '.join(filtros)}"
+        )
         com_questao = {
-            l["assunto"] for l in conn.execute(
-                f"SELECT DISTINCT qa.assunto FROM questao_assuntos qa JOIN questoes q ON q.id = qa.questao_id "
-                f"WHERE q.etiquetada_em IS NOT NULL AND qa.assunto IN ({','.join('?' * len(oficiais))})",
-                oficiais,
-            ).fetchall()
+            l["assunto"] for l in conn.execute(com_questao_sql, parametros).fetchall()
         }
 
     candidatas = [

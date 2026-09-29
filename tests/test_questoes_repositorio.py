@@ -74,3 +74,31 @@ def test_questoes_por_id_mantem_a_ordem_e_ignora_inexistentes(banco_temporario):
     a = repositorio.gravar_questao(_questao(40))
     b = repositorio.gravar_questao(_questao(41))
     assert [q["id"] for q in repositorio.questoes_por_id([b, 9999, a])] == [b, a]
+
+
+def test_busca_aplica_filtros_aos_assuntos_sem_questao(banco_temporario):
+    # ENEM com Probabilidade, Fuvest com Geometria plana
+    a = repositorio.gravar_questao(_questao(50, ano=2021))
+    b = repositorio.gravar_questao(_questao(51, ano=2021, vestibular="fuvest"))
+    repositorio.gravar_etiquetas(a, "Matemática", ["Probabilidade"])
+    repositorio.gravar_etiquetas(b, "Matemática", ["Geometria plana"])
+
+    # Busca Geometria plana apenas em ENEM => nao encontra, e declara o assunto como sem questao
+    r = repositorio.buscar_candidatas(["Geometria plana"], vestibulares=["enem"])
+    assert r["candidatas"] == []
+    assert r["assuntos_sem_questao"] == ["Geometria plana"]
+
+
+def test_excluir_ids_coloca_assunto_em_sem_questao(banco_temporario):
+    # Unica questao com Probabilidade, depois exclui ela
+    a = repositorio.gravar_questao(_questao(60))
+    repositorio.gravar_etiquetas(a, "Matemática", ["Probabilidade"])
+
+    r = repositorio.buscar_candidatas(["Probabilidade"])
+    assert len(r["candidatas"]) == 1
+    assert r["assuntos_sem_questao"] == []
+
+    # Agora exclui a unica questao
+    r = repositorio.buscar_candidatas(["Probabilidade"], excluir_ids=[a])
+    assert r["candidatas"] == []
+    assert r["assuntos_sem_questao"] == ["Probabilidade"]
