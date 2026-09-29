@@ -1760,9 +1760,9 @@ def _migrar_indice_da_chamada(conn):
     )
 
 
-# Os mesmos 7 comandos do bloco de questoes no SCHEMA, sem os comentarios --
-# repetidos aqui porque banco existente (Turso) so' os ganha pela migracao, o
-# SCHEMA so' roda pra banco NOVO.
+# Os mesmos 6 comandos do bloco de questoes no SCHEMA (4 tabelas + 2 indices),
+# sem os comentarios -- repetidos aqui porque banco existente (Turso) so' os
+# ganha pela migracao, o SCHEMA so' roda pra banco NOVO.
 _BLOCOS_DO_BANCO_DE_QUESTOES = (
     """
     CREATE TABLE IF NOT EXISTS questoes (
