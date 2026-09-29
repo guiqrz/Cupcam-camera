@@ -671,8 +671,19 @@ def _conexao_turso():
     pacote instalado — a camera e os testes rodam sem ele.
     """
     import turso_serverless
+    from turso_serverless.connection import Connection
 
-    conn = turso_serverless.connect(TURSO_URL, auth_token=TURSO_TOKEN or None)
+    from cupcam.persistencia.turso_http import SessaoReaproveitada
+
+    # Nao `turso_serverless.connect()`: ele abre uma conexao HTTPS NOVA a cada
+    # comando SQL. Montamos a mesma Connection com uma sessao que reaproveita a
+    # conexao (medido em 28/09/2026: relatorio da aula 17,3 s -> 3,5 s daqui do
+    # notebook, mesmos dados). Ver cupcam/persistencia/turso_http.py.
+    # "DEFERRED" e' o isolation_level padrao do connect(), repetido aqui.
+    conn = Connection(
+        SessaoReaproveitada(TURSO_URL, auth_token=TURSO_TOKEN or None),
+        isolation_level="DEFERRED",
+    )
     # SEM ISTO O PROJETO INTEIRO QUEBRA NA NUVEM. O cliente devolve tupla crua
     # por padrao, e este projeto le coluna por NOME em dezenas de lugares
     # (`linha["nome"]`, as migracoes com PRAGMA table_info, os dicts das rotas).
