@@ -1,0 +1,460 @@
+"""Importador do banco de questoes: ENEM (enem.dev) e Fuvest/Unicamp (BLUEX).
+
+O QUE FAZ
+---------
+Baixa questoes de vestibular com as imagens que elas usam, grava tudo no
+banco de questoes (cupcam/questoes/repositorio.py) e, opcionalmente, etiqueta
+cada questao por materia + 1 a 3 assuntos via Gemini
+(cupcam/questoes/etiquetagem.py). E' a unica porta de ENTRADA do banco de
+questoes -- depois de rodado, o Cup AI so' LE o que ja' esta gravado
+(cupcam/questoes/repositorio.py busca, nunca importa).
+
+QUANTO TEMPO LEVA
+------------------
+~20-30 minutos pra importar as duas fontes inteiras (ENEM anos disponiveis +
+BLUEX completo) e etiquetar tudo. O gargalo e' rede/rate-limit do enem.dev e o
+volume de chamadas ao Gemini na etiquetagem -- nao CPU local.
+
+RODA UMA VEZ
+------------
+E' idempotente pela chave (vestibular, ano, numero): rodar de nome' nunca
+duplica, so' soma em "ja existiam". Rodar so' --so-etiquetar depois de
+importar mais fontes tambem e' seguro (so' pega o que ainda esta sem
+etiqueta).
+
+COMO RODAR CONTRA O TURSO (producao)
+-------------------------------------
+Com CUPCAM_TURSO_URL e CUPCAM_TURSO_TOKEN definidas no ambiente (o comando
+exato de configuracao esta na Task 14). Sem `--sim`, o script SEMPRE mostra
+"Banco de destino: TURSO (producao)" e pede Enter antes de gravar -- e aborta
+se nao houver terminal interativo pra confirmar.
+
+USO
+    py tools/importar_questoes.py --fonte enem --anos 2019 2020 2021
+    py tools/importar_questoes.py --fonte bluex
+    py tools/importar_questoes.py --fonte todas --anos 2019 2020 --sim
+    py tools/importar_questoes.py --so-etiquetar --materia Matemática
+    py tools/importar_questoes.py --fonte enem --anos 2019 --limite 30 --sem-etiquetar --sim
+"""
+
+import argparse
+import json
+import os
+import sys
+import time
+import urllib.error
+import urllib.request
+from collections import Counter
+from dataclasses import dataclass, field
+
+# Permite rodar como script direto (`py tools/importar_questoes.py`), nao so'
+# como modulo (`py -m tools.importar_questoes`): executado direto, o Python
+# poe SO' a pasta tools/ no sys.path, e os imports de cupcam.* abaixo
+# quebrariam com ModuleNotFoundError sem a raiz do projeto tambem la'.
+_RAIZ_DO_PROJETO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if _RAIZ_DO_PROJETO not in sys.path:
+    sys.path.insert(0, _RAIZ_DO_PROJETO)
+
+from cupcam.ia import preferencias
+from cupcam.persistencia.banco import DB_PATH, usando_turso
+from cupcam.questoes import repositorio
+from cupcam.questoes.conversao import (
+    Descarte,
+    chave_bluex,
+    converter_bluex,
+    converter_enem,
+    imagens_do_bluex,
+    urls_de_imagem_do_enem,
+)
+from cupcam.questoes import etiquetagem
+
+USER_AGENT = "cupcam-importador"
+TIMEOUT_SEGUNDOS = 30
+
+ENEM_URL = "https://api.enem.dev/v1/exams/{ano}/questions"
+ENEM_PAGINA = 50
+
+BLUEX_URL = (
+    "https://datasets-server.huggingface.co/rows"
+    "?dataset=portuguese-benchmark-datasets/BLUEX&config=default&split=questions"
+)
+BLUEX_PAGINA = 100
+
+# 429 do enem.dev: espera fixa e tenta de novo, ate' este teto -- depois disso
+# desiste e deixa o erro subir (melhor parar visivelmente do que martelar a
+# API pra sempre).
+TENTATIVAS_429 = 5
+ESPERA_429_SEGUNDOS = 10
+
+
+@dataclass
+class Relatorio:
+    importadas: int = 0
+    ja_existiam: int = 0
+    descartes: Counter = field(default_factory=Counter)
+    imagens: int = 0
+    bytes_de_imagem: int = 0
+
+
+def _tipo_da_imagem(url):
+    """Tipo MIME pela extensao da URL. Sem extensao reconhecida, assume PNG."""
+    baixo = url.lower().split("?")[0]
+    if baixo.endswith(".png"):
+        return "image/png"
+    if baixo.endswith(".jpg") or baixo.endswith(".jpeg"):
+        return "image/jpeg"
+    return "image/png"
+
+
+def _apagar(ids):
+    if ids:
+        repositorio.apagar_imagens(ids)
+
+
+# --------------------------------------------------------------------------
+# ENEM
+# --------------------------------------------------------------------------
+
+def _cabecalho(cabecalhos, nome):
+    """Busca um cabecalho HTTP sem se importar com maiusc/minusc do nome."""
+    if not cabecalhos:
+        return None
+    alvo = nome.lower()
+    for chave, valor in cabecalhos.items():
+        if chave.lower() == alvo:
+            return valor
+    return None
+
+
+def _esperar_se_limite_zerado(cabecalhos, dormir):
+    """`X-Ratelimit-Remaining` = 0: espera o `X-Ratelimit-Reset` (em ms) antes
+
+    da PROXIMA chamada, pra nao estourar o limite do enem.dev.
+    """
+    restante = _cabecalho(cabecalhos, "X-Ratelimit-Remaining")
+    reset_ms = _cabecalho(cabecalhos, "X-Ratelimit-Reset")
+    if restante is None or reset_ms is None:
+        return
+    try:
+        if int(restante) <= 0:
+            dormir(max(int(reset_ms), 0) / 1000)
+    except (TypeError, ValueError):
+        pass  # cabecalho com lixo: nao trava a importacao por isso
+
+
+def _obter_pagina_enem(baixar_json, url, dormir):
+    """Uma pagina do enem.dev, com retry em 429 e espera pro rate limit."""
+    for tentativa in range(1, TENTATIVAS_429 + 1):
+        try:
+            dados, cabecalhos = baixar_json(url)
+        except urllib.error.HTTPError as erro:
+            if erro.code == 429 and tentativa < TENTATIVAS_429:
+                dormir(ESPERA_429_SEGUNDOS)
+                continue
+            raise
+        _esperar_se_limite_zerado(cabecalhos, dormir)
+        return dados
+    raise RuntimeError("enem.dev: 429 persistente apos varias tentativas")
+
+
+def _baixar_imagens_enem(item, baixar_bytes):
+    """Baixa e grava cada imagem do item. Levanta Descarte se alguma falhar,
+
+    apagando ANTES as que ja' tinham sido gravadas nesta mesma chamada (nao
+    fica imagem orfa pra tras).
+
+    Devolve (imagem_por_url, ids_gravados, bytes_totais).
+    """
+    imagem_por_url = {}
+    ids = []
+    total_bytes = 0
+    for url in urls_de_imagem_do_enem(item):
+        try:
+            dados, _ = baixar_bytes(url)
+        except OSError:
+            _apagar(ids)
+            raise Descarte("imagem nao baixada")
+        imagem_id = repositorio.gravar_imagem(dados, _tipo_da_imagem(url))
+        ids.append(imagem_id)
+        imagem_por_url[url] = imagem_id
+        total_bytes += len(dados)
+    return imagem_por_url, ids, total_bytes
+
+
+def _importar_item_enem(item, baixar_bytes, relatorio):
+    ano, numero = int(item["year"]), int(item["index"])
+    if repositorio.existe_questao("enem", ano, numero):
+        relatorio.ja_existiam += 1
+        return
+
+    ids = []
+    try:
+        imagem_por_url, ids, total_bytes = _baixar_imagens_enem(item, baixar_bytes)
+        questao = converter_enem(item, imagem_por_url)
+    except Descarte as descarte:
+        _apagar(ids)  # no-op se a imagem ja' foi apagada dentro de _baixar_imagens_enem
+        relatorio.descartes[descarte.motivo] += 1
+        return
+
+    questao_id = repositorio.gravar_questao(questao)
+    if questao_id is None:
+        # Corrida rara (mesma chave gravada entre a checagem e agora): desfaz
+        # a imagem em vez de deixa-la sem dono.
+        _apagar(ids)
+        relatorio.ja_existiam += 1
+        return
+
+    relatorio.importadas += 1
+    relatorio.imagens += len(ids)
+    relatorio.bytes_de_imagem += total_bytes
+
+
+def importar_enem(baixar_json, baixar_bytes, anos, limite=None, dormir=time.sleep):
+    relatorio = Relatorio()
+    for ano in anos:
+        offset = 0
+        while True:
+            if limite is not None and relatorio.importadas >= limite:
+                return relatorio
+            url = f"{ENEM_URL.format(ano=ano)}?limit={ENEM_PAGINA}&offset={offset}"
+            pagina = _obter_pagina_enem(baixar_json, url, dormir)
+            for item in pagina.get("questions", []):
+                if limite is not None and relatorio.importadas >= limite:
+                    return relatorio
+                _importar_item_enem(item, baixar_bytes, relatorio)
+            if not pagina.get("metadata", {}).get("hasMore"):
+                break
+            offset += ENEM_PAGINA
+    return relatorio
+
+
+# --------------------------------------------------------------------------
+# BLUEX
+# --------------------------------------------------------------------------
+
+def _importar_linha_bluex(linha, relatorio):
+    """R8: as imagens do BLUEX sao base64 EMBUTIDO na linha, nunca URL -- por
+
+    isso este fluxo nao usa `baixar_bytes` (ao contrario do ENEM). Cada linha
+    ja' traz os bytes; `imagens_do_bluex` so' decodifica e confere a
+    assinatura do arquivo.
+    """
+    chave = chave_bluex(linha)
+    if chave is not None and repositorio.existe_questao(*chave):
+        relatorio.ja_existiam += 1
+        return
+
+    try:
+        imagens = imagens_do_bluex(linha)
+    except Descarte as descarte:
+        # Base64 quebrado: nada foi gravado ainda, so' conta o descarte.
+        relatorio.descartes[descarte.motivo] += 1
+        return
+
+    ids = []
+    imagem_por_url = {}
+    total_bytes = 0
+    for chave_imagem, dados, mime in imagens:
+        imagem_id = repositorio.gravar_imagem(dados, mime)
+        ids.append(imagem_id)
+        imagem_por_url[chave_imagem] = imagem_id
+        total_bytes += len(dados)
+
+    try:
+        questao = converter_bluex(linha, imagem_por_url)
+    except Descarte as descarte:
+        _apagar(ids)
+        relatorio.descartes[descarte.motivo] += 1
+        return
+
+    questao_id = repositorio.gravar_questao(questao)
+    if questao_id is None:
+        _apagar(ids)
+        relatorio.ja_existiam += 1
+        return
+
+    relatorio.importadas += 1
+    relatorio.imagens += len(ids)
+    relatorio.bytes_de_imagem += total_bytes
+
+
+def importar_bluex(baixar_json, baixar_bytes, limite=None, dormir=time.sleep):
+    """`baixar_bytes` fica na assinatura por simetria com `importar_enem`, mas
+
+    NAO e' chamado (ver R8/`_importar_linha_bluex`): fica aqui documentado, e'
+    proposital, nao esquecimento.
+    """
+    del baixar_bytes
+    relatorio = Relatorio()
+    offset = 0
+    total_linhas = None
+    while total_linhas is None or offset < total_linhas:
+        if limite is not None and relatorio.importadas >= limite:
+            return relatorio
+        url = f"{BLUEX_URL}&offset={offset}&length={BLUEX_PAGINA}"
+        dados, _ = baixar_json(url)
+        total_linhas = dados.get("num_rows_total", 0)
+        linhas = [r["row"] for r in dados.get("rows", [])]
+        if not linhas:
+            break
+        for linha in linhas:
+            if limite is not None and relatorio.importadas >= limite:
+                return relatorio
+            _importar_linha_bluex(linha, relatorio)
+        offset += BLUEX_PAGINA
+    return relatorio
+
+
+# --------------------------------------------------------------------------
+# Etiquetagem
+# --------------------------------------------------------------------------
+
+def etiquetar(perguntar_ao_modelo, materia=None, limite=None):
+    """Etiqueta em lotes de `etiquetagem.TAMANHO_DO_LOTE`. `limite` conta questoes.
+
+    Para quando um lote inteiro volta sem NENHUMA etiqueta valida (resposta
+    ilegivel, ou so' nomes fora da lista fixa) -- sem isso um lote ruim faria o
+    laco pedir a mesma coisa pra sempre.
+    """
+    total = 0
+    while limite is None or total < limite:
+        tamanho = etiquetagem.TAMANHO_DO_LOTE if limite is None else min(
+            etiquetagem.TAMANHO_DO_LOTE, limite - total
+        )
+        lote = repositorio.questoes_sem_etiqueta(tamanho, materia)
+        if not lote:
+            break
+
+        resposta = perguntar_ao_modelo(etiquetagem.montar_prompt(lote))
+        etiquetas = etiquetagem.interpretar_resposta(resposta, lote)
+        if not etiquetas:
+            break
+
+        for questao_id, dados in etiquetas.items():
+            try:
+                repositorio.gravar_etiquetas(questao_id, dados["materia"], dados["assuntos"])
+            except ValueError:
+                continue
+            total += 1
+    return total
+
+
+# --------------------------------------------------------------------------
+# Baixadores reais (usados so' pela CLI -- os testes injetam os proprios)
+# --------------------------------------------------------------------------
+
+def _baixar_json_real(url):
+    requisicao = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+    with urllib.request.urlopen(requisicao, timeout=TIMEOUT_SEGUNDOS) as resposta:
+        cabecalhos = dict(resposta.headers)
+        dados = json.loads(resposta.read().decode("utf-8"))
+    return dados, cabecalhos
+
+
+def _baixar_bytes_real(url):
+    # urllib.error.HTTPError/URLError (e socket.timeout) sao subclasse de
+    # OSError: qualquer falha de rede aqui ja' satisfaz o contrato de
+    # `baixar_bytes` ("levanta OSError quando falha") sem conversao extra.
+    requisicao = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+    with urllib.request.urlopen(requisicao, timeout=TIMEOUT_SEGUNDOS) as resposta:
+        cabecalhos = dict(resposta.headers)
+        dados = resposta.read()
+    return dados, cabecalhos
+
+
+def _perguntar_ao_modelo_real(prompt):
+    chave = os.environ.get("GEMINI_API_KEY", "").strip()
+    if not chave:
+        raise SystemExit(
+            "GEMINI_API_KEY nao definida no ambiente -- necessaria pra etiquetar."
+        )
+    from google import genai
+
+    modelo = preferencias.ler_modelo()
+    cliente = genai.Client(api_key=chave)
+    resposta = cliente.models.generate_content(model=modelo, contents=[prompt])
+    return resposta.text
+
+
+# --------------------------------------------------------------------------
+# CLI
+# --------------------------------------------------------------------------
+
+def _confirmar_destino(sim):
+    if usando_turso():
+        print("Banco de destino: TURSO (producao)")
+    else:
+        print(f"Banco de destino: LOCAL ({DB_PATH})")
+    if sim:
+        return
+    if not sys.stdin.isatty():
+        raise SystemExit(
+            "Sem terminal interativo pra confirmar -- rode de novo com --sim."
+        )
+    input("Pressione Enter para continuar, Ctrl+C para cancelar... ")
+
+
+def _imprimir_relatorio_de_importacao(nome, r):
+    if r is None:
+        return
+    print(f"\n--- {nome} ---")
+    print(f"  importadas:  {r.importadas}")
+    print(f"  ja existiam: {r.ja_existiam}")
+    for motivo, quantidade in sorted(r.descartes.items()):
+        print(f"  descarte ({motivo}): {quantidade}")
+    print(f"  imagens: {r.imagens} ({r.bytes_de_imagem / 1024 / 1024:.2f} MB)")
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(
+        description="Importa questoes de vestibular (ENEM/BLUEX) pro banco de questoes."
+    )
+    parser.add_argument("--fonte", choices=["enem", "bluex", "todas"], default="todas")
+    parser.add_argument(
+        "--anos", type=int, nargs="+",
+        help="anos do ENEM a importar (obrigatorio se --fonte inclui enem)",
+    )
+    parser.add_argument("--limite", type=int, help="teto de questoes NOVAS importadas/etiquetadas")
+    parser.add_argument("--so-etiquetar", action="store_true", help="pula a importacao, so' etiqueta")
+    parser.add_argument("--sem-etiquetar", action="store_true", help="importa mas nao etiqueta")
+    parser.add_argument("--materia", help="etiqueta so' questoes desta materia")
+    parser.add_argument("--sim", action="store_true", help="pula a confirmacao do destino")
+    argumentos = parser.parse_args(argv)
+
+    if argumentos.so_etiquetar and argumentos.sem_etiquetar:
+        parser.error("--so-etiquetar e --sem-etiquetar juntos nao fazem nada")
+
+    precisa_do_enem = argumentos.fonte in ("enem", "todas") and not argumentos.so_etiquetar
+    if precisa_do_enem and not argumentos.anos:
+        parser.error("--anos e' obrigatorio pra importar do ENEM")
+
+    _confirmar_destino(argumentos.sim)
+
+    relatorio_enem = relatorio_bluex = None
+    if not argumentos.so_etiquetar:
+        if argumentos.fonte in ("enem", "todas"):
+            relatorio_enem = importar_enem(
+                _baixar_json_real, _baixar_bytes_real, argumentos.anos, limite=argumentos.limite
+            )
+        if argumentos.fonte in ("bluex", "todas"):
+            relatorio_bluex = importar_bluex(
+                _baixar_json_real, _baixar_bytes_real, limite=argumentos.limite
+            )
+
+    etiquetadas = 0
+    if not argumentos.sem_etiquetar:
+        etiquetadas = etiquetar(
+            _perguntar_ao_modelo_real, materia=argumentos.materia, limite=argumentos.limite
+        )
+
+    _imprimir_relatorio_de_importacao("ENEM", relatorio_enem)
+    _imprimir_relatorio_de_importacao("BLUEX", relatorio_bluex)
+    print(f"\netiquetadas nesta rodada: {etiquetadas}")
+    # Teto alto de proposito: e' UMA consulta final de relatorio, nao um
+    # round-trip por item (ver a restricao de performance da task).
+    restantes = len(repositorio.questoes_sem_etiqueta(1_000_000, argumentos.materia))
+    print(f"sem etiqueta restantes:  {restantes}")
+
+
+if __name__ == "__main__":
+    sys.exit(main())

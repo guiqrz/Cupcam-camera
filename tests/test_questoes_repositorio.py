@@ -63,6 +63,24 @@ def test_gravar_etiquetas_recusa_nome_fora_da_lista(banco_temporario):
         repositorio.gravar_etiquetas(a, "Matemática", ["Astrologia"])
 
 
+def test_apagar_imagens_remove_do_banco(banco_temporario):
+    a = repositorio.gravar_imagem(b"img-a", "image/png")
+    b = repositorio.gravar_imagem(b"img-b", "image/png")
+    c = repositorio.gravar_imagem(b"img-c", "image/png")
+
+    repositorio.apagar_imagens([a, b])
+
+    assert repositorio.imagem(a) is None
+    assert repositorio.imagem(b) is None
+    assert repositorio.imagem(c) == {"bytes": b"img-c", "tipo": "image/png"}
+
+
+def test_apagar_imagens_com_lista_vazia_nao_faz_nada(banco_temporario):
+    img = repositorio.gravar_imagem(b"img", "image/png")
+    repositorio.apagar_imagens([])
+    assert repositorio.imagem(img) == {"bytes": b"img", "tipo": "image/png"}
+
+
 def test_trecho_tira_marcadores_e_corta_em_280():
     texto = "Início [[imagem:4]] **negrito** " + "x" * 400
     saida = repositorio.trecho(texto)

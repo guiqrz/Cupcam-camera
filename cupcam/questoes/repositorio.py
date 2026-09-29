@@ -40,6 +40,20 @@ def gravar_imagem(dados, tipo):
         ).lastrowid
 
 
+def apagar_imagens(ids):
+    """Apaga imagens pelo id. Usado pelo importador pra desfazer imagem orfa
+
+    (gravada antes da questao ser descartada na conversao) -- sem isto o banco
+    acumularia bytes de imagem sem dono, nunca referenciados por questao nenhuma.
+    """
+    if not ids:
+        return
+    inicializar_banco()
+    with get_connection() as conn:
+        placeholders = ','.join('?' * len(ids))
+        conn.execute(f"DELETE FROM questao_imagens WHERE id IN ({placeholders})", list(ids))
+
+
 def existe_questao(vestibular, ano, numero):
     inicializar_banco()
     with get_connection() as conn:

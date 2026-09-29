@@ -208,6 +208,30 @@ def imagens_do_bluex(linha):
     return imagens
 
 
+def chave_bluex(linha):
+    """(vestibular, ano, numero) a partir do id da linha, ou None se nao bate.
+
+    So' o suficiente pra `tools/importar_questoes.py` checar idempotencia
+    (`repositorio.existe_questao`) ANTES de baixar/gravar imagem -- nao valida
+    o resto da linha (isso e' `converter_bluex`, chamado depois). Reusa a MESMA
+    regex de `converter_bluex` de proposito: reescrever o parsing do id em dois
+    lugares e' como duas fontes de verdade divergem sem ninguem notar.
+
+    Dia 2+ (`_dayN`, N>1) devolve None: essa linha nunca deve casar com uma
+    questao ja' existente pela chave (vestibular, ano, numero) -- ela e' sempre
+    NOVA (ou um descarte de "numero repetido na origem", decidido por
+    `converter_bluex`), nunca um "ja existia".
+    """
+    origem = _ID_BLUEX.match(linha.get("id") or "")
+    if origem is None:
+        return None
+    dia = origem.group(4)
+    if dia is not None and int(dia) > 1:
+        return None
+    vestibular = "fuvest" if origem.group(1) == "USP" else "unicamp"
+    return vestibular, int(origem.group(2)), int(origem.group(3))
+
+
 def converter_bluex(linha, imagem_por_url):
     from cupcam.questoes.assuntos import MATERIA_BLUEX
 
