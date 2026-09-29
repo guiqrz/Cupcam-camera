@@ -1714,4 +1714,4 @@ def test_banco_na_versao_22_ganha_o_indice_da_chamada_mesmo_com_duplicata(banco_
 def test_migracao_do_indice_da_chamada_e_a_23a(banco_temporario):
     """Migracao nova vai no FIM: as anteriores ja' rodaram em bancos reais."""
     assert banco._MIGRACOES[22] is banco._migrar_indice_da_chamada
-    assert len(banco._MIGRACOES) == 23
+    assert len(banco._MIGRACOES) == 24

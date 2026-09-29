@@ -825,6 +825,41 @@ A câmera grava a aula **no notebook** (Wi-Fi que cai não perde dado) e o site 
 
 Subir na mão (aulas recentes + pendentes): `py -m tools.sincronizar_turso` (ou `--conferir` pra comparar os dois lados).
 
+## 📝 Lista de exercícios do Cup AI
+
+O professor pede no chat — *"monta 10 questões de probabilidade pro 3º ano"* ou *"uma lista com base nestas aulas"* — e o Cup AI monta a lista **só com questões reais de vestibular**, de um banco próprio. Aparece um cartão na conversa: dá pra tirar questão no ✕ ou pedir *"troca a 3"*, e baixar **Lista** e **Gabarito** em **PDF** ou **Word**.
+
+| O que | Como funciona |
+|---|---|
+| 🏛️ De onde vêm as questões | ENEM 2009–2023 (enem.dev) + Fuvest e Unicamp (BLUEX), com as imagens das provas |
+| 🤖 O que a IA faz | Escolhe e ordena ids do banco. **Nunca escreve questão** |
+| 🔎 Busca por assunto | Etiquetas geradas uma vez na importação, só de uma lista fixa (`cupcam/questoes/assuntos.py`) |
+| 🙅 Assunto que o banco não tem | O Cup AI **diz** que faltou, não completa com outra coisa |
+| 📄 O arquivo | Montado pelo banco (nunca pelo texto do chat), sem nenhum dado de aluno |
+
+### Importar o banco (uma vez)
+
+Roda **fora do chat**, num PowerShell normal, na pasta `projeto_Cupcam`. Leva uns 20–30 min de download e depois a etiquetagem pelo Gemini (precisa da `GEMINI_API_KEY` no `.env`):
+
+```powershell
+py tools/importar_questoes.py --fonte todas
+```
+
+- O script mostra **qual banco vai receber** (`TURSO (producao)` ou `LOCAL`) e espera Enter.
+- Pode parar e rodar de novo: ele **só completa o que falta**.
+- No fim, imprime o relatório: questões por vestibular, descartadas por motivo (sem gabarito, imagem quebrada…), imagens e MB, e quantas ficaram sem assunto.
+- Outras opções: `--fonte enem --anos 2019 2020`, `--limite 30` pra testar, `--sem-etiquetar`, `--so-etiquetar`, `--materia Física`.
+
+### Créditos e licenças
+
+| Fonte | Licença / observação |
+|---|---|
+| **INEP/ENEM, Fuvest, Comvest/Unicamp** | Autores das provas. Cada questão sai com a fonte (`ENEM 2019 · Questão 142`) |
+| **[enem.dev](https://enem.dev)** | GPL-2.0 |
+| **BLUEX** (arXiv 2307.05410) | Sem licença explícita no GitHub nem no Hugging Face. Uso educacional, citando a fonte em cada questão — decisão consciente do dono do projeto (27/09/2026) |
+
+O rodapé de todo arquivo diz: *"Questões: INEP/ENEM, Fuvest, Comvest/Unicamp. Dados: enem.dev, BLUEX."*
+
 ## Critérios de aceitação
 
 Checklist verificado em 03/07/2026 e revisado em 06/07/2026, com base no escopo descrito neste README e nas regras de privacidade do projeto.

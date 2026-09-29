@@ -32,6 +32,7 @@ turso-serverless==0.1.0         # DB-API 2.0 igual ao sqlite3; escolhido em 19/0
 # --- Exportacao (PDF/PPTX das rotas de material) ---
 fpdf2==2.8.7
 python-pptx==1.0.2
+python-docx==1.2.0              # .docx da lista de exercicios (27/09/2026, aprovado pelo usuario)
 
 # --- Cup AI ---
 google-genai==2.16.0            # importado dentro da funcao em cupcam/ia/chat.py,

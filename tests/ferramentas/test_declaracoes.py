@@ -52,6 +52,12 @@ def test_a_lista_de_ferramentas_e_fechada():
     Cada uma e' UMA ferramenta com parametro `acao`, e nao tres ou quatro
     separadas — cada declaracao custa ~367 tokens, e o modelo escolhe pior entre
     muitas ferramentas quase iguais do que entre uma com acoes nomeadas.
+
+    listar_assuntos, buscar_questoes e montar_lista_de_exercicios entraram em
+    27/09/2026 (Task 7 da lista de exercicios): as duas primeiras nunca chamam
+    IA, so' leem o banco de questoes (mesmo principio de
+    buscar_conteudo_das_aulas); a terceira so' grava ids que buscar_questoes
+    ja devolveu, nunca escreve uma questao.
     """
     assert {d["name"] for d in ferramentas.declaracoes()} == {
         "listar_turmas", "listar_alunos", "buscar_aluno", "ver_grade",
@@ -59,6 +65,7 @@ def test_a_lista_de_ferramentas_e_fechada():
         "cadastrar_alunos", "editar_aluno", "criar_turma", "adicionar_aulas",
         "gerenciar_agenda", "gerenciar_plano", "gerenciar_lembretes",
         "consultar_historico", "gerar_material_adaptado",
+        "listar_assuntos", "buscar_questoes", "montar_lista_de_exercicios",
     }
 
 
