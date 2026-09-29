@@ -34,3 +34,21 @@ def test_mais_de_tres_assuntos_fica_nos_tres_primeiros_validos():
                '"Porcentagem", "Conjuntos"]}}'
     assert etiquetagem.interpretar_resposta(resposta, LOTE)[1]["assuntos"] == [
         "Probabilidade", "Estatística", "Porcentagem"]
+
+
+def test_trailing_text_com_brace_nao_quebra_o_parser():
+    resposta = '{"1": {"materia": "Matemática", "assuntos": ["Probabilidade"]}} Obrigado! {}'
+    resultado = etiquetagem.interpretar_resposta(resposta, LOTE)
+    assert resultado == {
+        1: {"materia": "Matemática", "assuntos": ["Probabilidade"]},
+    }
+
+
+def test_assuntos_escalar_e_ignorado_mas_outro_id_valido_passa():
+    resposta = '{"1": {"materia": "Matemática", "assuntos": 5}, ' \
+               '"2": {"materia": "Inglês", "assuntos": ["Inferência"]}}'
+    resultado = etiquetagem.interpretar_resposta(resposta, LOTE)
+    assert resultado == {
+        2: {"materia": "Inglês", "assuntos": ["Inferência"]},
+    }
+    assert 1 not in resultado

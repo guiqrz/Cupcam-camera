@@ -22,30 +22,34 @@ def montar_prompt(lote):
         f"- {materia}: " + "; ".join(nomes) for materia, nomes in vocabulario.ASSUNTOS.items()
     )
     questoes = "\n\n".join(
-        f'"{q["id"]}" (area: {q.get("area") or "?"}; materia sugerida: {q.get("materia") or "?"}): '
+        f'"{q["id"]}" (área: {q.get("area") or "?"}; matéria sugerida: {q.get("materia") or "?"}): '
         f'{trecho(q["enunciado"], 1200)}'
         for q in lote
     )
     return (
-        "Classifique cada questao de vestibular abaixo em UMA materia e de 1 a 3 assuntos.\n"
-        "Use APENAS nomes desta lista, escritos exatamente como estao:\n"
+        "Classifique cada questão de vestibular abaixo em UMA matéria e de 1 a 3 assuntos.\n"
+        "Use APENAS nomes desta lista, escritos exatamente como estão:\n"
         f"{lista}\n\n"
-        "Responda SO' com um objeto JSON: "
+        "Responda SÓ com um objeto JSON: "
         '{"<id>": {"materia": "...", "assuntos": ["..."]}}. '
-        "Se nao souber classificar uma questao, deixe-a fora do JSON.\n\n"
-        f"Questoes:\n{questoes}"
+        "Se não souber classificar uma questão, deixe-a fora do JSON.\n\n"
+        f"Questões:\n{questoes}"
     )
 
 
 def interpretar_resposta(texto, lote):
-    corpo = re.search(r"\{.*\}", texto or "", re.S)
-    if corpo is None:
-        return {}
-    try:
-        dados = json.loads(corpo.group(0))
-    except json.JSONDecodeError:
-        return {}
-    if not isinstance(dados, dict):
+    # Encontra o primeiro objeto JSON valido iterando sobre posicoes de "{"
+    dados = None
+    decoder = json.JSONDecoder()
+    for pos in (m.start() for m in re.finditer(r"\{", texto or "")):
+        try:
+            dados, _ = decoder.raw_decode(texto, pos)
+            if isinstance(dados, dict):
+                break
+        except json.JSONDecodeError:
+            continue
+
+    if dados is None or not isinstance(dados, dict):
         return {}
 
     ids_do_lote = {q["id"] for q in lote}
@@ -60,8 +64,14 @@ def interpretar_resposta(texto, lote):
         materia = vocabulario.materia_valida(str(valor.get("materia") or ""))
         if materia is None:
             continue
+
+        # Valida que assuntos eh uma lista, nao um escalar
+        assuntos_raw = valor.get("assuntos")
+        if not isinstance(assuntos_raw, list):
+            continue
+
         validos = []
-        for nome in valor.get("assuntos") or []:
+        for nome in assuntos_raw:
             oficial = vocabulario.assunto_valido(materia, str(nome))
             if oficial and oficial not in validos:
                 validos.append(oficial)
