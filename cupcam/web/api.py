@@ -63,6 +63,7 @@ from cupcam.ia import resumo_do_aluno
 from cupcam.ia import lousa as lousa_ia
 from cupcam.ia import modelos as ia_modelos
 from cupcam.ia import preferencias as ia_preferencias
+from cupcam.questoes import listas as listas_exercicios
 from cupcam.gestao import aulas as gestao_aulas
 from cupcam.gestao import fichas
 from cupcam.gestao import agenda as gestao_agenda
@@ -2498,7 +2499,24 @@ async def perguntar_ao_assistente(
     ):
         anexos_pendentes.limpar(conversa_id)
 
-    ia_conversas.adicionar_mensagem(conversa_id, "assistente", resultado["resposta"])
+    # A resposta que montou uma lista de exercicios guarda o id dela: e' o que
+    # faz o cartao da lista reaparecer quando o professor reabre a conversa.
+    # A ferramenta nao sabe em que conversa esta' (executar() nao recebe esse
+    # contexto), entao quem liga as duas coisas e' esta rota.
+    lista_id = next(
+        (
+            acao["resultado"].get("lista_id")
+            for acao in reversed(resultado.get("acoes", []))
+            if acao.get("ferramenta") == "montar_lista_de_exercicios"
+            and acao.get("resultado", {}).get("ok")
+        ),
+        None,
+    )
+    if lista_id is not None:
+        listas_exercicios.vincular_a_conversa(lista_id, conversa_id)
+    ia_conversas.adicionar_mensagem(
+        conversa_id, "assistente", resultado["resposta"], lista_exercicios_id=lista_id
+    )
     return resultado
 
 
@@ -2964,3 +2982,47 @@ def exportar_material(corpo: dict = Body(...)):
         media_type=tipo_de_midia,
         headers={"Content-Disposition": f'attachment; filename="{nome}"'},
     )
+
+
+# --- Rotas das listas de exercicios do Cup AI (Task 8, 27/09/2026) -----------
+#
+# CRUD mora em cupcam/questoes/listas.py; aqui e' so' a casca HTTP. O PATCH tem
+# uma regra que nao existe em `atualizar_questoes`: so' aceita remover ou
+# reordenar ids que JA' estao na lista. Id novo vira 422 — sem isto a tela
+# seria um jeito de enfiar id arbitrario na lista por fora do Cup AI.
+
+
+class AtualizarQuestoesDaLista(BaseModel):
+    questao_ids: list[int]
+
+
+@app.get("/listas/{lista_id}")
+@_uma_conexao_por_requisicao
+def buscar_lista_de_exercicios(lista_id: int):
+    lista = listas_exercicios.buscar_lista(lista_id)
+    if lista is None:
+        raise HTTPException(status_code=404, detail=f"lista {lista_id} nao existe")
+    return lista
+
+
+@app.patch("/listas/{lista_id}")
+def atualizar_lista_de_exercicios(lista_id: int, corpo: AtualizarQuestoesDaLista):
+    lista = listas_exercicios.buscar_lista(lista_id)
+    if lista is None:
+        raise HTTPException(status_code=404, detail=f"lista {lista_id} nao existe")
+
+    ids_atuais = {q["id"] for q in lista["questoes"]}
+    ids_novos = [i for i in corpo.questao_ids if i not in ids_atuais]
+    if ids_novos:
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                "só é possível remover ou reordenar questões por aqui; peça ao "
+                f"Cup AI para trocar. ids novos: {ids_novos}"
+            ),
+        )
+
+    try:
+        return listas_exercicios.atualizar_questoes(lista_id, corpo.questao_ids)
+    except listas_exercicios.IdsInvalidosError as erro:
+        raise HTTPException(status_code=422, detail=str(erro)) from erro

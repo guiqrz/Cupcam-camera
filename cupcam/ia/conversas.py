@@ -6,6 +6,7 @@ mais recentes vai pro modelo — ver JANELA_MENSAGENS.
 """
 
 from cupcam.persistencia.banco import get_connection
+from cupcam.questoes import listas as listas_exercicios
 
 # 10 trocas = 20 mensagens (pergunta + resposta). O modelo nao tem memoria: cada
 # pergunta reenvia o contexto inteiro, entao sem corte o custo de uma conversa
@@ -67,8 +68,8 @@ def buscar_conversa(conversa_id):
             return None
 
         mensagens = conn.execute(
-            "SELECT id, papel, texto, criada_em, anexos FROM conversa_mensagens "
-            "WHERE conversa_id = ? ORDER BY id",
+            "SELECT id, papel, texto, criada_em, anexos, lista_exercicios_id "
+            "FROM conversa_mensagens WHERE conversa_id = ? ORDER BY id",
             (conversa_id,),
         ).fetchall()
 
@@ -83,7 +84,7 @@ def buscar_conversa(conversa_id):
     return resultado
 
 
-def adicionar_mensagem(conversa_id, papel, texto, anexos=None):
+def adicionar_mensagem(conversa_id, papel, texto, anexos=None, lista_exercicios_id=None):
     """Grava uma mensagem e traz a conversa pro topo da lista.
 
     `anexos` e' uma lista de ROTULOS ("prova.pdf", "Aula 31/07") — nunca o
@@ -92,6 +93,11 @@ def adicionar_mensagem(conversa_id, papel, texto, anexos=None):
     nunca persistir o que foi enviado.
 
     Lista vazia vira NULL, igual a ausencia: os dois querem dizer "sem anexo".
+
+    `lista_exercicios_id` liga a resposta do assistente a' lista de exercicios
+    que ela montou (Task 8) — e' o que faz o cartao da lista reaparecer quando
+    o professor reabre a conversa. So' a rota do chat preenche isto; o resto do
+    projeto continua chamando esta funcao sem o parametro.
     """
     if papel not in _PAPEIS_VALIDOS:
         raise ValueError(f"papel invalido: {papel!r}")
@@ -101,9 +107,9 @@ def adicionar_mensagem(conversa_id, papel, texto, anexos=None):
     with get_connection() as conn:
         cursor = conn.execute(
             "INSERT INTO conversa_mensagens "
-            "(conversa_id, papel, texto, criada_em, anexos) "
-            "VALUES (?, ?, ?, datetime('now', 'localtime'), ?)",
-            (conversa_id, papel, texto, rotulos),
+            "(conversa_id, papel, texto, criada_em, anexos, lista_exercicios_id) "
+            "VALUES (?, ?, ?, datetime('now', 'localtime'), ?, ?)",
+            (conversa_id, papel, texto, rotulos, lista_exercicios_id),
         )
         conn.execute(
             "UPDATE conversas SET atualizada_em = datetime('now', 'localtime') "
@@ -113,19 +119,47 @@ def adicionar_mensagem(conversa_id, papel, texto, anexos=None):
         return cursor.lastrowid
 
 
+def _bloco_da_lista(lista_id):
+    """Bloco textual com a lista ATUAL (nao a de quando a mensagem foi gravada):
+
+    se o professor tirou uma questao pelo X do cartao depois, o modelo precisa
+    saber o estado de agora pra entender o que e' "a questao 3" numa pergunta
+    seguinte. `lista_id` referencia uma linha que `vincular_a_conversa` sempre
+    grava antes desta funcao rodar, mas o banco pode ter sido editado na mao —
+    lista sumida vira string vazia, e a mensagem some por conta propria.
+    """
+    lista = listas_exercicios.buscar_lista(lista_id)
+    if lista is None:
+        return ""
+    itens = "; ".join(
+        f"{q['numero']}) {q['fonte']} (id {q['id']})" for q in lista["questoes"]
+    )
+    return f"\n[Lista de exercícios montada: {itens}]"
+
+
 def historico_para_prompt(conversa_id):
     """Ultimas JANELA_MENSAGENS mensagens, em ordem cronologica.
 
     O SELECT pega as mais recentes (DESC + LIMIT) e a lista e' invertida no fim:
     o modelo precisa ler a conversa na ordem em que aconteceu.
+
+    Mensagem do assistente com lista_exercicios_id ganha, no fim do texto, um
+    bloco com a lista atual — ver _bloco_da_lista.
     """
     with get_connection() as conn:
         linhas = conn.execute(
-            "SELECT papel, texto FROM conversa_mensagens "
+            "SELECT papel, texto, lista_exercicios_id FROM conversa_mensagens "
             "WHERE conversa_id = ? ORDER BY id DESC LIMIT ?",
             (conversa_id, JANELA_MENSAGENS),
         ).fetchall()
-    return [dict(linha) for linha in reversed(linhas)]
+
+    historico = []
+    for linha in reversed(linhas):
+        texto = linha["texto"]
+        if linha["papel"] == "assistente" and linha["lista_exercicios_id"] is not None:
+            texto += _bloco_da_lista(linha["lista_exercicios_id"])
+        historico.append({"papel": linha["papel"], "texto": texto})
+    return historico
 
 
 def apagar_conversa(conversa_id):
