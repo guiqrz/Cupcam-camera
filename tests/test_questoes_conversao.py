@@ -158,6 +158,30 @@ def test_imagem_do_bluex_com_base64_lixo_descarta_por_imagem_quebrada():
     assert erro.value.motivo == "imagem quebrada"
 
 
+def test_imagens_do_bluex_aceita_base64_com_espaco_e_quebra_de_linha():
+    # `validate=True` rejeita ate' whitespace por sinal invalido -- mas base64
+    # em MIME (RFC 2045) costuma vir quebrado de 76 em 76 colunas. Tirar o
+    # espaco/quebra ANTES de validar e' o que evita descartar imagem BOA.
+    quebrado = " " + PNG_1X1[:20] + "\n" + PNG_1X1[20:] + " "
+    linha = {**BLUEX_REAL, "id": "USP_2021_58", "has_associated_images": True,
+             "associated_images": [quebrado]}
+    imagens = conversao.imagens_do_bluex(linha)
+    assert len(imagens) == 1
+    assert imagens[0][1] == base64.b64decode(PNG_1X1)
+    assert imagens[0][2] == "image/png"
+
+
+def test_bluex_sem_id_descarta_formato_desconhecido_em_vez_de_keyerror():
+    linha = {**BLUEX_REAL, "id": None, "has_associated_images": True,
+             "associated_images": [PNG_1X1]}
+    with pytest.raises(conversao.Descarte) as erro:
+        conversao.urls_de_imagem_do_bluex(linha)
+    assert erro.value.motivo == "formato desconhecido"
+    with pytest.raises(conversao.Descarte) as erro:
+        conversao.imagens_do_bluex(linha)
+    assert erro.value.motivo == "formato desconhecido"
+
+
 def test_bluex_day2_descarta_numero_repetido_e_day1_converte_normal():
     dia1 = conversao.converter_bluex({**BLUEX_REAL, "id": "UNICAMP_2021_47_day1"}, {})
     assert (dia1["vestibular"], dia1["ano"], dia1["numero"]) == ("unicamp", 2021, 47)

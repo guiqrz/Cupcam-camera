@@ -145,6 +145,18 @@ def _lista_python(valor):
     return lido if isinstance(lido, list) else []
 
 
+def _id_da_linha(linha):
+    """Acesso defensivo ao id: sem ele nao da pra montar a chave sintetica nem
+
+    saber o vestibular/ano/numero (e' o mesmo campo que `converter_bluex` usa
+    com `_ID_BLUEX`) -- formato desconhecido, nunca KeyError.
+    """
+    id_ = linha.get("id")
+    if not id_:
+        raise Descarte("formato desconhecido")
+    return id_
+
+
 def urls_de_imagem_do_bluex(linha):
     """Uma chave sintetica por imagem, na ordem de `associated_images`.
 
@@ -153,8 +165,9 @@ def urls_de_imagem_do_bluex(linha):
     posicao dela na linha, pro importador povoar `imagem_por_url` e
     `converter_bluex` achar a imagem certa.
     """
+    id_ = _id_da_linha(linha)
     quantidade = len(_lista_python(linha.get("associated_images")))
-    return [f"bluex:{linha['id']}:{i}" for i in range(quantidade)]
+    return [f"bluex:{id_}:{i}" for i in range(quantidade)]
 
 
 def imagens_do_bluex(linha):
@@ -167,11 +180,20 @@ def imagens_do_bluex(linha):
     conhecida e' "imagem quebrada" -- mesmo motivo do enem.dev pra imagem
     corrompida, porque o problema e' o mesmo (a imagem que a questao precisa
     nao esta usavel).
+
+    O base64 chega sem espaco/quebra de linha na maioria das linhas, mas o
+    `validate=True` do `b64decode` rejeita ate' um "\n" no meio de um base64
+    por sinal valido -- e' assim que RFC 2045 (MIME) costuma vir, quebrado a
+    cada 76 colunas. Tirar o whitespace ANTES de validar evita descartar
+    imagem boa por causa da formatacao, sem abrir mao de pegar lixo de
+    verdade (caracter invalido continua estourando `binascii.Error`).
     """
+    id_ = _id_da_linha(linha)
     imagens = []
     for i, codificado in enumerate(_lista_python(linha.get("associated_images"))):
+        limpo = "".join(str(codificado).split())
         try:
-            dados = base64.b64decode(str(codificado), validate=True)
+            dados = base64.b64decode(limpo, validate=True)
         except (ValueError, binascii.Error):
             raise Descarte("imagem quebrada")
         if dados.startswith(_ASSINATURA_PNG):
@@ -182,7 +204,7 @@ def imagens_do_bluex(linha):
             mime = "image/gif"
         else:
             raise Descarte("imagem quebrada")
-        imagens.append((f"bluex:{linha['id']}:{i}", dados, mime))
+        imagens.append((f"bluex:{id_}:{i}", dados, mime))
     return imagens
 
 
