@@ -178,7 +178,9 @@ CREATE TABLE IF NOT EXISTS conversa_mensagens (
     papel       TEXT NOT NULL,
     texto       TEXT NOT NULL,
     criada_em   TEXT NOT NULL,
-    anexos      TEXT
+    anexos      TEXT,
+    -- lista de exercicios que esta resposta montou (27/09/2026); NULL nas demais
+    lista_exercicios_id INTEGER
 );
 
 -- Quadro capturado no modo Lousa: a foto do que o professor escreveu, e o
@@ -553,6 +555,58 @@ CREATE TABLE IF NOT EXISTS tentativas_login_falhas (
 
 CREATE INDEX IF NOT EXISTS idx_tentativas_login_ip
     ON tentativas_login_falhas (ip, ocorrido_em);
+
+-- Banco de questoes de vestibular (27/09/2026, lista de exercicios do Cup AI).
+-- Importado UMA vez por tools/importar_questoes.py (ENEM via enem.dev, Fuvest
+-- e Unicamp via BLUEX). So' da NUVEM: ver TABELAS_SO_DA_NUVEM.
+--
+-- `enunciado` guarda o texto com marcadores [[imagem:ID]] onde as figuras
+-- entram; `alternativas` e' JSON [{letra, texto, imagem_id}] de A a E.
+-- `etiquetada_em` NULL = sem assunto ainda, e a questao fica FORA da busca.
+CREATE TABLE IF NOT EXISTS questoes (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    vestibular    TEXT NOT NULL CHECK (vestibular IN ('enem','fuvest','unicamp')),
+    ano           INTEGER NOT NULL,
+    numero        INTEGER NOT NULL,
+    area          TEXT,
+    materia       TEXT,
+    enunciado     TEXT NOT NULL,
+    alternativas  TEXT NOT NULL,
+    gabarito      TEXT NOT NULL CHECK (gabarito IN ('A','B','C','D','E')),
+    fonte_dataset TEXT NOT NULL CHECK (fonte_dataset IN ('enem.dev','bluex')),
+    importada_em  TEXT NOT NULL,
+    etiquetada_em TEXT
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_questoes_origem ON questoes (vestibular, ano, numero);
+
+CREATE TABLE IF NOT EXISTS questao_assuntos (
+    questao_id INTEGER NOT NULL REFERENCES questoes(id),
+    assunto    TEXT NOT NULL,
+    PRIMARY KEY (questao_id, assunto)
+);
+CREATE INDEX IF NOT EXISTS idx_questao_assuntos_assunto ON questao_assuntos (assunto);
+
+-- Imagens das PROVAS (graficos, figuras, mapas): 3a excecao autorizada a
+-- regra de nao persistir imagem (CLAUDE.md, 27/09/2026). So' de enem.dev e
+-- BLUEX -- nunca de camera, nunca de pessoa.
+CREATE TABLE IF NOT EXISTS questao_imagens (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    questao_id INTEGER REFERENCES questoes(id),
+    bytes      BLOB NOT NULL,
+    tipo       TEXT NOT NULL
+);
+
+-- Lista de exercicios montada pelo Cup AI. `questao_ids` e' JSON [id, ...] na
+-- ordem da lista. `conversa_id` e' preenchido pela rota da conversa depois da
+-- resposta (a ferramenta nao sabe em que conversa esta').
+CREATE TABLE IF NOT EXISTS listas_exercicios (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    conversa_id   INTEGER,
+    titulo        TEXT NOT NULL,
+    questao_ids   TEXT NOT NULL,
+    criada_em     TEXT NOT NULL,
+    atualizada_em TEXT NOT NULL
+);
 """
 
 
@@ -1706,6 +1760,73 @@ def _migrar_indice_da_chamada(conn):
     )
 
 
+# Os mesmos 7 comandos do bloco de questoes no SCHEMA, sem os comentarios --
+# repetidos aqui porque banco existente (Turso) so' os ganha pela migracao, o
+# SCHEMA so' roda pra banco NOVO.
+_BLOCOS_DO_BANCO_DE_QUESTOES = (
+    """
+    CREATE TABLE IF NOT EXISTS questoes (
+        id            INTEGER PRIMARY KEY AUTOINCREMENT,
+        vestibular    TEXT NOT NULL CHECK (vestibular IN ('enem','fuvest','unicamp')),
+        ano           INTEGER NOT NULL,
+        numero        INTEGER NOT NULL,
+        area          TEXT,
+        materia       TEXT,
+        enunciado     TEXT NOT NULL,
+        alternativas  TEXT NOT NULL,
+        gabarito      TEXT NOT NULL CHECK (gabarito IN ('A','B','C','D','E')),
+        fonte_dataset TEXT NOT NULL CHECK (fonte_dataset IN ('enem.dev','bluex')),
+        importada_em  TEXT NOT NULL,
+        etiquetada_em TEXT
+    )
+    """,
+    "CREATE UNIQUE INDEX IF NOT EXISTS idx_questoes_origem ON questoes (vestibular, ano, numero)",
+    """
+    CREATE TABLE IF NOT EXISTS questao_assuntos (
+        questao_id INTEGER NOT NULL REFERENCES questoes(id),
+        assunto    TEXT NOT NULL,
+        PRIMARY KEY (questao_id, assunto)
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_questao_assuntos_assunto ON questao_assuntos (assunto)",
+    """
+    CREATE TABLE IF NOT EXISTS questao_imagens (
+        id         INTEGER PRIMARY KEY AUTOINCREMENT,
+        questao_id INTEGER REFERENCES questoes(id),
+        bytes      BLOB NOT NULL,
+        tipo       TEXT NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS listas_exercicios (
+        id            INTEGER PRIMARY KEY AUTOINCREMENT,
+        conversa_id   INTEGER,
+        titulo        TEXT NOT NULL,
+        questao_ids   TEXT NOT NULL,
+        criada_em     TEXT NOT NULL,
+        atualizada_em TEXT NOT NULL
+    )
+    """,
+)
+
+
+def _migrar_banco_de_questoes(conn):
+    """Tabelas do banco de questoes e das listas + coluna na mensagem (27/09/2026).
+
+    Idempotente. Os CREATE sao os mesmos do SCHEMA (banco novo ja' nasce com
+    eles; banco existente, como o Turso, so' os ganha por aqui). A coluna
+    `lista_exercicios_id` liga a resposta do Cup AI a' lista que ela montou,
+    pra o cartao reaparecer quando o professor reabre a conversa.
+    """
+    for bloco in _BLOCOS_DO_BANCO_DE_QUESTOES:
+        conn.execute(bloco)
+    colunas = {
+        l["name"] for l in conn.execute("PRAGMA table_info(conversa_mensagens)").fetchall()
+    }
+    if "lista_exercicios_id" not in colunas:
+        conn.execute("ALTER TABLE conversa_mensagens ADD COLUMN lista_exercicios_id INTEGER")
+
+
 # AS MIGRACOES, NA ORDEM EM QUE RODAM.
 #
 # E' uma lista, e nao uma sequencia de chamadas soltas, por um motivo pratico: o
@@ -1753,6 +1874,7 @@ _MIGRACOES = (
     # `usuarios` sem `nome` em banco que ainda nao tinha a tabela.
     _migrar_nome_nos_usuarios,
     _migrar_indice_da_chamada,
+    _migrar_banco_de_questoes,
 )
 
 # A versao do schema que ESTE codigo sabe montar: uma por migracao registrada.

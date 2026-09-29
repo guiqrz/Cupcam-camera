@@ -57,8 +57,22 @@ TABELAS_DA_AULA = (
 # numa lista explicita (e nao so' ausentes das outras) pra
 # `recusar_tabela_so_da_nuvem` travar quem um dia tentar incluir uma delas —
 # foi o que aconteceu em e7fa5e1, e o sync apagava as contas da escola.
+#
+# Desde 28/09/2026 tambem o banco de questoes e as listas de exercicios,
+# gravados pela API na nuvem (e o banco de questoes, pelo importador rodado
+# contra o Turso). O banco de questoes tem ~460 MB: descer pro notebook seria
+# inviavel.
 TABELAS_SO_DA_NUVEM = frozenset(
-    {"usuarios", "tokens_login", "sessoes_login", "tentativas_login_falhas"}
+    {
+        "usuarios",
+        "tokens_login",
+        "sessoes_login",
+        "tentativas_login_falhas",
+        "questoes",
+        "questao_assuntos",
+        "questao_imagens",
+        "listas_exercicios",
+    }
 )
 
 # Metadado de cada banco sobre ele mesmo. Nunca viaja.
