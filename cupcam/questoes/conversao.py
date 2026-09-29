@@ -232,6 +232,34 @@ def chave_bluex(linha):
     return vestibular, int(origem.group(2)), int(origem.group(3))
 
 
+# O BLUEX marca ONDE a figura entra com "[IMAGE N]" (N = indice em
+# associated_images). Medido na base real em 29/09/2026: 679 marcadores em 583
+# enunciados e 51 alternativas, sempre nesse formato. Sem trocar, o arquivo do
+# aluno saia com "[IMAGE 0]" escrito e a figura no fim da questao.
+_MARCADOR_DO_BLUEX = re.compile(r"\[IMAGE (\d+)\]")
+
+
+def _trocar_marcadores_do_bluex(texto, usadas, na_alternativa=False):
+    """Troca "[IMAGE N]" pelo marcador do banco. Devolve (texto, indices citados).
+
+    No enunciado vira `[[imagem:ID]]` no mesmo lugar. Na alternativa o marcador
+    SAI do texto (a figura vai no `imagem_id` dela). Indice sem imagem
+    correspondente -> Descarte "imagem nao baixada": a figura que o texto cita
+    nao existe, e a questao nao pode sair sem ela.
+    """
+    indices = []
+
+    def _trocar(correspondencia):
+        indice = int(correspondencia.group(1))
+        if indice >= len(usadas):
+            raise Descarte("imagem nao baixada")
+        indices.append(indice)
+        return "" if na_alternativa else f"[[imagem:{usadas[indice]}]]"
+
+    trocado = _MARCADOR_DO_BLUEX.sub(_trocar, texto)
+    return trocado.strip(), indices
+
+
 def converter_bluex(linha, imagem_por_url):
     from cupcam.questoes.assuntos import MATERIA_BLUEX
 
@@ -264,14 +292,32 @@ def converter_bluex(linha, imagem_por_url):
     if gabarito not in letras:
         raise Descarte("sem gabarito")
 
-    textos = [_PREFIXO_DA_ALTERNATIVA.sub("", str(t)).strip() for t in brutas]
-    if not all(textos):
-        raise Descarte("alternativa faltando")
-
     usadas = [_conferir_url(u, imagem_por_url) for u in urls]
-    enunciado = (linha.get("question") or "").strip()
-    for imagem_id in usadas:
-        enunciado += f"\n\n[[imagem:{imagem_id}]]"
+    referenciadas = set()
+
+    enunciado, indices = _trocar_marcadores_do_bluex(linha.get("question") or "", usadas)
+    referenciadas.update(indices)
+
+    alternativas = []
+    for letra, bruta in zip(letras, brutas):
+        texto, indices = _trocar_marcadores_do_bluex(
+            _PREFIXO_DA_ALTERNATIVA.sub("", str(bruta)), usadas, na_alternativa=True
+        )
+        if len(indices) > 1:
+            # Uma alternativa so' tem lugar pra UMA figura (imagem_id). Duas
+            # nao cabem no formato, e sair sem uma delas mudaria a alternativa.
+            raise Descarte("formato desconhecido")
+        imagem_id = usadas[indices[0]] if indices else None
+        if not texto and imagem_id is None:
+            raise Descarte("alternativa faltando")
+        referenciadas.update(indices)
+        alternativas.append({"letra": letra, "texto": texto, "imagem_id": imagem_id})
+
+    # Figura que o texto nunca citou (29 questoes da base real) vai pro fim do
+    # enunciado, como antes: melhor no fim do que fora da questao.
+    for indice, imagem_id in enumerate(usadas):
+        if indice not in referenciadas:
+            enunciado += f"\n\n[[imagem:{imagem_id}]]"
 
     materia = next(
         (MATERIA_BLUEX[r] for r in _lista_python(linha.get("subject")) if r in MATERIA_BLUEX), None
@@ -280,6 +326,6 @@ def converter_bluex(linha, imagem_por_url):
         "vestibular": "fuvest" if origem.group(1) == "USP" else "unicamp",
         "ano": int(origem.group(2)), "numero": int(origem.group(3)),
         "area": None, "materia": materia, "enunciado": enunciado,
-        "alternativas": [{"letra": l, "texto": t, "imagem_id": None} for l, t in zip(letras, textos)],
+        "alternativas": alternativas,
         "gabarito": gabarito, "fonte_dataset": "bluex", "imagem_ids": usadas,
     }

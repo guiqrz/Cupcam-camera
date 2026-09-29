@@ -243,3 +243,51 @@ def test_chave_bluex_id_invalido_ou_ausente_devolve_none():
     assert conversao.chave_bluex({"id": "algo-fora-do-padrao"}) is None
     assert conversao.chave_bluex({"id": None}) is None
     assert conversao.chave_bluex({}) is None
+
+
+# --- "[IMAGE N]" do BLUEX: a figura entra NO LUGAR dela (revisao final 29/09) --
+
+
+def _linha_com_imagens(pergunta, alternativas=None, n_imagens=1):
+    return {
+        **BLUEX_REAL, "id": "USP_2021_58", "has_associated_images": True,
+        "question": pergunta,
+        "alternatives": alternativas or BLUEX_REAL["alternatives"],
+        "associated_images": [PNG_1X1] * n_imagens,
+    }
+
+
+def _mapa(n):
+    return {f"bluex:USP_2021_58:{i}": 100 + i for i in range(n)}
+
+
+def test_marcador_do_bluex_no_meio_do_texto_vira_a_figura_no_mesmo_lugar():
+    q = conversao.converter_bluex(
+        _linha_com_imagens("Observe a figura.\n\n[IMAGE 0]\n\nConsidere o grafico acima."),
+        _mapa(1),
+    )
+    assert q["enunciado"] == "Observe a figura.\n\n[[imagem:100]]\n\nConsidere o grafico acima."
+    assert "[IMAGE" not in q["enunciado"]
+
+
+def test_marcador_na_alternativa_vira_a_figura_da_alternativa():
+    alternativas = ["a) [IMAGE 1]", "b) segunda", "c) terceira", "d) quarta", "e) quinta"]
+    q = conversao.converter_bluex(
+        _linha_com_imagens("Qual grafico? [IMAGE 0]", alternativas, n_imagens=2), _mapa(2)
+    )
+    assert q["alternativas"][0] == {"letra": "A", "texto": "", "imagem_id": 101}
+    assert "[[imagem:100]]" in q["enunciado"]
+    assert "[[imagem:101]]" not in q["enunciado"]  # ja' esta' na alternativa
+
+
+def test_figura_sem_marcador_continua_no_fim_do_enunciado():
+    q = conversao.converter_bluex(
+        _linha_com_imagens("Texto que nao cita a figura.", n_imagens=1), _mapa(1)
+    )
+    assert q["enunciado"].endswith("[[imagem:100]]")
+
+
+def test_marcador_que_aponta_pra_imagem_inexistente_descarta():
+    with pytest.raises(conversao.Descarte) as erro:
+        conversao.converter_bluex(_linha_com_imagens("Veja [IMAGE 3]"), _mapa(1))
+    assert erro.value.motivo == "imagem nao baixada"

@@ -5,7 +5,7 @@ COMPLETO fica no banco (e' o registro dele), mas so' uma janela das mensagens
 mais recentes vai pro modelo — ver JANELA_MENSAGENS.
 """
 
-from cupcam.persistencia.banco import get_connection
+from cupcam.persistencia.banco import conexao_compartilhada, get_connection
 from cupcam.questoes import listas as listas_exercicios
 
 # 10 trocas = 20 mensagens (pergunta + resposta). O modelo nao tem memoria: cada
@@ -145,20 +145,24 @@ def historico_para_prompt(conversa_id):
 
     Mensagem do assistente com lista_exercicios_id ganha, no fim do texto, um
     bloco com a lista atual — ver _bloco_da_lista.
-    """
-    with get_connection() as conn:
-        linhas = conn.execute(
-            "SELECT papel, texto, lista_exercicios_id FROM conversa_mensagens "
-            "WHERE conversa_id = ? ORDER BY id DESC LIMIT ?",
-            (conversa_id, JANELA_MENSAGENS),
-        ).fetchall()
 
-    historico = []
-    for linha in reversed(linhas):
-        texto = linha["texto"]
-        if linha["papel"] == "assistente" and linha["lista_exercicios_id"] is not None:
-            texto += _bloco_da_lista(linha["lista_exercicios_id"])
-        historico.append({"papel": linha["papel"], "texto": texto})
+    Tudo numa conexao so' (banco.conexao_compartilhada): cada lista na janela
+    custaria duas conexoes a mais no Turso, e isto roda a CADA pergunta.
+    """
+    with conexao_compartilhada():
+        with get_connection() as conn:
+            linhas = conn.execute(
+                "SELECT papel, texto, lista_exercicios_id FROM conversa_mensagens "
+                "WHERE conversa_id = ? ORDER BY id DESC LIMIT ?",
+                (conversa_id, JANELA_MENSAGENS),
+            ).fetchall()
+
+        historico = []
+        for linha in reversed(linhas):
+            texto = linha["texto"]
+            if linha["papel"] == "assistente" and linha["lista_exercicios_id"] is not None:
+                texto += _bloco_da_lista(linha["lista_exercicios_id"])
+            historico.append({"papel": linha["papel"], "texto": texto})
     return historico
 
 

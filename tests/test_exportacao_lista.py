@@ -285,10 +285,32 @@ def test_rota_arquivo_parte_invalida_400(cliente):
     assert resposta.status_code == 400
 
 
-def test_rota_arquivo_lista_vazia_400(cliente):
+def test_rota_arquivo_lista_vazia_409(cliente):
+    """Status proprio pra lista vazia: o 400 fica so' pra figura que nao abre,
+    senao a tela afirmaria "lista vazia" pra uma imagem quebrada."""
     questoes = _gravar_3_questoes()
     lista_id = listas.criar_lista("Lista vazia", [questoes[0]["id"]])
     listas.atualizar_questoes(lista_id, [])
+
+    resposta = cliente.get(
+        f"/listas/{lista_id}/arquivo",
+        params={"formato": "pdf", "parte": "lista"},
+        headers=HEADERS,
+    )
+    assert resposta.status_code == 409
+
+
+def test_rota_arquivo_imagem_ilegivel_400_e_nao_409(cliente):
+    img = repositorio.gravar_imagem(b"isto nao e imagem", "image/png")
+    qid = repositorio.gravar_questao(
+        {
+            "vestibular": "enem", "ano": 2021, "numero": 7, "area": "matematica",
+            "materia": "Matemática", "enunciado": f"Veja [[imagem:{img}]]",
+            "alternativas": _alternativas("ABCDE"), "gabarito": "A",
+            "fonte_dataset": "enem.dev", "imagem_ids": [img],
+        }
+    )
+    lista_id = listas.criar_lista("Com figura quebrada", [qid])
 
     resposta = cliente.get(
         f"/listas/{lista_id}/arquivo",
@@ -321,3 +343,19 @@ def test_rota_arquivo_titulo_com_aspas_e_quebra_de_linha_no_disposition(cliente)
     assert "\r" not in disposicao and "\n" not in disposicao
     # sem aspas "soltas" alem do par que delimita o filename
     assert disposicao.count('"') == 2
+
+
+def test_escape_de_markdown_do_enem_dev_nao_chega_no_arquivo(banco_temporario):
+    qid = repositorio.gravar_questao(
+        {
+            "vestibular": "enem", "ano": 2022, "numero": 3, "area": "matematica",
+            "materia": "Matemática", "enunciado": r"O intervalo \[0, 1\] e a nota \*",
+            "alternativas": _alternativas("ABCDE"), "gabarito": "A",
+            "fonte_dataset": "enem.dev", "imagem_ids": [],
+        }
+    )
+    questoes = repositorio.questoes_por_id([qid])
+    documento = docx_mod.Document(io.BytesIO(export_lista.gerar_lista_docx("T", questoes)))
+    texto = "\n".join(p.text for p in documento.paragraphs)
+    assert "[0, 1]" in texto and "\\" not in texto
+    assert repositorio.trecho(questoes[0]["enunciado"]) == "O intervalo [0, 1] e a nota"

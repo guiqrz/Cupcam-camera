@@ -15,6 +15,7 @@ from cupcam.questoes import assuntos as vocabulario
 _NOMES_DOS_VESTIBULARES = {"enem": "ENEM", "fuvest": "Fuvest", "unicamp": "Unicamp"}
 _MARCADOR = re.compile(r"\[\[imagem:\d+\]\]")
 _MARCACAO = re.compile(r"(\*\*|__|\*|_|`|#+\s)")
+_ESCAPE = re.compile(r"\\([\[\]*_#()\-.!])")
 
 
 def _agora():
@@ -27,7 +28,9 @@ def rotulo_da_fonte(vestibular, ano, numero):
 
 def trecho(enunciado, limite=280):
     """Comeco do enunciado pro cartao e pro modelo: sem marcador de imagem nem markdown."""
-    limpo = _MARCACAO.sub("", _MARCADOR.sub(" ", enunciado or ""))
+    # Primeiro desfaz o escape do enem.dev ("\[" -> "["), depois tira markdown.
+    limpo = _ESCAPE.sub(r"\1", _MARCADOR.sub(" ", enunciado or ""))
+    limpo = _MARCACAO.sub("", limpo)
     limpo = re.sub(r"\s+", " ", limpo).strip()
     return limpo if len(limpo) <= limite else limpo[: limite - 1].rstrip() + "…"
 

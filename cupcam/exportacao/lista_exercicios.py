@@ -80,16 +80,21 @@ _MARCADOR_DE_IMAGEM = re.compile(r"\[\[imagem:(\d+)\]\]")
 # texto do modelo usa (ver cupcam/exportacao/markdown.py, que trata o caso
 # geral). Aqui e' so' o que o dataset realmente produz.
 _NEGRITO_OU_SUBLINHADO = re.compile(r"\*\*(.+?)\*\*|__(.+?)__", re.S)
+# Escape de markdown que o enem.dev deixa no texto: "\[", "\*", "\_"...
+_ESCAPE_DE_MARKDOWN = re.compile(r"\\([\[\]*_#()\-.!])")
 
 
 def _limpar_markdown(texto):
     """Tira ** e __ do enunciado/alternativa do ENEM, deixando so' o conteudo.
 
     Marcador nunca chega cru no arquivo do aluno (mesma regra de
-    cupcam/exportacao/markdown.py._limpar_marcacoes).
+    cupcam/exportacao/markdown.py._limpar_marcacoes). Tambem desfaz o escape
+    de markdown do enem.dev (`\\[`, `\\*`...): 3 de 237 questoes da amostra
+    local sairiam com a barra invertida no texto.
     """
+    sem_escape = _ESCAPE_DE_MARKDOWN.sub(r"\1", texto)
     return _NEGRITO_OU_SUBLINHADO.sub(
-        lambda m: m.group(1) if m.group(1) is not None else m.group(2), texto
+        lambda m: m.group(1) if m.group(1) is not None else m.group(2), sem_escape
     )
 
 

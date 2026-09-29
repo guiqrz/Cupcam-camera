@@ -207,3 +207,30 @@ def test_perguntar_grava_lista_id_na_mensagem_e_vincula_a_conversa(cliente, monk
 
     lista = cliente.get(f"/listas/{lista_id}", headers=HEADERS).json()
     assert lista["conversa_id"] == criada["id"]
+
+
+def test_historico_usa_uma_conexao_so_com_varias_listas(banco_temporario, monkeypatch):
+    """Cada lista na janela custava 2 conexoes a mais no Turso, a cada pergunta."""
+    from cupcam.ia import conversas as ia_conversas
+    from cupcam.persistencia import banco
+    from cupcam.questoes import listas, repositorio
+
+    qid = repositorio.gravar_questao({
+        "vestibular": "enem", "ano": 2019, "numero": 1, "area": "matematica",
+        "materia": "Matemática", "enunciado": "x",
+        "alternativas": [{"letra": l, "texto": l, "imagem_id": None} for l in "ABCDE"],
+        "gabarito": "A", "fonte_dataset": "enem.dev", "imagem_ids": [],
+    })
+    conversa = ia_conversas.criar_conversa("oi")
+    for _ in range(3):
+        lista = listas.criar_lista("L", [qid])
+        ia_conversas.adicionar_mensagem(conversa, "assistente", "ok", lista_exercicios_id=lista)
+
+    aberturas = []
+    original = banco._conexao_nova
+    monkeypatch.setattr(banco, "_conexao_nova", lambda: aberturas.append(1) or original())
+
+    historico = ia_conversas.historico_para_prompt(conversa)
+
+    assert len(historico) == 3
+    assert len(aberturas) == 1

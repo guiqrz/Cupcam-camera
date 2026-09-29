@@ -3010,6 +3010,7 @@ def buscar_lista_de_exercicios(lista_id: int):
 
 
 @app.patch("/listas/{lista_id}")
+@_uma_conexao_por_requisicao
 def atualizar_lista_de_exercicios(lista_id: int, corpo: AtualizarQuestoesDaLista):
     lista = listas_exercicios.buscar_lista(lista_id)
     if lista is None:
@@ -3078,6 +3079,12 @@ def baixar_arquivo_da_lista(lista_id: int, formato: str, parte: str):
     lista = listas_exercicios.buscar_lista(lista_id)
     if lista is None:
         raise HTTPException(status_code=404, detail=f"lista {lista_id} nao existe")
+
+    # Lista vazia tem status PROPRIO (409): o 400 fica so' pra figura que nao
+    # abre. Com os dois no mesmo 400, a tela dizia "a lista esta' vazia" pra uma
+    # imagem quebrada -- mensagem de erro afirmando a causa errada.
+    if not lista["questoes"]:
+        raise HTTPException(status_code=409, detail="a lista está vazia")
 
     gerador, tipo_de_midia, extensao, sufixo = _GERADORES_DO_ARQUIVO_DA_LISTA[(formato, parte)]
     ids = [q["id"] for q in lista["questoes"]]
