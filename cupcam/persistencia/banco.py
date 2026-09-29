@@ -1,4 +1,5 @@
 import contextlib
+import contextvars
 import datetime
 import json
 import os
@@ -619,6 +620,47 @@ def usando_turso():
     return bool(TURSO_URL) and not _FORCAR_BANCO_LOCAL
 
 
+# Conexao dividida pelos `with get_connection()` de dentro de um
+# `with conexao_compartilhada():`. Guarda um dict mutavel (e nao a conexao)
+# porque ela so' e' aberta no primeiro uso, e quem abre precisa deixar a
+# conexao onde o dono do bloco consiga fecha-la no fim.
+_CONEXAO_COMPARTILHADA = contextvars.ContextVar("cupcam_conexao_compartilhada", default=None)
+
+
+@contextlib.contextmanager
+def conexao_compartilhada():
+    """Faz todo `get_connection()` dentro do bloco usar UMA conexao so'.
+
+    POR QUE (medido em 28/09/2026): no Turso, fechar uma conexao e' uma ida a
+    mais pela rede. A rota do relatorio da aula abria 9 conexoes com 1
+    consulta cada — 18 idas, METADE so' pra fechar. Com uma conexao por
+    requisicao, as mesmas 9 consultas custam 10 idas.
+
+    Uso nas rotas pesadas de LEITURA da API: `with banco.conexao_compartilhada():`
+    em volta do corpo. Os `with get_connection()` de dentro nao mudam nada.
+
+    Cada bloco interno continua com o proprio commit/rollback, entao uma
+    escrita dentro dele (ex.: o carimbo de abertura da chamada) e' gravada
+    quando o bloco dela termina, igual antes. Aninhar `conexao_compartilhada`
+    reaproveita a de fora.
+
+    ⚠️ So' pra trabalho sequencial numa thread: uma conexao nao aguenta duas
+    consultas ao mesmo tempo. Nao usar em volta de codigo que dispara threads
+    ou responde em streaming.
+    """
+    if _CONEXAO_COMPARTILHADA.get() is not None:
+        yield
+        return
+
+    estado = {"pilha": contextlib.ExitStack(), "conn": None}
+    marca = _CONEXAO_COMPARTILHADA.set(estado)
+    try:
+        with estado["pilha"]:
+            yield
+    finally:
+        _CONEXAO_COMPARTILHADA.reset(marca)
+
+
 @contextlib.contextmanager
 def get_connection():
     """Conexao com o banco, pra usar sempre como `with get_connection() as conn:`.
@@ -635,7 +677,30 @@ def get_connection():
 
     UM SO' PONTO DECIDE O DESTINO. Os 23 modulos que tocam o banco passam por
     aqui, entao apontar pra nuvem e' uma mudanca neste lugar — nao em 23.
+
+    Dentro de `conexao_compartilhada()`, devolve a conexao do bloco (aberta no
+    primeiro uso) e NAO a fecha — quem fecha e' o bloco de fora.
     """
+    estado = _CONEXAO_COMPARTILHADA.get()
+    if estado is not None:
+        if estado["conn"] is None:
+            estado["conn"] = estado["pilha"].enter_context(_conexao_nova())
+        conn = estado["conn"]
+        try:
+            yield conn
+            conn.commit()
+        except BaseException:
+            conn.rollback()
+            raise
+        return
+
+    with _conexao_nova() as conn:
+        yield conn
+
+
+@contextlib.contextmanager
+def _conexao_nova():
+    """Abre, entrega e FECHA uma conexao (local ou Turso) — o get_connection de sempre."""
     if usando_turso():
         with _conexao_turso() as conn:
             yield conn

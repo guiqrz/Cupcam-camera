@@ -22,6 +22,7 @@ import base64
 import binascii
 import contextlib
 import datetime
+import functools
 import logging
 import os
 import re
@@ -912,13 +913,37 @@ class LembreteEditado(BaseModel):
         return _validar_data_do_lembrete(valor)
 
 
+def _uma_conexao_por_requisicao(rota):
+    """Faz a rota inteira usar UMA conexao com o banco (ver banco.conexao_compartilhada).
+
+    No Turso cada conexao custa uma ida extra pela rede so' pra ser fechada.
+    A rota do relatorio da aula fazia 18 idas, metade so' fechando conexao
+    (medido em 28/09/2026). Com isto: 10.
+
+    So' em rota `def` (sincrona): o FastAPI roda o corpo inteiro numa thread
+    so', e a conexao e' aberta, usada e fechada nela. Nenhuma rota GET desta API
+    devolve streaming — todo acesso ao banco termina antes do `return`.
+    functools.wraps preserva a assinatura que o FastAPI le pra montar os
+    parametros da rota.
+    """
+
+    @functools.wraps(rota)
+    def rota_com_uma_conexao(*args, **kwargs):
+        with banco.conexao_compartilhada():
+            return rota(*args, **kwargs)
+
+    return rota_com_uma_conexao
+
+
 @app.get("/turmas")
+@_uma_conexao_por_requisicao
 def turmas():
     """Todas as turmas — alimenta o dropdown 'Escolha uma turma' das telas."""
     return consultas.listar_turmas()
 
 
 @app.get("/visao-geral")
+@_uma_conexao_por_requisicao
 def visao_geral(semana: str | None = None):
     """Tela 'Minhas Aulas', estado 'Todas as turmas' — numeros + semana + lembretes.
 
@@ -950,6 +975,7 @@ def visao_geral(semana: str | None = None):
 
 
 @app.get("/visao-geral/numeros")
+@_uma_conexao_por_requisicao
 def visao_geral_numeros():
     """Os numeros do topo da tela 'Minhas Aulas', SEM a grade da semana.
 
@@ -977,6 +1003,7 @@ def visao_geral_numeros():
 
 
 @app.get("/visao-geral/semana")
+@_uma_conexao_por_requisicao
 def visao_geral_semana(semana: str | None = None):
     """A grade consolidada de TODAS as turmas — o par de /visao-geral/numeros.
 
@@ -1004,6 +1031,7 @@ def visao_geral_semana(semana: str | None = None):
 
 
 @app.get("/visao-geral/mes")
+@_uma_conexao_por_requisicao
 def visao_geral_mes(mes: str | None = None, turma_id: int | None = None):
     """As semanas do mes inteiro numa requisicao, pra seta nao ir a' rede.
 
@@ -1029,6 +1057,7 @@ def visao_geral_mes(mes: str | None = None, turma_id: int | None = None):
 
 
 @app.get("/turmas/{turma_id}/semana")
+@_uma_conexao_por_requisicao
 def semana_da_turma(turma_id: int, semana: str | None = None):
     """Grade da semana de UMA turma, pro mesmo bloco 'Sua semana' no estado turma.
 
@@ -1049,6 +1078,7 @@ def semana_da_turma(turma_id: int, semana: str | None = None):
 
 
 @app.get("/turmas/{turma_id}/aulas")
+@_uma_conexao_por_requisicao
 def aulas_da_turma(turma_id: int):
     """Tela 'Minhas Aulas': cards das sessoes da turma com engajamento e status."""
     resultado = consultas.montar_aulas_da_turma(turma_id)
@@ -1058,6 +1088,7 @@ def aulas_da_turma(turma_id: int):
 
 
 @app.get("/sessoes/{sessao_id}/relatorio")
+@_uma_conexao_por_requisicao
 def relatorio_da_sessao(sessao_id: int):
     """Tela 'Relatorios': visao geral completa de uma aula (rota gorda)."""
     resultado = consultas.montar_relatorio_da_sessao(sessao_id)
@@ -1067,6 +1098,7 @@ def relatorio_da_sessao(sessao_id: int):
 
 
 @app.get("/sessoes/{sessao_id}/chamada")
+@_uma_conexao_por_requisicao
 def chamada_da_sessao(sessao_id: int):
     """Tela 'Fazer Chamada': resumo, comparativo e alunos (com frequencia).
 
@@ -1088,6 +1120,7 @@ def chamada_da_sessao(sessao_id: int):
 
 
 @app.get("/sessoes/{sessao_id}/chamada/tempo")
+@_uma_conexao_por_requisicao
 def tempo_da_chamada(sessao_id: int):
     """Feature F6: quanto tempo a chamada desta sessao levou.
 
@@ -1100,7 +1133,9 @@ def tempo_da_chamada(sessao_id: int):
     professores voltaram pro papel. Esta rota existe pra sabermos de que lado
     dessa linha estamos.
     """
-    if consultas.montar_chamada_da_sessao(sessao_id) is None:
+    # Checagem de existencia com UMA consulta. Antes montava a chamada inteira
+    # (10 idas ao Turso, medido em 28/09/2026) so' pra jogar o resultado fora.
+    if banco.ler_inicio_da_sessao(sessao_id) is None:
         raise HTTPException(status_code=404, detail=f"sessao {sessao_id} nao encontrada")
     medida = banco.medir_tempo_da_chamada(sessao_id)
     if medida is None:
@@ -1109,6 +1144,7 @@ def tempo_da_chamada(sessao_id: int):
 
 
 @app.get("/turmas/{turma_id}/estatisticas")
+@_uma_conexao_por_requisicao
 def estatisticas_da_turma(turma_id: int):
     """Tela 'I.A.' (painel 'Fontes de dados'): contagens agregadas da turma."""
     resultado = consultas.montar_estatisticas_da_turma(turma_id)
@@ -1118,6 +1154,7 @@ def estatisticas_da_turma(turma_id: int):
 
 
 @app.get("/sessoes/{sessao_id}/tempo")
+@_uma_conexao_por_requisicao
 def tempo_da_aula(sessao_id: int):
     """Feature F1: em que o tempo desta aula foi gasto.
 
@@ -1136,6 +1173,7 @@ def tempo_da_aula(sessao_id: int):
 
 
 @app.get("/turmas/{turma_id}/tempo")
+@_uma_conexao_por_requisicao
 def tempo_da_turma(turma_id: int, limite: int = 10):
     """Feature F1: a tendencia das ultimas aulas da turma.
 
@@ -1150,6 +1188,7 @@ def tempo_da_turma(turma_id: int, limite: int = 10):
 
 
 @app.get("/turmas/{turma_id}/continuidade")
+@_uma_conexao_por_requisicao
 def continuidade_da_turma(turma_id: int):
     """Tela "Onde parei nesta turma?" (feature D): historico + paragrafo da IA.
 
@@ -1224,12 +1263,14 @@ def confirmar_presenca(sessao_id: int, ra: str, corpo: ConfirmacaoPresenca):
 
 
 @app.get("/admin/visao")
+@_uma_conexao_por_requisicao
 def visao_admin():
     """Tela 'Administracao': todas as turmas + todos os alunos numa requisicao so'."""
     return consultas.montar_visao_admin()
 
 
 @app.get("/admin/panorama")
+@_uma_conexao_por_requisicao
 def panorama_coordenacao():
     """Tela 'Coordenacao': estado de cadastro da escola numa requisicao so'.
 
@@ -1478,6 +1519,7 @@ def foto_do_aluno(ra: str):
 
 
 @app.get("/admin/alunos/{ra}/ficha")
+@_uma_conexao_por_requisicao
 def ficha_do_aluno(ra: str, resposta: Response):
     """Ficha de apoio de um aluno.
 
@@ -1542,6 +1584,7 @@ def remover_ficha_do_aluno(ra: str):
 
 
 @app.get("/admin/turmas/{turma_id}/fichas")
+@_uma_conexao_por_requisicao
 def fichas_da_turma(turma_id: int, resposta: Response):
     """Fichas dos alunos de uma turma, pro professor ver antes da aula.
 
@@ -1604,6 +1647,7 @@ def excluir_turma_rota(id_turma: int):
 
 
 @app.get("/admin/materias")
+@_uma_conexao_por_requisicao
 def listar_materias_rota():
     """Todas as materias pra tela Coordenacao (secao Materias).
 
@@ -1664,6 +1708,7 @@ def excluir_materia(id_materia: int):
 
 
 @app.get("/admin/turmas/{id_turma}/aulas")
+@_uma_conexao_por_requisicao
 def listar_aulas_rota(id_turma: int, semana: str | None = None):
     """Aulas (grade) de uma turma pra tela Coordenacao.
 
@@ -1917,6 +1962,7 @@ def remover_anexo_da_aula(id_aula: int, data: str | None = None):
 
 
 @app.get("/lembretes")
+@_uma_conexao_por_requisicao
 def listar_lembretes():
     """Todos os lembretes: abertos primeiro, mais recentes no topo."""
     return gestao_lembretes.listar()
@@ -2110,6 +2156,7 @@ def capturar_lousa():
 
 
 @app.get("/sessoes/{sessao_id}/lousas")
+@_uma_conexao_por_requisicao
 def lousas_da_sessao(sessao_id: int, tarefas: BackgroundTasks):
     """Lousas da aula, com o texto ja lido de cada quadro.
 
@@ -2156,6 +2203,7 @@ def imagem_da_lousa(sessao_id: int, lousa_id: int):
 
 
 @app.get("/sessoes/{sessao_id}/transcricao")
+@_uma_conexao_por_requisicao
 def transcricao_da_sessao(sessao_id: int):
     """Transcricao da aula. 404 quando a aula nao teve audio gravado.
 
@@ -2308,6 +2356,7 @@ def estado_camera():
 
 
 @app.get("/ia/conversas")
+@_uma_conexao_por_requisicao
 def listar_conversas_do_assistente():
     """Conversas do professor, da mais recente pra mais antiga."""
     return ia_conversas.listar_conversas()
@@ -2321,6 +2370,7 @@ def criar_conversa_do_assistente(corpo: NovaConversa):
 
 
 @app.get("/ia/conversas/{conversa_id}")
+@_uma_conexao_por_requisicao
 def buscar_conversa_do_assistente(conversa_id: int):
     """Conversa com as mensagens em ordem cronologica. 404 se nao existir."""
     conversa = ia_conversas.buscar_conversa(conversa_id)
@@ -2488,6 +2538,7 @@ class ConteudoEditado(BaseModel):
 
 
 @app.get("/sessoes/{sessao_id}/conteudo")
+@_uma_conexao_por_requisicao
 def conteudo_da_aula(sessao_id: int):
     """O que foi ensinado nesta aula: topicos, resumo e ate onde a aula foi.
 
@@ -2504,6 +2555,7 @@ def conteudo_da_aula(sessao_id: int):
 
 
 @app.get("/sessoes/{sessao_id}/diario")
+@_uma_conexao_por_requisicao
 def diario_da_aula(sessao_id: int):
     """Diario de classe da aula: conteudo + presenca, pronto pra copiar.
 
@@ -2521,6 +2573,7 @@ def diario_da_aula(sessao_id: int):
 
 
 @app.get("/semana")
+@_uma_conexao_por_requisicao
 def preparacao_da_semana(turma_id: int | None = None, data: str | None = None):
     """Feature F12: o que me espera nesta semana.
 
@@ -2550,6 +2603,7 @@ def preparacao_da_semana(turma_id: int | None = None, data: str | None = None):
 
 
 @app.get("/agenda")
+@_uma_conexao_por_requisicao
 def listar_agenda(
     inicio: str, fim: str, turma_id: int | None = None, incluir_pessoais: bool = True
 ):
@@ -2675,6 +2729,7 @@ def anexar_link_na_agenda(evento_id: int, corpo: LinkDoAnexo):
 
 
 @app.get("/agenda/eventos/{evento_id}/anexos")
+@_uma_conexao_por_requisicao
 def listar_anexos_da_agenda(evento_id: int):
     """Anexos do evento — arquivos e links juntos. Evento inexistente -> 404.
 
