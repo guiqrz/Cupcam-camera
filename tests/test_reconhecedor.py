@@ -81,6 +81,46 @@ def test_atualizar_roster_pega_aluno_cadastrado_apos_a_criacao(banco_temporario)
     assert ras == {"32TB-01", "32TB-02"}
 
 
+class _ModeloFalso:
+    def __init__(self, arquivo):
+        self.model_file = arquivo
+        self.session = "sessao-original"
+
+
+def test_limitar_threads_recria_a_sessao_de_cada_modelo():
+    """Detecao e reconhecimento: os dois modelos que o CUPCAM carrega."""
+    from types import SimpleNamespace
+
+    from cupcam.reconhecimento.reconhecedor import _limitar_threads
+
+    app = SimpleNamespace(
+        models={"detection": _ModeloFalso("det.onnx"), "recognition": _ModeloFalso("rec.onnx")}
+    )
+    pedidos = []
+
+    _limitar_threads(app, 2, criar_sessao=lambda arquivo, threads: pedidos.append((arquivo, threads)) or f"nova:{arquivo}")
+
+    assert sorted(pedidos) == [("det.onnx", 2), ("rec.onnx", 2)]
+    assert app.models["detection"].session == "nova:det.onnx"
+    assert app.models["recognition"].session == "nova:rec.onnx"
+
+
+def test_limitar_threads_com_falha_mantem_a_sessao_original():
+    """Chamada mais lenta e' melhor que chamada nenhuma."""
+    from types import SimpleNamespace
+
+    from cupcam.reconhecimento.reconhecedor import _limitar_threads
+
+    app = SimpleNamespace(models={"recognition": _ModeloFalso("rec.onnx")})
+
+    def quebrar(arquivo, threads):
+        raise RuntimeError("onnxruntime recusou (simulado)")
+
+    _limitar_threads(app, 2, criar_sessao=quebrar)
+
+    assert app.models["recognition"].session == "sessao-original"
+
+
 class _RostoFalso:
     def __init__(self, embedding, bbox):
         self.embedding = embedding

@@ -1,4 +1,5 @@
 import datetime
+import functools
 import logging
 import os
 import signal
@@ -8,6 +9,8 @@ import time
 from logging.handlers import RotatingFileHandler
 
 from cupcam import modos
+from cupcam.concorrencia import TrabalhadorEmSegundoPlano
+from cupcam.prioridade_cpu import desligar_limitacao_de_energia
 from cupcam.analytics.aggregator import Agregador
 from cupcam.analytics.celular import aplicar_deteccao_celular
 from cupcam.analytics.classifier import Classificador
@@ -19,6 +22,7 @@ from cupcam.audio.comando_audio import (
 from cupcam.audio.gravacao import GravadorDeAudio
 from cupcam.audio.pos_sessao import apagar_wavs_orfaos
 from cupcam.capture.camera import Camera
+from cupcam.capture.leitor_continuo import LeitorContinuo
 from cupcam.capture.quadro import codificar_jpeg
 from cupcam.comunicacao.mqtt import CupcamMQTT
 from cupcam.persistencia.banco import (
@@ -39,6 +43,7 @@ from cupcam.persistencia.banco import (
 )
 from cupcam.persistencia.sincronizacao import descer_sem_falhar, subir_sem_falhar
 from cupcam.reconhecimento.reconhecedor import Reconhecedor
+from cupcam.vision.casamento import herdar_por_sobreposicao
 from cupcam.vision.detector import Detector
 from cupcam.vision.landmarks import ExtractorLandmarks
 from cupcam.visualizacao.painel import Painel
@@ -56,6 +61,7 @@ from cupcam.config import (
     MODO_CALIBRACAO,
     MOSTRAR_DEBUG,
     POSE_1_FRAME_A_CADA,
+    PROCESSAMENTO_EM_SEGUNDO_PLANO,
     RAIZ_PROJETO,
     SALA_ID,
 )
@@ -326,6 +332,70 @@ def _parar_audio_seguro(gravador, sessao_id):
     return False
 
 
+def _analisar_pose(extrator, classificador, frame, boxes, boxes_celulares, geracao):
+    """Pose + classificador + celular de um frame. Roda no trabalhador "pose".
+
+    Devolve (geracao, boxes, rotulos): as caixas voltam junto porque, quando o
+    resultado chega, o video ja andou e o main precisa casar os rotulos com as
+    caixas do frame atual (cupcam/vision/casamento.py). A `geracao` e' o
+    numero da troca de modo em que o pedido saiu — leitura feita antes de uma
+    troca e' descartada ao chegar.
+    """
+    landmarks = extrator.extrair(frame, boxes)
+    rotulos_pose = classificador.classificar_lote(landmarks)
+    rotulos = aplicar_deteccao_celular(rotulos_pose, boxes, landmarks, boxes_celulares)
+    if boxes_celulares:
+        logging.getLogger("cupcam").debug(
+            f"[debug celular] {len(boxes_celulares)} celular(es) detectado(s) "
+            f"| pose sozinha dizia: {rotulos_pose} | com celular: {rotulos}"
+        )
+    return geracao, boxes, rotulos
+
+
+def _reconhecer_rostos(reconhecedor, frame, boxes):
+    """Recarrega o roster e reconhece os rostos. Roda no trabalhador "rosto".
+
+    O roster e' recarregado aqui, e nao no loop, porque e' uma ida ao banco: no
+    trabalhador ela deixa de competir com o video. Recarregar a cada ciclo e'
+    o que pega aluno cadastrado/movido pra turma com a aula rodando (Fase 6).
+    """
+    reconhecedor.atualizar_roster()
+    return boxes, reconhecedor.reconhecer_lote_detalhado(frame, boxes)
+
+
+def _registrar_reconhecimentos(detalhes, sessao_id, ras_presentes, reconhecedor, mqtt_bus):
+    """Marca presenca de quem foi reconhecido pela 1a vez e publica a contagem.
+
+    Fica no loop principal (e nao no trabalhador) de proposito: `ras_presentes`
+    e a gravacao no banco tem um dono so', sem trava nem corrida.
+    """
+    for ra in (det["ra"] for det in detalhes):
+        if ra is not None and ra not in ras_presentes:
+            ras_presentes.add(ra)
+            marcar_presenca(sessao_id, ra)
+            logging.getLogger("cupcam").info(f"[chamada] presenca confirmada: {ra}")
+
+    mqtt_bus.publicar(
+        "chamada",
+        {
+            "timestamp": _agora_iso(),
+            "sessao_id": sessao_id,
+            "total_detectados": len(ras_presentes),
+            "total_esperado": len(reconhecedor.roster),
+        },
+    )
+
+
+def _copia_para_analise(frame):
+    """O frame que vai pro trabalhador em thread precisa ser uma COPIA.
+
+    O painel desenha caixas e texto por cima do frame logo depois; sem a copia,
+    a pose ou o rosto poderiam ler a imagem ja rabiscada, no meio do desenho.
+    No modo sincrono a analise termina antes do desenho, entao nao precisa.
+    """
+    return frame.copy() if PROCESSAMENTO_EM_SEGUNDO_PLANO else frame
+
+
 def limpar_estado_camera():
     """Remove o estado_camera.json ao encerrar — arquivo ausente = camera parada.
 
@@ -386,6 +456,12 @@ def _preparar_banco_da_aula():
 def main():
     logger = _configurar_logging()
 
+    # Primeira coisa, antes de carregar modelo: a captura roda sem janela em
+    # foco (o professor esta no navegador) e o Windows a trataria como processo
+    # em segundo plano, com a CPU 20-35x mais lenta. Ver cupcam/prioridade_cpu.py.
+    if desligar_limitacao_de_energia():
+        logger.info("[cpu] limitacao de energia do Windows desligada para a captura")
+
     # A CAPTURA LE E GRAVA NO ARQUIVO LOCAL, sempre — mesmo nesta maquina, onde
     # CUPCAM_TURSO_URL existe no ambiente permanente do Windows por causa da
     # sincronizacao.
@@ -418,6 +494,11 @@ def main():
 
     camera = None
     extrator = None
+    # Trabalhadores de pose e rosto (cupcam/concorrencia.py). Fora do try pelo
+    # mesmo motivo da camera: o finally precisa para-los ANTES de liberar o
+    # extrator, senao o MediaPipe seria fechado com uma pose em andamento.
+    analise_pose = None
+    analise_rosto = None
     sessao_id = None
     # Quando a sessao comecou. Fica None junto de `sessao_id` (sala sem aula no
     # horario): o estado ao vivo entao nao tem duracao pra mostrar, que e' a
@@ -448,11 +529,18 @@ def main():
 
     try:
         camera = Camera()
+        if PROCESSAMENTO_EM_SEGUNDO_PLANO:
+            camera = LeitorContinuo(camera)
         detector = Detector()
         extrator = ExtractorLandmarks()
         classificador = Classificador()
         agregador = Agregador()
         intervalo = 1.0 / FPS_ALVO
+        analise_pose = TrabalhadorEmSegundoPlano(
+            functools.partial(_analisar_pose, extrator, classificador),
+            "pose",
+            em_thread=PROCESSAMENTO_EM_SEGUNDO_PLANO,
+        )
 
         mqtt_bus = CupcamMQTT()
         # Guardamos o resultado da conexao: o painel mostra o status MQTT, e' o
@@ -504,14 +592,29 @@ def main():
         ultimo_resultado = None  # ultimo resultado do agregador (pro painel)
         ultimo_resultado_texto = "Turma: aguardando dados..."
         celular_presente_anteriormente = False
-        # Contador da peneira da pose (POSE_1_FRAME_A_CADA) e os rotulos do
-        # ultimo calculo, que o painel reaproveita nos frames pulados.
+        # Contador da peneira da pose (POSE_1_FRAME_A_CADA) e a ultima leitura
+        # (caixas, rotulos) que chegou do trabalhador — o painel a reaproveita
+        # nos frames seguintes, casada com as caixas atuais por sobreposicao.
         frames_no_modo = 0
-        rotulos_do_ultimo_calculo = []
+        ultima_leitura_pose = ([], [])
+        # Sobe a cada troca de modo. Leitura de pose que chega com geracao velha
+        # foi medida no modo anterior e nao entra no agregador do modo novo.
+        geracao_pose = 0
+        # Ultimo (caixas, detalhes) do reconhecimento facial, pra o RA continuar
+        # sobre a pessoa entre um ciclo e outro. None ate o primeiro ciclo.
+        ultima_leitura_rosto = None
         fps = None  # media movel do FPS real; None ate a primeira iteracao completa
 
         if turma_atual is not None:
             reconhecedor = Reconhecedor(turma_atual["id"])
+            # Mesma guarda que o loop sempre teve (`reconhecedor is not None`):
+            # sem reconhecedor nao ha chamada automatica, so' engajamento.
+            if reconhecedor is not None:
+                analise_rosto = TrabalhadorEmSegundoPlano(
+                    functools.partial(_reconhecer_rostos, reconhecedor),
+                    "rosto",
+                    em_thread=PROCESSAMENTO_EM_SEGUNDO_PLANO,
+                )
             aula_id = aula_atual["aula_id"] if aula_atual is not None else None
             sessao_id = iniciar_sessao(turma_atual["id"], aula_id)
             # Lido UMA vez, aqui: o valor nao muda enquanto a sessao vive, e
@@ -618,35 +721,34 @@ def main():
                 if mede_engajamento:
                     frames_no_modo += 1
 
+                # Desde 28/09/2026 a pose roda no trabalhador "pose": aqui o
+                # frame so' e' OFERECIDO (recusado se a leitura anterior ainda
+                # nao acabou) e o resultado e' colhido quando fica pronto.
                 if deve_rodar_pose:
-                    landmarks = extrator.extrair(frame, boxes)
-                    rotulos_pose = classificador.classificar_lote(landmarks)
-                    rotulos = aplicar_deteccao_celular(
-                        rotulos_pose, boxes, landmarks, boxes_celulares
+                    analise_pose.enviar(
+                        _copia_para_analise(frame), boxes, boxes_celulares, geracao_pose
                     )
-                    agregador.adicionar(rotulos)
-                    rotulos_do_ultimo_calculo = rotulos
 
-                    if boxes_celulares:
-                        logger.debug(
-                            f"[debug celular] {len(boxes_celulares)} celular(es) detectado(s) "
-                            f"| pose sozinha dizia: {rotulos_pose} | com celular: {rotulos}"
-                        )
-                elif mede_engajamento:
-                    # Frame pulado pela peneira: nada e' recalculado nem entra no
-                    # agregador. O painel reaproveita os rotulos do ultimo
-                    # calculo pra as caixas nao piscarem sem cor 2 em cada 3
-                    # frames — a lista e' cortada porque o YOLO pode ter achado
-                    # menos gente neste frame, e sobra de rotulo pintaria caixa
-                    # que nao existe mais.
-                    landmarks = []
-                    rotulos = rotulos_do_ultimo_calculo[: len(boxes)]
+                leitura_pose = analise_pose.coletar()
+                if leitura_pose is not None:
+                    geracao_da_leitura, boxes_da_leitura, rotulos_da_leitura = leitura_pose
+                    # Cada leitura entra no agregador UMA vez, na chegada — frame
+                    # que so' reaproveita o rotulo nao conta de novo, senao a
+                    # mesma postura pesaria tres vezes na media.
+                    if geracao_da_leitura == geracao_pose and mede_engajamento:
+                        agregador.adicionar(rotulos_da_leitura)
+                        ultima_leitura_pose = (boxes_da_leitura, rotulos_da_leitura)
+
+                if mede_engajamento:
+                    # O painel pinta as caixas ATUAIS com a ultima leitura, casada
+                    # por sobreposicao: a pessoa pode ter se mexido e a ordem da
+                    # lista do YOLO pode ter mudado desde que a pose rodou.
+                    rotulos = herdar_por_sobreposicao(boxes, *ultima_leitura_pose)
                 else:
                     # Sem pose nao ha rotulo por pessoa pra agregar, entao o
                     # agregador fica parado e nenhum engajamento e' gravado.
                     # O painel mostra o ultimo resultado com o modo ao lado, em
                     # vez de zerar (zero significaria "turma 100% desatenta").
-                    landmarks = []
                     rotulos = []
 
                 # "eventos" e' pra transicoes pontuais (celular apareceu/sumiu), nao o estado
@@ -677,35 +779,32 @@ def main():
                     )
                 celular_presente_anteriormente = celular_presente_agora
 
-                reconhecimentos = None
-                # Reconhecimento facial e mais pesado que a classificacao de pose, entao
-                # roda no mesmo ritmo do agregador (nao a cada frame) e so pra quem ainda
-                # nao foi confirmado presente nesta sessao.
-                if reconhecedor is not None and time.monotonic() - ultimo_reconhecimento >= ATUALIZACAO_AGREGACAO_SEGUNDOS:
-                    ultimo_reconhecimento = time.monotonic()
-                    # Recarrega do banco a cada ciclo — pega aluno cadastrado/movido pra
-                    # turma depois que a sessao ja comecou, sem precisar reiniciar (Fase 6).
-                    reconhecedor.atualizar_roster()
-                    # Versao detalhada: alem do RA, traz similaridade/candidato pro painel
-                    # (modo calibracao). A logica de presenca so' precisa do RA, entao
-                    # extraimos ele da mesma lista — comportamento identico ao de antes.
-                    reconhecimentos = reconhecedor.reconhecer_lote_detalhado(frame, boxes)
-                    ras_detectados = [det["ra"] for det in reconhecimentos]
-                    for ra in ras_detectados:
-                        if ra is not None and ra not in ras_presentes:
-                            ras_presentes.add(ra)
-                            marcar_presenca(sessao_id, ra)
-                            logger.info(f"[chamada] presenca confirmada: {ra}")
+                # Reconhecimento facial e' a etapa mais cara (~500 ms por ciclo com
+                # 2-4 pessoas, medido em 28/09/2026), entao roda no ritmo do
+                # agregador (nao a cada frame) e, desde 28/09, no trabalhador
+                # "rosto" — antes ele congelava o video por meio segundo, todo
+                # segundo. O relogio so' reinicia quando o pedido e' ACEITO: com
+                # o trabalhador ocupado, o proximo frame tenta de novo.
+                if analise_rosto is not None:
+                    if time.monotonic() - ultimo_reconhecimento >= ATUALIZACAO_AGREGACAO_SEGUNDOS:
+                        if analise_rosto.enviar(_copia_para_analise(frame), boxes):
+                            ultimo_reconhecimento = time.monotonic()
 
-                    mqtt_bus.publicar(
-                        "chamada",
-                        {
-                            "timestamp": _agora_iso(),
-                            "sessao_id": sessao_id,
-                            "total_detectados": len(ras_presentes),
-                            "total_esperado": len(reconhecedor.roster),
-                        },
-                    )
+                    leitura_rosto = analise_rosto.coletar()
+                    if leitura_rosto is not None:
+                        ultima_leitura_rosto = leitura_rosto
+                        _registrar_reconhecimentos(
+                            leitura_rosto[1], sessao_id, ras_presentes, reconhecedor, mqtt_bus
+                        )
+
+                # Versao detalhada (RA + similaridade/candidato) pro painel, levada
+                # pras caixas atuais: o RA fica sobre a pessoa entre um ciclo e
+                # outro, em vez de piscar so' no frame em que o ciclo rodou.
+                reconhecimentos = (
+                    herdar_por_sobreposicao(boxes, *ultima_leitura_rosto)
+                    if ultima_leitura_rosto is not None
+                    else None
+                )
 
                 # A pasta entrada/ (Fase 7) nao roda mais aqui desde 27/09/2026:
                 # ela gravava cadastro so' no notebook, e a descida apagaria na
@@ -764,9 +863,11 @@ def main():
                         # herdada do modo anterior. E os rotulos velhos saem de
                         # cena — pintar o painel com o que foi medido antes da
                         # troca mostraria engajamento de um periodo que nao
-                        # conta.
+                        # conta. A geracao nova descarta a pose que ainda
+                        # estiver em andamento no trabalhador quando chegar.
                         frames_no_modo = 0
-                        rotulos_do_ultimo_calculo = []
+                        ultima_leitura_pose = ([], [])
+                        geracao_pose += 1
 
                     # Captura do quadro (modo Lousa). Comparar o id do pedido
                     # com o ultimo atendido e' o que faz o "ler de novo"
@@ -887,6 +988,24 @@ def main():
         logger.info("Encerrando...")
 
     finally:
+        # Para os trabalhadores ANTES de tudo: o de pose usa o extrator, que e'
+        # fechado la' embaixo. O de rosto e' esperado terminar e o resultado
+        # dele ainda e' registrado — um aluno reconhecido no ultimo segundo da
+        # aula nao pode sair como falta so' porque a camera desligou no meio do
+        # ciclo. Falha aqui nunca impede o resto do encerramento.
+        if analise_pose is not None:
+            analise_pose.encerrar()
+        if analise_rosto is not None:
+            try:
+                analise_rosto.encerrar()
+                leitura_final = analise_rosto.coletar()
+                if leitura_final is not None:
+                    _registrar_reconhecimentos(
+                        leitura_final[1], sessao_id, ras_presentes, reconhecedor, mqtt_bus
+                    )
+            except Exception as erro:
+                logger.warning(f"[chamada] falha ao registrar o ultimo reconhecimento: {erro!r}")
+
         # Antes de encerrar_sessao: fecha o WAV e dispara a transcricao no
         # processo separado. Fora do `if sessao_id` porque o gravador so' existe
         # quando ha sessao — e uma falha aqui nao pode impedir o encerramento
