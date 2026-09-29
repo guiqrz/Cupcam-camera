@@ -987,8 +987,7 @@ def declaracoes():
                 "isso ao professor em vez de inventar questão.\n"
                 "Com aulas anexadas, tire os assuntos do conteúdo registrado "
                 "dessas aulas (buscar_conteudo_das_aulas) e declare aula sem "
-                "registro — não peça ao professor pra dizer os assuntos de "
-                "uma aula que já está anexada."
+                "registro."
             ),
             "parameters_json_schema": {
                 "type": "object",
@@ -1051,13 +1050,11 @@ def declaracoes():
             "name": "montar_lista_de_exercicios",
             "description": (
                 "Grava uma lista de exercícios NOVA com as questões "
-                "escolhidas. Use só ids que buscar_questoes devolveu — nunca "
-                "um id inventado, e nunca escreva o enunciado de uma questão "
-                "você mesmo. Ordene da mais direta para a mais trabalhosa "
-                "pelo que o enunciado mostra, sem afirmar dificuldade como "
-                "dado (o banco não tem esse campo). Para trocar ou tirar "
-                "questões, busque de novo com excluir_ids e monte uma lista "
-                "nova — esta ferramenta não edita uma lista já criada."
+                "escolhidas, nunca escritas por você. Use só ids que "
+                "buscar_questoes devolveu. Ordene da mais direta para a mais "
+                "trabalhosa pelo que o enunciado mostra, sem afirmar "
+                "dificuldade como dado. Para trocar ou tirar questões, "
+                "busque de novo com excluir_ids e monte uma lista nova."
             ),
             "parameters_json_schema": {
                 "type": "object",
