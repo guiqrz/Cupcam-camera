@@ -1,0 +1,125 @@
+import copy
+
+import pytest
+
+from cupcam.questoes import conversao
+
+ENEM = {
+    "index": 142, "year": 2019, "discipline": "matematica",
+    "context": "**Texto** veja o gráfico\n\n![](https://enem.dev/2019/questions/142/a.png)",
+    "files": ["https://enem.dev/2019/questions/142/a.png"],
+    "alternativesIntroduction": "O valor é",
+    "correctAlternative": "C",
+    "alternatives": [
+        {"letter": "A", "text": "1", "file": None}, {"letter": "B", "text": "2", "file": None},
+        {"letter": "C", "text": "", "file": "https://enem.dev/2019/questions/142/c.png"},
+        {"letter": "D", "text": "4", "file": None}, {"letter": "E", "text": "5", "file": None},
+    ],
+}
+IMAGENS = {"https://enem.dev/2019/questions/142/a.png": 7, "https://enem.dev/2019/questions/142/c.png": 8}
+
+
+def test_urls_do_enem_sem_repetir():
+    assert conversao.urls_de_imagem_do_enem(ENEM) == list(IMAGENS)
+
+
+def test_converter_enem_troca_imagem_por_marcador_e_guarda_imagem_da_alternativa():
+    q = conversao.converter_enem(ENEM, IMAGENS)
+    assert (q["vestibular"], q["ano"], q["numero"], q["gabarito"]) == ("enem", 2019, 142, "C")
+    assert "[[imagem:7]]" in q["enunciado"] and "https://" not in q["enunciado"]
+    assert q["enunciado"].endswith("O valor é")
+    assert q["alternativas"][2] == {"letra": "C", "texto": "", "imagem_id": 8}
+    assert sorted(q["imagem_ids"]) == [7, 8]
+
+
+@pytest.mark.parametrize("mexer, motivo", [
+    (lambda i: i.update(correctAlternative=None), "sem gabarito"),
+    (lambda i: i["alternatives"].pop(), "alternativa faltando"),
+    (lambda i: i.update(context="![](https://enem.dev/broken-image.svg)"), "imagem quebrada"),
+])
+def test_descartes_do_enem(mexer, motivo):
+    item = copy.deepcopy(ENEM)
+    mexer(item)
+    with pytest.raises(conversao.Descarte) as erro:
+        conversao.converter_enem(item, IMAGENS)
+    assert erro.value.motivo == motivo
+
+
+def test_imagem_que_nao_baixou_descarta():
+    with pytest.raises(conversao.Descarte) as erro:
+        conversao.converter_enem(ENEM, {})
+    assert erro.value.motivo == "imagem nao baixada"
+
+
+BLUEX = {
+    "id": "USP_2023_35", "number": "35", "question": "TEXTO PARA AS QUESTÕES\nFrom French...",
+    "alternatives": "['a) primeira', 'b) segunda', 'c) terceira', 'd) quarta', 'e) quinta']",
+    "associated_images": "[]", "answer": "B", "has_associated_images": "False",
+    "alternatives_type": "string", "subject": "['english']",
+}
+
+
+def test_converter_bluex():
+    q = conversao.converter_bluex(BLUEX, {})
+    assert (q["vestibular"], q["ano"], q["numero"], q["gabarito"]) == ("fuvest", 2023, 35, "B")
+    assert q["materia"] == "Inglês" and q["fonte_dataset"] == "bluex"
+    assert [a["texto"] for a in q["alternativas"]] == ["primeira", "segunda", "terceira", "quarta", "quinta"]
+
+
+def test_bluex_unicamp_e_alternativa_em_imagem():
+    q = conversao.converter_bluex({**BLUEX, "id": "UNICAMP_2021_12", "number": "12"}, {})
+    assert q["vestibular"] == "unicamp" and q["ano"] == 2021
+    with pytest.raises(conversao.Descarte) as erro:
+        conversao.converter_bluex({**BLUEX, "alternatives_type": "images"}, {})
+    assert erro.value.motivo == "formato desconhecido"
+
+
+# --- Achados da checagem em formato REAL contra o datasets-server (29/09/2026) ---
+#
+# 1) `alternatives`, `associated_images` e `subject` chegam como LISTA de verdade
+#    pela API (config=default, split=questions), nao como string repr de lista.
+#    A fixture acima (com string) continua valendo porque `_lista_python` aceita
+#    os dois formatos -- e a API pode mudar isso de novo sem aviso.
+# 2) `has_associated_images` chega como bool de verdade (True/False), nao como
+#    string "True"/"False".
+# 3) As imagens do BLUEX NAO vem por URL: `associated_images`, quando existe,
+#    e' uma lista de string com os BYTES da imagem em base64, direto na linha
+#    do dataset (confirmado nas 566 linhas com imagem, das 1422 no total).
+#    Por isso `urls_de_imagem_do_bluex` nao tem URL pra devolver, e
+#    `converter_bluex` descarta a questao que precisaria da imagem.
+
+BLUEX_REAL = {
+    "id": "USP_2021_58", "number": 58,
+    "question": "As astronomers gaze into the depths of space...",
+    "alternatives": [
+        "a) verificar se sua composicao se assemelha a do Sol.",
+        "b) selecionar galaxias compostas por estrelas padrao.",
+        "c) calcular niveis de radiacao estelar e de energia gravitacional.",
+        "d) medir a densidade e grau de opacidade de neutrons.",
+        "e) testar a circulacao atmosferica em torno dos astros.",
+    ],
+    "associated_images": [], "answer": "A", "has_associated_images": False,
+    "alternatives_type": "string", "subject": ["english"],
+}
+
+
+def test_converter_bluex_aceita_lista_de_verdade_e_bool_de_verdade():
+    q = conversao.converter_bluex(BLUEX_REAL, {})
+    assert (q["vestibular"], q["ano"], q["numero"], q["gabarito"]) == ("fuvest", 2021, 58, "A")
+    assert q["materia"] == "Inglês"
+    assert q["alternativas"][0]["texto"] == "verificar se sua composicao se assemelha a do Sol."
+
+
+def test_urls_de_imagem_do_bluex_esta_sempre_vazio():
+    # A linha real tem bytes base64 em vez de URL: nada aqui e' baixavel.
+    linha = {**BLUEX_REAL, "has_associated_images": True,
+             "associated_images": ["/9j/4AAQSkZJRgABAQAAAQABAAD..."]}
+    assert conversao.urls_de_imagem_do_bluex(linha) == []
+
+
+def test_bluex_com_imagem_associada_descarta_por_nao_ter_como_baixar():
+    linha = {**BLUEX_REAL, "has_associated_images": True,
+             "associated_images": ["/9j/4AAQSkZJRgABAQAAAQABAAD..."]}
+    with pytest.raises(conversao.Descarte) as erro:
+        conversao.converter_bluex(linha, {})
+    assert erro.value.motivo == "imagem nao baixada"
