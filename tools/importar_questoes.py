@@ -80,11 +80,16 @@ BLUEX_URL = (
 )
 BLUEX_PAGINA = 100
 
-# 429 do enem.dev: espera fixa e tenta de novo, ate' este teto -- depois disso
-# desiste e deixa o erro subir (melhor parar visivelmente do que martelar a
-# API pra sempre).
-TENTATIVAS_429 = 5
-ESPERA_429_SEGUNDOS = 10
+# R13 (achado real 29/09/2026: o datasets-server do BLUEX devolveu 502 numa
+# checagem ao vivo): erro TRANSITORIO -- 429 do enem.dev, 5xx, timeout e erro
+# de rede/conexao -- tenta de novo em vez de descartar a pagina inteira ou
+# abortar a importacao por uma falha passageira do lado do servidor. Ate'
+# TENTATIVAS_TRANSITORIO tentativas; na ultima, o erro sobe e para a rodada
+# com uma mensagem clara -- como a importacao e' idempotente, o que ja' foi
+# gravado fica, e rodar de novo retoma dai' (conta em `ja_existiam`).
+TENTATIVAS_TRANSITORIO = 5
+ESPERA_429_SEGUNDOS = 10  # fixa: e' limite de COTA, esperar mais nao ajuda
+ESPERAS_CRESCENTES = (2, 4, 8, 16)  # 5xx/rede: crescente, uma por tentativa (exceto a ultima)
 
 
 @dataclass
@@ -142,26 +147,52 @@ def _esperar_se_limite_zerado(cabecalhos, dormir):
         pass  # cabecalho com lixo: nao trava a importacao por isso
 
 
-def _obter_pagina_enem(baixar_json, url, dormir):
-    """Uma pagina do enem.dev, com retry em 429 e espera pro rate limit."""
-    for tentativa in range(1, TENTATIVAS_429 + 1):
+def _chamar_com_retentativas(chamar, dormir):
+    """Chama `chamar()` (uma closure sem argumento) tolerando erro TRANSITORIO:
+
+    429 (espera fixa `ESPERA_429_SEGUNDOS`), 5xx, timeout e erro de rede
+    (`OSError` que nao seja um HTTPError 4xx "de verdade", ex. 404 -- esse
+    nao e' transitorio, tentar de novo nao muda nada, sobe na hora).
+
+    Usada tanto pra `baixar_json` quanto pra `baixar_bytes` (R13): as duas
+    tem o mesmo contrato de erro (`urllib.error.HTTPError`/`OSError`), entao
+    um retry generico serve pras duas sem duplicar o laco.
+
+    Na ultima tentativa, deixa o erro ORIGINAL subir (mensagem clara de
+    verdade, nao uma reembalada) -- quem chama decide o que fazer: parar a
+    rodada inteira (paginacao) ou descartar so' aquele item (imagem).
+    """
+    for tentativa in range(1, TENTATIVAS_TRANSITORIO + 1):
+        ultima = tentativa == TENTATIVAS_TRANSITORIO
         try:
-            dados, cabecalhos = baixar_json(url)
+            return chamar()
         except urllib.error.HTTPError as erro:
-            if erro.code == 429 and tentativa < TENTATIVAS_429:
-                dormir(ESPERA_429_SEGUNDOS)
-                continue
-            raise
-        _esperar_se_limite_zerado(cabecalhos, dormir)
-        return dados
-    raise RuntimeError("enem.dev: 429 persistente apos varias tentativas")
+            transitorio = erro.code == 429 or erro.code >= 500
+            if not transitorio or ultima:
+                raise
+            dormir(ESPERA_429_SEGUNDOS if erro.code == 429 else ESPERAS_CRESCENTES[tentativa - 1])
+        except OSError:
+            # Timeout, DNS, conexao recusada etc -- HTTPError ja' foi tratado
+            # acima (e' subclasse de OSError, mas com codigo pra decidir se e'
+            # transitorio); aqui e' sempre erro de rede, sempre vale tentar.
+            if ultima:
+                raise
+            dormir(ESPERAS_CRESCENTES[tentativa - 1])
 
 
-def _baixar_imagens_enem(item, baixar_bytes):
-    """Baixa e grava cada imagem do item. Levanta Descarte se alguma falhar,
+def _obter_pagina_enem(baixar_json, url, dormir):
+    """Uma pagina do enem.dev, com retry em erro transitorio e espera pro rate limit."""
+    dados, cabecalhos = _chamar_com_retentativas(lambda: baixar_json(url), dormir)
+    _esperar_se_limite_zerado(cabecalhos, dormir)
+    return dados
 
-    apagando ANTES as que ja' tinham sido gravadas nesta mesma chamada (nao
-    fica imagem orfa pra tras).
+
+def _baixar_imagens_enem(item, baixar_bytes, dormir):
+    """Baixa e grava cada imagem do item (com retry em erro transitorio --
+
+    R13). Levanta Descarte se uma imagem nao baixar mesmo depois das
+    retentativas, apagando ANTES as que ja' tinham sido gravadas nesta mesma
+    chamada (nao fica imagem orfa pra tras).
 
     Devolve (imagem_por_url, ids_gravados, bytes_totais).
     """
@@ -170,7 +201,7 @@ def _baixar_imagens_enem(item, baixar_bytes):
     total_bytes = 0
     for url in urls_de_imagem_do_enem(item):
         try:
-            dados, _ = baixar_bytes(url)
+            dados, _ = _chamar_com_retentativas(lambda u=url: baixar_bytes(u), dormir)
         except OSError:
             _apagar(ids)
             raise Descarte("imagem nao baixada")
@@ -181,7 +212,7 @@ def _baixar_imagens_enem(item, baixar_bytes):
     return imagem_por_url, ids, total_bytes
 
 
-def _importar_item_enem(item, baixar_bytes, relatorio):
+def _importar_item_enem(item, baixar_bytes, relatorio, dormir):
     ano, numero = int(item["year"]), int(item["index"])
     if repositorio.existe_questao("enem", ano, numero):
         relatorio.ja_existiam += 1
@@ -189,7 +220,7 @@ def _importar_item_enem(item, baixar_bytes, relatorio):
 
     ids = []
     try:
-        imagem_por_url, ids, total_bytes = _baixar_imagens_enem(item, baixar_bytes)
+        imagem_por_url, ids, total_bytes = _baixar_imagens_enem(item, baixar_bytes, dormir)
         questao = converter_enem(item, imagem_por_url)
     except Descarte as descarte:
         _apagar(ids)  # no-op se a imagem ja' foi apagada dentro de _baixar_imagens_enem
@@ -221,7 +252,7 @@ def importar_enem(baixar_json, baixar_bytes, anos, limite=None, dormir=time.slee
             for item in pagina.get("questions", []):
                 if limite is not None and relatorio.importadas >= limite:
                     return relatorio
-                _importar_item_enem(item, baixar_bytes, relatorio)
+                _importar_item_enem(item, baixar_bytes, relatorio, dormir)
             if not pagina.get("metadata", {}).get("hasMore"):
                 break
             offset += ENEM_PAGINA
@@ -292,7 +323,7 @@ def importar_bluex(baixar_json, baixar_bytes, limite=None, dormir=time.sleep):
         if limite is not None and relatorio.importadas >= limite:
             return relatorio
         url = f"{BLUEX_URL}&offset={offset}&length={BLUEX_PAGINA}"
-        dados, _ = baixar_json(url)
+        dados, _ = _chamar_com_retentativas(lambda u=url: baixar_json(u), dormir)
         total_linhas = dados.get("num_rows_total", 0)
         linhas = [r["row"] for r in dados.get("rows", [])]
         if not linhas:

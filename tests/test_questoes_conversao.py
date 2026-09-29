@@ -191,6 +191,39 @@ def test_bluex_day2_descarta_numero_repetido_e_day1_converte_normal():
     assert erro.value.motivo == "numero repetido na origem"
 
 
+# --- R12 (achado real 29/09/2026): Unicamp tem 4 alternativas (A-D), nao 5 ---
+
+BLUEX_UNICAMP_4ALT = {
+    "id": "UNICAMP_2021_10", "number": 10,
+    "question": "Enunciado Unicamp com 4 alternativas.",
+    "alternatives": ["a) primeira", "b) segunda", "c) terceira", "d) quarta"],
+    "associated_images": [], "answer": "B", "has_associated_images": False,
+    "alternatives_type": "string", "subject": ["mathematics"],
+}
+
+
+def test_converter_bluex_unicamp_com_4_alternativas_usa_letras_a_d():
+    q = conversao.converter_bluex(BLUEX_UNICAMP_4ALT, {})
+    assert [a["letra"] for a in q["alternativas"]] == ["A", "B", "C", "D"]
+    assert q["gabarito"] == "B"
+
+
+def test_converter_bluex_4_alternativas_com_gabarito_e_fica_sem_gabarito():
+    # "E" nunca foi oferecida numa questao de 4 alternativas -- nao pode
+    # passar como gabarito valido so' por estar na lista fixa de letras.
+    linha = {**BLUEX_UNICAMP_4ALT, "answer": "E"}
+    with pytest.raises(conversao.Descarte) as erro:
+        conversao.converter_bluex(linha, {})
+    assert erro.value.motivo == "sem gabarito"
+
+
+def test_converter_bluex_3_alternativas_descarta_alternativa_faltando():
+    linha = {**BLUEX_UNICAMP_4ALT, "alternatives": BLUEX_UNICAMP_4ALT["alternatives"][:3]}
+    with pytest.raises(conversao.Descarte) as erro:
+        conversao.converter_bluex(linha, {})
+    assert erro.value.motivo == "alternativa faltando"
+
+
 # --- chave_bluex: usada por tools/importar_questoes.py pra checar idempotencia
 # ANTES de baixar/gravar imagem (sem repetir o parsing do id de converter_bluex).
 

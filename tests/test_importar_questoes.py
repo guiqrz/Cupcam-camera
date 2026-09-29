@@ -6,6 +6,9 @@ verificado a parte, com poucas dezenas de questoes (ver o relatorio da task).
 """
 
 import json
+import urllib.error
+
+import pytest
 
 import tools.importar_questoes as importar_questoes
 from cupcam.persistencia.banco import get_connection
@@ -184,6 +187,116 @@ def test_bluex_base64_invalido_nao_grava_imagem_nenhuma(banco_temporario):
     # Nada foi gravado: a tabela de imagens continua vazia.
     with get_connection() as conn:
         assert conn.execute("SELECT COUNT(*) AS c FROM questao_imagens").fetchone()["c"] == 0
+
+
+# --- R13: retry em erro transitorio (5xx/timeout/rede), alem do 429 --------------
+
+def _502(url):
+    return urllib.error.HTTPError(url, 502, "Bad Gateway", None, None)
+
+
+def test_bluex_tenta_de_novo_em_502_ate_suceder(banco_temporario):
+    """Achado real do controlador: o datasets-server devolveu 502 numa checagem
+
+    ao vivo. 502 duas vezes, sucesso na terceira -- a importacao completa e
+    `dormir` foi chamado duas vezes (esperas crescentes 2s, 4s).
+    """
+    linha = _linha_bluex("USP_2020_7")
+    chamadas = {"n": 0}
+    esperas = []
+
+    def baixar_json(url):
+        chamadas["n"] += 1
+        if chamadas["n"] <= 2:
+            raise _502(url)
+        return _resposta_bluex([linha], 1), {}
+
+    r = importar_questoes.importar_bluex(baixar_json, lambda url: (b"", {}), dormir=esperas.append)
+
+    assert r.importadas == 1
+    assert repositorio.existe_questao("fuvest", 2020, 7)
+    assert esperas == [2, 4]
+
+
+def test_enem_pagina_tenta_de_novo_em_502_ate_suceder(banco_temporario):
+    chamadas = {"n": 0}
+    esperas = []
+
+    def baixar_json(url):
+        chamadas["n"] += 1
+        if chamadas["n"] <= 2:
+            raise _502(url)
+        return {"metadata": {"hasMore": False}, "questions": [_item(60)]}, {}
+
+    r = importar_questoes.importar_enem(
+        baixar_json, lambda url: (b"", {}), anos=[2019], dormir=esperas.append
+    )
+    assert r.importadas == 1
+    assert esperas == [2, 4]
+
+
+def test_enem_imagem_tenta_de_novo_em_erro_de_rede_transitorio(banco_temporario):
+    """R13 tambem se aplica ao download de BYTES (imagem), nao so' de JSON."""
+    item = _item_com_imagem(61, "https://enem.dev/ok.png")
+    chamadas = {"n": 0}
+    esperas = []
+
+    def baixar_json(url):
+        return {"metadata": {"hasMore": False}, "questions": [item]}, {}
+
+    def baixar_bytes(url):
+        chamadas["n"] += 1
+        if chamadas["n"] == 1:
+            raise OSError("timeout de conexao")
+        return b"bytes-da-imagem", {}
+
+    r = importar_questoes.importar_enem(
+        baixar_json, baixar_bytes, anos=[2019], dormir=esperas.append
+    )
+    assert r.importadas == 1
+    assert r.imagens == 1
+    assert esperas == [2]
+
+
+def test_bluex_erro_nao_transitorio_nao_tenta_de_novo(banco_temporario):
+    """404 (ou qualquer 4xx que nao seja 429) nao e' transitorio: sobe na hora,
+
+    sem gastar retentativa -- tentar de novo nao muda o resultado.
+    """
+    chamadas = {"n": 0}
+
+    def baixar_json(url):
+        chamadas["n"] += 1
+        raise urllib.error.HTTPError(url, 404, "Not Found", None, None)
+
+    with pytest.raises(urllib.error.HTTPError):
+        importar_questoes.importar_bluex(baixar_json, lambda url: (b"", {}), dormir=lambda s: None)
+    assert chamadas["n"] == 1
+
+
+def test_bluex_desiste_apos_retentativas_mas_o_que_ja_importou_fica(banco_temporario):
+    """Erro persistente PARA a rodada (mensagem clara, o erro original sobe) --
+
+    mas como a importacao e' idempotente, o que ja' foi gravado antes da
+    falha continua no banco.
+    """
+    linha = _linha_bluex("USP_2020_9")
+
+    def baixar_json_ok(url):
+        return _resposta_bluex([linha], 1), {}
+
+    r1 = importar_questoes.importar_bluex(baixar_json_ok, lambda url: (b"", {}), dormir=lambda s: None)
+    assert r1.importadas == 1
+
+    def baixar_json_sempre_502(url):
+        raise _502(url)
+
+    with pytest.raises(urllib.error.HTTPError):
+        importar_questoes.importar_bluex(
+            baixar_json_sempre_502, lambda url: (b"", {}), dormir=lambda s: None
+        )
+
+    assert repositorio.existe_questao("fuvest", 2020, 9)
 
 
 # --- 5: etiquetagem -------------------------------------------------------------

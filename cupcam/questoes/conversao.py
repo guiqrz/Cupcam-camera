@@ -247,12 +247,25 @@ def converter_bluex(linha, imagem_por_url):
         raise Descarte("numero repetido na origem")
 
     urls = urls_de_imagem_do_bluex(linha)
+
+    # R12 (achado real contra o datasets-server, 29/09/2026): a Unicamp tem 4
+    # alternativas (A-D) em vez de 5 -- as 685 questoes de texto da Unicamp na
+    # base real vinham TODAS com 4, e o "== 5" fixo descartava o vestibular
+    # INTEIRO por "alternativa faltando". As letras validas (e as validas pro
+    # gabarito) dependem de quantas a linha tem: sem isso, um gabarito "E"
+    # numa questao Unicamp de 4 alternativas passaria como valido por
+    # acidente (E nunca foi oferecida). Fuvest continua com 5 (A-E).
+    brutas = _lista_python(linha.get("alternatives"))
+    if len(brutas) not in (4, 5):
+        raise Descarte("alternativa faltando")
+    letras = _LETRAS[: len(brutas)]
+
     gabarito = (linha.get("answer") or "").strip().upper()
-    if gabarito not in _LETRAS:
+    if gabarito not in letras:
         raise Descarte("sem gabarito")
 
-    textos = [_PREFIXO_DA_ALTERNATIVA.sub("", str(t)).strip() for t in _lista_python(linha.get("alternatives"))]
-    if len(textos) != 5 or not all(textos):
+    textos = [_PREFIXO_DA_ALTERNATIVA.sub("", str(t)).strip() for t in brutas]
+    if not all(textos):
         raise Descarte("alternativa faltando")
 
     usadas = [_conferir_url(u, imagem_por_url) for u in urls]
@@ -267,6 +280,6 @@ def converter_bluex(linha, imagem_por_url):
         "vestibular": "fuvest" if origem.group(1) == "USP" else "unicamp",
         "ano": int(origem.group(2)), "numero": int(origem.group(3)),
         "area": None, "materia": materia, "enunciado": enunciado,
-        "alternativas": [{"letra": l, "texto": t, "imagem_id": None} for l, t in zip(_LETRAS, textos)],
+        "alternativas": [{"letra": l, "texto": t, "imagem_id": None} for l, t in zip(letras, textos)],
         "gabarito": gabarito, "fonte_dataset": "bluex", "imagem_ids": usadas,
     }
