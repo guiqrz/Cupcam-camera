@@ -25,6 +25,7 @@ import datetime
 import functools
 import logging
 import os
+import ipaddress
 import re
 import secrets
 import sqlite3
@@ -521,24 +522,30 @@ def login(corpo: LoginRequisitado, request: Request):
     certo. Contar so' depois da falha deixava uma rajada paralela passar
     inteira pela checagem enquanto o bcrypt rodava.
     """
-    ip = _ip_do_cliente(request)
+    return _login_com_limite(corpo.email, corpo.senha, _ip_do_cliente(request))
+
+
+def _login_com_limite(email: str, senha: str, ip: str) -> dict:
+    """Confere a senha respeitando o rate limit por IP e por conta. Devolve {"token"}.
+
+    Compartilhado por /auth/login (o navegador chama direto) e /conta/entrar
+    (o servidor do app chama em nome do professor) -- a regra de tentativas
+    tem que ser UMA so'.
+    """
     try:
-        tentativa_id = gestao_usuarios.reservar_tentativa_de_login(ip, corpo.email)
+        tentativa_id = gestao_usuarios.reservar_tentativa_de_login(ip, email)
     except gestao_usuarios.LimiteDeTentativasError as erro:
         raise HTTPException(status_code=429, detail=str(erro))
 
     try:
-        usuario = gestao_usuarios.autenticar(corpo.email, corpo.senha)
+        usuario = gestao_usuarios.autenticar(email, senha)
     except gestao_usuarios.CredenciaisInvalidasError as erro:
         # A reserva fica: ela agora E' o registro desta falha.
-        logger.warning(
-            "[seguranca] login falhou para %s", _mascarar_email(corpo.email)
-        )
+        logger.warning("[seguranca] login falhou para %s", _mascarar_email(email))
         raise HTTPException(status_code=401, detail=str(erro))
 
     gestao_usuarios.liberar_tentativa_de_login(tentativa_id)
-    token = gestao_usuarios.gerar_token_de_login(usuario["id"])
-    return {"token": token}
+    return {"token": gestao_usuarios.gerar_token_de_login(usuario["id"])}
 
 
 @router_auth.post("/trocar-token")
@@ -620,6 +627,39 @@ def sessao_atual(x_sessao: str = Header(default="")):
             "nome": usuario["nome"],
         }
     }
+
+
+class LoginPeloApp(BaseModel):
+    """Corpo do POST /conta/entrar."""
+
+    email: str
+    senha: str
+    # IP do NAVEGADOR do professor, como o servidor do app o viu. Texto livre
+    # curto: ele so' serve de chave do rate limit, nunca e' usado pra rede.
+    ip: str = Field(default="", max_length=64)
+
+
+@app.post("/conta/entrar", status_code=201)
+def entrar_pelo_app(corpo: LoginPeloApp):
+    """Login feito pelo SERVIDOR do app em nome do professor. Devolve {"token"}.
+
+    POR QUE EXISTE (29/09/2026): a tela de espera "servidores ligando" faz o
+    login do lado do app, enquanto o Render acorda. Por /auth/login, todo
+    professor chegaria com o IP da Vercel, e 5 senhas erradas de QUALQUER um
+    bloqueariam o login da escola inteira por 5 minutos. Aqui o app informa o
+    IP real do navegador -- e so' pode fazer isso porque a rota exige a
+    X-API-Key (herda exigir_chave), que so' o servidor do app tem.
+
+    Mesmos codigos de /auth/login: 401 senha errada, 429 limite.
+    """
+    ip = corpo.ip.strip()
+    try:
+        ip = str(ipaddress.ip_address(ip))
+    except ValueError:
+        # Sem IP legivel, todas as chamadas sem IP dividem um balde so' -- o
+        # comportamento seguro (restritivo), e nao um balde novo por chamada.
+        ip = "app-sem-ip"
+    return _login_com_limite(corpo.email, corpo.senha, ip)
 
 
 @app.post("/conta/sair", status_code=204)

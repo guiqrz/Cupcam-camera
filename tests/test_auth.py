@@ -349,3 +349,70 @@ def test_app_real_tem_x_sessao_nos_headers_do_cors():
     cors = [m for m in api.app.user_middleware if m.cls is CORSMiddleware]
     assert len(cors) == 1
     assert "X-Sessao" in cors[0].kwargs["allow_headers"]
+
+
+# --- POST /conta/entrar: login feito pelo servidor do app (29/09/2026) --------
+#
+# A tela "servidores ligando" faz o login do lado do app. Todo professor
+# chegaria com o IP da Vercel; o app informa o IP real, e a rota so' aceita
+# isso porque exige a X-API-Key.
+
+_CHAVE = {"X-API-Key": "chave-de-teste"}
+
+
+def _entrar(cliente, senha, ip, headers=_CHAVE):
+    return cliente.post(
+        "/conta/entrar",
+        headers=headers,
+        json={"email": "prof@escola.com", "senha": senha, "ip": ip},
+    )
+
+
+def test_entrar_pelo_app_devolve_token_que_vira_sessao(cliente):
+    gestao_usuarios.criar_usuario("prof@escola.com", "senha-certa", "professor")
+
+    resposta = _entrar(cliente, "senha-certa", "200.1.2.3")
+
+    assert resposta.status_code == 201
+    troca = cliente.post("/auth/trocar-token", json={"token": resposta.json()["token"]})
+    assert troca.status_code == 200
+
+
+def test_entrar_pelo_app_exige_a_chave(cliente):
+    gestao_usuarios.criar_usuario("prof@escola.com", "senha-certa", "professor")
+
+    assert _entrar(cliente, "senha-certa", "200.1.2.3", headers={}).status_code == 401
+
+
+def test_entrar_pelo_app_senha_errada_401(cliente):
+    gestao_usuarios.criar_usuario("prof@escola.com", "senha-certa", "professor")
+
+    assert _entrar(cliente, "errada", "200.1.2.3").status_code == 401
+
+
+def test_entrar_pelo_app_limita_por_ip_do_professor_nao_do_servidor(cliente):
+    # Contas diferentes pra nao cair no limite POR CONTA (10/15 min).
+    gestao_usuarios.criar_usuario("prof@escola.com", "senha-certa", "professor")
+    for _ in range(5):
+        cliente.post(
+            "/conta/entrar",
+            headers=_CHAVE,
+            json={"email": "outro@escola.com", "senha": "x", "ip": "200.1.2.3"},
+        )
+
+    # O IP que errou 5 vezes esta' bloqueado...
+    assert _entrar(cliente, "senha-certa", "200.1.2.3").status_code == 429
+    # ...e outro professor, pelo MESMO servidor do app, entra normalmente.
+    assert _entrar(cliente, "senha-certa", "189.9.9.9").status_code == 201
+
+
+def test_entrar_pelo_app_sem_ip_valido_divide_um_balde_so(cliente):
+    gestao_usuarios.criar_usuario("prof@escola.com", "senha-certa", "professor")
+    for ip in ["", "lixo", "999.1.1.1", "nao-e-ip", "x"]:
+        cliente.post(
+            "/conta/entrar",
+            headers=_CHAVE,
+            json={"email": "outro@escola.com", "senha": "x", "ip": ip},
+        )
+
+    assert _entrar(cliente, "senha-certa", "tambem-lixo").status_code == 429
