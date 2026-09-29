@@ -1,5 +1,7 @@
+import threading
 from pathlib import Path
 
+import numpy as np
 import pytest
 
 import cupcam.main as m
@@ -21,6 +23,19 @@ def banco_da_sessao_simulado(monkeypatch):
     """
     monkeypatch.setattr(m, "ler_inicio_da_sessao", lambda sessao_id: "2026-09-27 10:00:00")
     monkeypatch.setattr(m, "registrar_modo", lambda sessao_id, modo: None)
+
+
+@pytest.fixture(autouse=True)
+def processamento_em_fila(monkeypatch):
+    """Pose, rosto e leitura da camera rodam no proprio loop, sem thread.
+
+    Os testes deste arquivo contam O QUE aconteceu em CADA frame (pose no frame
+    1, 4, 7; RA no 2o frame...). Com threads o resultado chegaria "alguns frames
+    depois", conforme o agendador do SO. O caminho em thread tem os testes
+    proprios em test_concorrencia.py, test_leitor_continuo.py e no teste de
+    integracao `test_em_segundo_plano_*` no fim deste arquivo, que liga isto.
+    """
+    monkeypatch.setattr(m, "PROCESSAMENTO_EM_SEGUNDO_PLANO", False)
 
 
 def test_formatar_resultado_sem_pessoas():
@@ -2015,3 +2030,294 @@ def test_a_peneira_nao_afeta_o_yolo(monkeypatch):
 
     assert len(chamadas_yolo) == 6
     assert extrator.chamadas == 2
+
+
+# --- Pose e rosto em segundo plano (28/09/2026) ---------------------------------
+#
+# Medido: o rosto (~500 ms por ciclo) e a pose (~25-50 ms) paravam o video.
+# Agora eles rodam em trabalhadores (cupcam/concorrencia.py) e o resultado chega
+# ALGUNS FRAMES DEPOIS. O que estes testes protegem:
+#   - o rotulo atrasado cai na caixa da pessoa certa, mesmo com a ordem trocada;
+#   - leitura medida antes de uma troca de modo nao entra no agregador do novo;
+#   - o reconhecimento em andamento no fim da aula ainda marca presenca;
+#   - a captura pede pro Windows nao limitar a CPU dela.
+
+
+class TrabalhadorAtrasado:
+    """Duble deterministico do TrabalhadorEmSegundoPlano: aceita todo pedido,
+    calcula na hora, mas so' ENTREGA o resultado `atraso` coletas depois —
+    simula a analise chegando com o video ja' alguns frames a frente."""
+
+    atraso = 1
+    instancias = {}
+
+    def __init__(self, funcao, nome, em_thread=True):
+        self._funcao = funcao
+        self._fila = []  # [coletas_restantes, resultado]
+        TrabalhadorAtrasado.instancias[nome] = self
+
+    def enviar(self, *args):
+        self._fila.append([self.atraso, self._funcao(*args)])
+        return True
+
+    def coletar(self):
+        for item in self._fila:
+            item[0] -= 1
+        if self._fila and self._fila[0][0] < 0:
+            return self._fila.pop(0)[1]
+        return None
+
+    def encerrar(self, espera_maxima=5.0):
+        pass
+
+
+@pytest.fixture
+def trabalhador_atrasado(monkeypatch):
+    TrabalhadorAtrasado.instancias = {}
+    monkeypatch.setattr(TrabalhadorAtrasado, "atraso", 1)
+    monkeypatch.setattr(m, "TrabalhadorEmSegundoPlano", TrabalhadorAtrasado)
+    return TrabalhadorAtrasado
+
+
+def test_rotulo_atrasado_cai_na_pessoa_certa_mesmo_com_a_ordem_trocada(
+    monkeypatch, trabalhador_atrasado
+):
+    """Frame 1: pose de [A, B] = [atento, desatento]. Frame 2: o YOLO devolve as
+    MESMAS pessoas na ordem [B, A], um pouco mexidas, e a leitura do frame 1 so'
+    chega agora. Casar pelo indice pintaria "atento" no B."""
+    caixa_a = (0, 0, 100, 200)
+    caixa_b = (300, 0, 400, 200)
+    deteccoes = [[caixa_a, caixa_b], [(302, 2, 401, 201), (1, 1, 99, 199)]]
+
+    class DetectorQueTrocaAOrdem:
+        def detectar_pessoas_e_celulares(self, frame):
+            return deteccoes.pop(0), []
+
+    class ClassificadorDoisRotulos:
+        def classificar_lote(self, landmarks):
+            return ["atento", "desatento"]
+
+    camera = CameraFalsa(frames=["frame1", "frame2"])
+    paineis = _mockar_painel(monkeypatch)
+    monkeypatch.setattr(m, "MOSTRAR_DEBUG", True)
+    monkeypatch.setattr(m, "Camera", lambda: camera)
+    monkeypatch.setattr(m, "Detector", DetectorQueTrocaAOrdem)
+    monkeypatch.setattr(m, "ExtractorLandmarks", ExtratorFalso)
+    monkeypatch.setattr(m, "Classificador", ClassificadorDoisRotulos)
+    monkeypatch.setattr(m, "Agregador", AgregadorFalso)
+    _mockar_banco(monkeypatch, turma=None)
+    _mockar_mqtt(monkeypatch)
+
+    m.main()
+
+    desenhos = paineis[0].chamadas_desenhar
+    assert desenhos[0]["rotulos"] == [None, None]  # leitura ainda nao chegou
+    assert desenhos[1]["rotulos"] == ["desatento", "atento"]
+
+
+def test_leitura_de_pose_de_antes_da_troca_de_modo_e_descartada(
+    monkeypatch, relogio, trabalhador_atrasado
+):
+    """Pose pedida em Aula que so' chega depois de Aula -> Descanso -> Aula.
+    Ela foi medida num periodo que nao conta mais: nao pode entrar no agregador
+    do periodo novo."""
+    monkeypatch.setattr(trabalhador_atrasado, "atraso", 2)
+    agregador = AgregadorQueRegistra()
+
+    class ClassificadorAtento:
+        def classificar_lote(self, landmarks):
+            return ["atento"] * len(landmarks)
+
+    # O modo e' relido 1x por "segundo"; o relogio anda 2s por frame, entao
+    # cada frame termina com uma leitura: Descanso, depois Aula de novo.
+    pedidos_de_modo = [modos.DESCANSO, modos.AULA, modos.AULA]
+    monkeypatch.setattr(
+        m, "ler_modo_pedido", lambda: pedidos_de_modo.pop(0) if pedidos_de_modo else None
+    )
+
+    frames = ["f1", "f2", "f3"]
+
+    class CameraComRelogio(CameraFalsa):
+        def ler_frame(self):
+            if not frames:
+                return None
+            relogio["agora"] += 2.0
+            return frames.pop(0)
+
+    class DetectorComPessoa:
+        def detectar_pessoas_e_celulares(self, frame):
+            return [(0, 0, 10, 10)], []
+
+    monkeypatch.setattr(m, "MOSTRAR_DEBUG", False)
+    monkeypatch.setattr(m, "Camera", CameraComRelogio)
+    monkeypatch.setattr(m, "Detector", DetectorComPessoa)
+    monkeypatch.setattr(m, "ExtractorLandmarks", ExtratorContador)
+    monkeypatch.setattr(m, "Classificador", ClassificadorAtento)
+    monkeypatch.setattr(m, "Agregador", lambda *a, **k: agregador)
+    monkeypatch.setattr(m, "ler_pedido_de_lousa", lambda: None)
+    _mockar_banco(monkeypatch, turma=None)
+    _mockar_mqtt(monkeypatch)
+
+    m.main()
+
+    # f1 (Aula) pediu pose; f3 (Aula de novo) pediu outra. A de f1 chega em f3
+    # com a geracao velha -> descartada. A de f3 so' chegaria em f5.
+    assert agregador.recebidos == []
+
+
+def test_reconhecimento_em_andamento_no_fim_da_aula_ainda_marca_presenca(
+    monkeypatch, relogio, trabalhador_atrasado
+):
+    """O aluno foi reconhecido no ultimo ciclo, mas o resultado so' ficaria
+    pronto depois do ultimo frame. Sem o registro no encerramento, ele sairia
+    como falta so' porque a camera desligou no meio do ciclo."""
+    monkeypatch.setattr(trabalhador_atrasado, "atraso", 5)  # nunca chega no loop
+
+    # O encerrar() real espera a thread terminar, e ai' o resultado fica pronto.
+    def encerrar_entregando(self, espera_maxima=5.0):
+        for item in self._fila:
+            item[0] = 0
+
+    monkeypatch.setattr(trabalhador_atrasado, "encerrar", encerrar_entregando)
+
+    class ReconhecedorUmAluno:
+        roster = [("32TB-01", None)]
+
+        def __init__(self, turma_id):
+            pass
+
+        def atualizar_roster(self):
+            pass
+
+        def reconhecer_lote_detalhado(self, frame, boxes):
+            return [{"ra": "32TB-01", "similaridade": 0.9, "ra_candidato": "32TB-01"}]
+
+    frames = ["f1"]
+
+    class CameraComRelogio(CameraFalsa):
+        def ler_frame(self):
+            if not frames:
+                return None
+            relogio["agora"] += 2.0
+            return frames.pop(0)
+
+    class DetectorComPessoa:
+        def detectar_pessoas_e_celulares(self, frame):
+            return [(0, 0, 10, 10)], []
+
+    presencas = []
+    monkeypatch.setattr(m, "MOSTRAR_DEBUG", False)
+    monkeypatch.setattr(m, "Camera", CameraComRelogio)
+    monkeypatch.setattr(m, "Detector", DetectorComPessoa)
+    monkeypatch.setattr(m, "ExtractorLandmarks", ExtratorFalso)
+    monkeypatch.setattr(m, "Classificador", ClassificadorFalso)
+    monkeypatch.setattr(m, "Agregador", AgregadorFalso)
+    monkeypatch.setattr(m, "Reconhecedor", ReconhecedorUmAluno)
+    _mockar_banco(monkeypatch, turma={"id": 1, "nome": "32TB - Biologia"})
+    monkeypatch.setattr(m, "marcar_presenca", lambda sessao_id, ra: presencas.append(ra))
+    _mockar_mqtt(monkeypatch)
+
+    m.main()
+
+    assert presencas == ["32TB-01"]
+
+
+def test_trabalhadores_param_antes_de_fechar_o_mediapipe(monkeypatch, trabalhador_atrasado):
+    """Fechar o MediaPipe com uma pose em andamento na outra thread derruba o
+    processo; a ordem do encerramento e' o que impede isso."""
+    ordem = []
+
+    class ExtratorQueAnota(ExtratorFalso):
+        def liberar(self):
+            ordem.append("extrator liberado")
+
+    def encerrar_anotando(self, espera_maxima=5.0):
+        ordem.append("trabalhador encerrado")
+
+    monkeypatch.setattr(trabalhador_atrasado, "encerrar", encerrar_anotando)
+    monkeypatch.setattr(m, "Camera", lambda: CameraFalsa(frames=["f1"]))
+    monkeypatch.setattr(m, "Detector", DetectorFalso)
+    monkeypatch.setattr(m, "ExtractorLandmarks", ExtratorQueAnota)
+    monkeypatch.setattr(m, "Classificador", ClassificadorFalso)
+    monkeypatch.setattr(m, "Agregador", AgregadorFalso)
+    monkeypatch.setattr(m, "MOSTRAR_DEBUG", False)
+    _mockar_banco(monkeypatch)
+    _mockar_mqtt(monkeypatch)
+
+    m.main()
+
+    assert ordem == ["trabalhador encerrado", "extrator liberado"]
+
+
+def test_captura_pede_pro_windows_nao_limitar_a_cpu(monkeypatch):
+    chamadas = []
+    monkeypatch.setattr(m, "desligar_limitacao_de_energia", lambda: chamadas.append(1) or True)
+    monkeypatch.setattr(m, "Camera", lambda: CameraFalsa(frames=[]))
+    monkeypatch.setattr(m, "Detector", DetectorFalso)
+    monkeypatch.setattr(m, "ExtractorLandmarks", ExtratorFalso)
+    monkeypatch.setattr(m, "Classificador", ClassificadorFalso)
+    monkeypatch.setattr(m, "Agregador", AgregadorFalso)
+    _mockar_banco(monkeypatch)
+    _mockar_mqtt(monkeypatch)
+
+    m.main()
+
+    assert chamadas == [1]
+
+
+def test_em_segundo_plano_de_verdade_a_aula_roda_e_marca_presenca(monkeypatch, relogio):
+    """Integracao com as threads REAIS (leitor da camera + pose + rosto): o
+    loop tem que terminar, soltar camera e extrator, e a chamada tem que sair —
+    pelo loop ou, no pior caso, pelo registro do encerramento."""
+    monkeypatch.setattr(m, "PROCESSAMENTO_EM_SEGUNDO_PLANO", True)
+
+    class ReconhecedorUmAluno:
+        roster = [("32TB-01", None)]
+
+        def __init__(self, turma_id):
+            pass
+
+        def atualizar_roster(self):
+            pass
+
+        def reconhecer_lote_detalhado(self, frame, boxes):
+            return [{"ra": "32TB-01", "similaridade": 0.9, "ra_candidato": "32TB-01"}] * len(boxes)
+
+    class CameraComFramesDeVerdade(CameraFalsa):
+        """Frames numpy: o modo em thread copia o frame antes de analisar."""
+
+        def ler_frame(self):
+            if not self._frames:
+                return None
+            self._frames.pop(0)
+            return np.zeros((4, 4, 3), dtype=np.uint8)
+
+    class DetectorComPessoa:
+        # O relogio anda AQUI, no loop, e nao na camera: a thread de leitura
+        # consome os frames falsos antes de o loop comecar, e o relogio andaria
+        # antes de o cronometro do reconhecimento ser zerado.
+        def detectar_pessoas_e_celulares(self, frame):
+            relogio["agora"] += 2.0
+            return [(0, 0, 2, 2)], []
+
+    camera = CameraComFramesDeVerdade(frames=["f"] * 5)
+    extrator = ExtratorContador()
+    presencas = []
+    monkeypatch.setattr(m, "MOSTRAR_DEBUG", False)
+    monkeypatch.setattr(m, "Camera", lambda: camera)
+    monkeypatch.setattr(m, "Detector", DetectorComPessoa)
+    monkeypatch.setattr(m, "ExtractorLandmarks", lambda: extrator)
+    monkeypatch.setattr(m, "Classificador", ClassificadorFalso)
+    monkeypatch.setattr(m, "Agregador", AgregadorFalso)
+    monkeypatch.setattr(m, "Reconhecedor", ReconhecedorUmAluno)
+    _mockar_banco(monkeypatch, turma={"id": 1, "nome": "32TB - Biologia"})
+    monkeypatch.setattr(m, "marcar_presenca", lambda sessao_id, ra: presencas.append(ra))
+    _mockar_mqtt(monkeypatch)
+
+    m.main()
+
+    assert presencas == ["32TB-01"]
+    assert camera.liberada is True
+    assert extrator.liberado is True
+    vivas = {t.name for t in threading.enumerate() if t.is_alive()}
+    assert not vivas & {"camera", "pose", "rosto"}

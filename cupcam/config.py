@@ -22,7 +22,17 @@ load_dotenv(RAIZ_PROJETO / ".env", override=False)
 SALA_ID = "sala_32A"
 CAMERA_INDEX = 0
 RESOLUCAO_PROCESSAMENTO = (640, 480)
-FPS_ALVO = 15
+# 30 desde 28/09/2026. O 15 antigo era um TETO nosso, nao da webcam: medida com
+# o backend padrao do OpenCV ela entrega 29,6-30,0 fps a 640x480 (os 16,8 fps de
+# 13/09 batem com o backend DSHOW, e com pouca luz a webcam tambem alonga a
+# exposicao e perde quadro — sala iluminada importa). Com pose e rosto fora do
+# loop (PROCESSAMENTO_EM_SEGUNDO_PLANO), o que sobra por frame e' YOLO + desenho.
+FPS_ALVO = 30
+# Pose e reconhecimento facial rodam em threads proprias, e a webcam e' lida
+# numa terceira (ver cupcam/concorrencia.py e cupcam/capture/leitor_continuo.py).
+# False volta ao loop em fila de antes — e' o que os testes do main usam, pra
+# terem resultado deterministico frame a frame.
+PROCESSAMENTO_EM_SEGUNDO_PLANO = True
 JANELA_AGREGACAO_SEGUNDOS = 5
 ATUALIZACAO_AGREGACAO_SEGUNDOS = 1
 # Roda a pose (MediaPipe + classificador) 1 frame a cada N, em vez de em todos.
@@ -52,6 +62,11 @@ ATUALIZACAO_AGREGACAO_SEGUNDOS = 1
 #
 # O YOLO continua rodando em TODO frame: e' ele que desenha as caixas do painel
 # e detecta celular, e a 23 ms ja nao e' o problema.
+#
+# Desde 28/09/2026 a pose roda em segundo plano: a cada N frames o loop OFERECE
+# o frame, e se a analise anterior ainda nao terminou a oferta e' descartada.
+# A 30 fps isso da' no maximo ~10 leituras/s; com a sala cheia a propria pose
+# limita o ritmo, sem nunca travar o video.
 POSE_1_FRAME_A_CADA = 3
 YOLO_CONFIANCA_MINIMA = 0.5
 # Celular com a capinha virada pra camera nao mostra tela, e o YOLO (COCO tem

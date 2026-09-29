@@ -90,6 +90,39 @@ def test_desenha_caixa_rotulo_por_pessoa_e_caixa_de_celular(cv2_falso):
     assert cv2_falso.imshow_shape == (480, 960, 3)
 
 
+def test_pessoa_sem_rotulo_ainda_vira_caixa_neutra_sem_texto(cv2_falso):
+    """Com a pose em segundo plano, quem acabou de entrar no video ainda nao
+    tem rotulo (None). A caixa aparece, fina e cinza, e nenhum texto e' escrito
+    — nem "None", nem um rotulo emprestado de outra pessoa."""
+    painel = Painel("sala_32A")
+
+    painel.desenhar(_frame(), _dados(boxes=[(0, 0, 10, 10), (50, 0, 60, 10)], rotulos=["atento", None]))
+
+    contornos_de_pessoa = [r for r in cv2_falso.retangulos if r[3] in (1, 2) and r[0] != r[1]]
+    assert ((50, 0), (60, 10), painel_mod.COR_INATIVO, 1) in contornos_de_pessoa
+    assert "atento" in cv2_falso.textos
+    assert None not in cv2_falso.textos
+    assert "None" not in cv2_falso.textos
+
+
+def test_caixa_sem_reconhecimento_casado_nao_escreve_identidade(cv2_falso):
+    """O main leva o ultimo reconhecimento pras caixas atuais; caixa sem par
+    chega como None e simplesmente fica sem RA."""
+    painel = Painel("sala_32A")
+    reconhecido = {"ra": "32TB-01", "similaridade": 0.9, "ra_candidato": "32TB-01"}
+
+    painel.desenhar(
+        _frame(),
+        _dados(
+            boxes=[(0, 0, 10, 10), (50, 0, 60, 10)],
+            rotulos=["atento", "atento"],
+            reconhecimentos=[reconhecido, None],
+        ),
+    )
+
+    assert cv2_falso.textos.count("RA 32TB-01") == 1
+
+
 def test_barras_de_percentual_aparecem_quando_ha_resultado(cv2_falso):
     painel = Painel("sala_32A")
 

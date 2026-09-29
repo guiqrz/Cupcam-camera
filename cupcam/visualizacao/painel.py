@@ -109,17 +109,25 @@ class Painel:
         modo_calibracao = dados["modo_calibracao"]
 
         for (x1, y1, x2, y2), rotulo in zip(boxes, rotulos):
+            if rotulo is None:
+                # Pessoa que acabou de aparecer: a pose roda em segundo plano e
+                # o rotulo dela ainda nao chegou. Caixa neutra, sem texto — um
+                # "atento" herdado de outra pessoa seria pior que nada.
+                cv2.rectangle(frame, (x1, y1), (x2, y2), COR_INATIVO, 1)
+                continue
             cor = CORES_ROTULO.get(rotulo, COR_PADRAO_ROTULO)
             cv2.rectangle(frame, (x1, y1), (x2, y2), cor, 2)
             # max(..., 15): se a caixa comeca colada no topo, o texto acima ficaria
             # fora do frame — empurramos pra baixo pra continuar visivel.
             cv2.putText(frame, rotulo, (x1, max(y1 - 10, 15)), FONTE, 0.6, cor, 2)
 
-        # reconhecimentos e' None nos frames em que o ciclo de reconhecimento nao
-        # rodou (throttle) — nesses, a identidade simplesmente nao aparece, porque
-        # sem rastreamento de pessoa entre frames nao da' pra "arrastar" o RA.
+        # reconhecimentos e' None antes do primeiro ciclo de reconhecimento. Depois
+        # dele, o main leva o ultimo resultado pras caixas atuais por sobreposicao
+        # (cupcam/vision/casamento.py); caixa sem par vem como None e fica sem texto.
         if reconhecimentos is not None:
             for (x1, y1, x2, y2), det in zip(boxes, reconhecimentos):
+                if det is None:
+                    continue
                 texto, cor = self._texto_identidade(det, modo_calibracao)
                 if texto is not None:
                     cv2.putText(frame, texto, (x1, y2 + 20), FONTE, 0.6, cor, 2)
