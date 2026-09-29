@@ -30,6 +30,7 @@ exato de configuracao esta na Task 14). Sem `--sim`, o script SEMPRE mostra
 se nao houver terminal interativo pra confirmar.
 
 USO
+    py tools/importar_questoes.py --fonte todas        (ENEM 2009-2023 + BLUEX: o da publicacao)
     py tools/importar_questoes.py --fonte enem --anos 2019 2020 2021
     py tools/importar_questoes.py --fonte bluex
     py tools/importar_questoes.py --fonte todas --anos 2019 2020 --sim
@@ -72,6 +73,9 @@ USER_AGENT = "cupcam-importador"
 TIMEOUT_SEGUNDOS = 30
 
 ENEM_URL = "https://api.enem.dev/v1/exams/{ano}/questions"
+# Anos que o enem.dev publica (medido em 27/09/2026, spec §3/§6). E' o padrao
+# de --anos: o comando da publicacao (`--fonte todas`) importa todos.
+ANOS_DO_ENEM = tuple(range(2009, 2024))
 ENEM_PAGINA = 50
 
 BLUEX_URL = (
@@ -442,8 +446,8 @@ def main(argv=None):
     )
     parser.add_argument("--fonte", choices=["enem", "bluex", "todas"], default="todas")
     parser.add_argument(
-        "--anos", type=int, nargs="+",
-        help="anos do ENEM a importar (obrigatorio se --fonte inclui enem)",
+        "--anos", type=int, nargs="+", default=list(ANOS_DO_ENEM),
+        help=f"anos do ENEM a importar (padrao: {ANOS_DO_ENEM[0]}-{ANOS_DO_ENEM[-1]})",
     )
     parser.add_argument("--limite", type=int, help="teto de questoes NOVAS importadas/etiquetadas")
     parser.add_argument("--so-etiquetar", action="store_true", help="pula a importacao, so' etiqueta")
@@ -454,10 +458,6 @@ def main(argv=None):
 
     if argumentos.so_etiquetar and argumentos.sem_etiquetar:
         parser.error("--so-etiquetar e --sem-etiquetar juntos nao fazem nada")
-
-    precisa_do_enem = argumentos.fonte in ("enem", "todas") and not argumentos.so_etiquetar
-    if precisa_do_enem and not argumentos.anos:
-        parser.error("--anos e' obrigatorio pra importar do ENEM")
 
     _confirmar_destino(argumentos.sim)
 

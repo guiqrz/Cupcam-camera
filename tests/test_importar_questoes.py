@@ -350,3 +350,23 @@ def test_etiquetar_respeita_limite_de_questoes(banco_temporario):
     total = importar_questoes.etiquetar(perguntar_ao_modelo, limite=2)
     assert total == 2
     assert repositorio.total_etiquetadas() == 2
+
+
+# --- CLI: o comando da publicacao (`--fonte todas`) importa ENEM 2009-2023 -----
+
+
+def test_sem_anos_o_enem_vai_de_2009_a_2023(banco_temporario, monkeypatch):
+    """Spec §6: ENEM 2009-2023. O comando da publicacao nao passa --anos, e
+    antes disso ele era recusado com "--anos e' obrigatorio"."""
+    chamadas = {}
+
+    def importar_enem_falso(baixar_json, baixar_bytes, anos, limite=None):
+        chamadas["anos"] = list(anos)
+        return importar_questoes.Relatorio()
+
+    monkeypatch.setattr(importar_questoes, "importar_enem", importar_enem_falso)
+    monkeypatch.setattr(importar_questoes, "_confirmar_destino", lambda sim: None)
+
+    importar_questoes.main(["--fonte", "enem", "--sem-etiquetar", "--sim"])
+
+    assert chamadas["anos"] == list(range(2009, 2024))
