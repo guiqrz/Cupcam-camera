@@ -2321,3 +2321,43 @@ def test_em_segundo_plano_de_verdade_a_aula_roda_e_marca_presenca(monkeypatch, r
     assert extrator.liberado is True
     vivas = {t.name for t in threading.enumerate() if t.is_alive()}
     assert not vivas & {"camera", "pose", "rosto"}
+
+
+def test_sincronizacao_roda_enquanto_os_modelos_carregam(monkeypatch, relogio):
+    """29/09/2026: a descida da nuvem (13-17s) nao espera mais a carga dos modelos.
+
+    A camera falsa so' "abre" depois de ver a sincronizacao comecar. Em serie
+    (o codigo antigo), a sincronizacao so' comecava depois da camera, e a
+    espera abaixo estourava o prazo.
+    """
+    import threading
+
+    _preparar_ciclo_com_modo(monkeypatch, relogio, modo_inicial=modos.AULA)
+    sincronizacao_comecou = threading.Event()
+    camera_viu_em_paralelo = []
+
+    def preparar_banco():
+        sincronizacao_comecou.set()
+        return False
+
+    camera_original = m.Camera
+
+    def camera_que_espera():
+        camera_viu_em_paralelo.append(sincronizacao_comecou.wait(timeout=5))
+        return camera_original()
+
+    monkeypatch.setattr(m, "_preparar_banco_da_aula", preparar_banco)
+    monkeypatch.setattr(m, "Camera", camera_que_espera)
+
+    m.main()
+
+    assert camera_viu_em_paralelo == [True]
+
+
+def test_inicializa_o_banco_antes_de_sincronizar(monkeypatch):
+    ordem = []
+    monkeypatch.setattr(m, "inicializar_banco", lambda: ordem.append("inicializar"))
+    monkeypatch.setattr(m, "_preparar_banco_da_aula", lambda: ordem.append("sincronizar") or True)
+
+    assert m._inicializar_e_sincronizar_banco() is True
+    assert ordem == ["inicializar", "sincronizar"]

@@ -6,6 +6,7 @@ import signal
 import subprocess
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 from logging.handlers import RotatingFileHandler
 
 from cupcam import modos
@@ -434,6 +435,16 @@ def _configurar_logging():
     return logger
 
 
+def _inicializar_e_sincronizar_banco():
+    """Cria/migra o banco local e sincroniza com a nuvem. True = cadastro pode estar velho.
+
+    Roda na thread de preparo (ver main): tudo aqui e' disco e rede, sem nada
+    dos modelos de visao.
+    """
+    inicializar_banco()
+    return _preparar_banco_da_aula()
+
+
 def _preparar_banco_da_aula():
     """Sobe as aulas recentes/pendentes e desce o cadastro da nuvem. True = cadastro pode estar velho.
 
@@ -528,6 +539,20 @@ def main():
     cadastro_desatualizado = False
 
     try:
+        # O banco sobe e desce da nuvem EM PARALELO com a carga dos modelos
+        # (29/09/2026). Medido no cupcam.log de 28/09: modelos 6-15s e
+        # sincronizacao 13-17s, uma atras da outra, antes do primeiro frame.
+        # As duas nao dependem uma da outra; quem precisa do cadastro
+        # atualizado e' so' a escolha da turma, logo abaixo, e ela espera.
+        #
+        # Executor (e nao thread daemon): se a captura falhar no meio da carga,
+        # o Python espera a sincronizacao acabar antes de sair. Cortar uma
+        # descida no meio da gravacao local seria pior do que atrasar a saida.
+        inicio_da_partida = time.monotonic()
+        preparo = ThreadPoolExecutor(max_workers=1, thread_name_prefix="preparo-banco")
+        banco_pronto = preparo.submit(_inicializar_e_sincronizar_banco)
+        preparo.shutdown(wait=False)
+
         camera = Camera()
         if PROCESSAMENTO_EM_SEGUNDO_PLANO:
             camera = LeitorContinuo(camera)
@@ -551,10 +576,19 @@ def main():
         else:
             logger.warning("MQTT indisponivel — sistema continua sem tempo real (SQLite segue normalmente).")
 
-        inicializar_banco()
+        logger.info(
+            "[partida] modelos e MQTT prontos em {:.1f}s".format(time.monotonic() - inicio_da_partida)
+        )
         # Antes de ler QUALQUER cadastro (aula em curso, roster do
         # reconhecedor): e' aqui que o aluno cadastrado pelo site chega.
-        cadastro_desatualizado = _preparar_banco_da_aula()
+        # .result() relanca aqui qualquer erro da thread (ex.: banco local
+        # ilegivel), igual a quando isto rodava direto nesta linha.
+        cadastro_desatualizado = banco_pronto.result()
+        logger.info(
+            "[partida] banco pronto em {:.1f}s desde o inicio".format(
+                time.monotonic() - inicio_da_partida
+            )
+        )
         # Selecao: por padrao automatica pela AULA em curso (sala+dia+horario);
         # se a API disparou com turma escolhida a mao (CUPCAM_TURMA_ID), essa
         # vence e a sessao fica sem aula (aula_id None). A turma escolhida que
