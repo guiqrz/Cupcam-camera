@@ -34,8 +34,12 @@ para a feature E (material do aluno).
 import logging
 
 from cupcam.ia.ferramentas import (
-    agenda, aluno, consulta, historico, material, material_adaptado,
+    agenda, aluno, consulta, exercicios, historico, material, material_adaptado,
     planejamento, turma,
+)
+from cupcam.ia.ferramentas.exercicios import (
+    MAXIMO_DE_QUESTOES as MAXIMO_DE_QUESTOES_PARA_DECLARACAO,
+    _QUANTIDADE_PADRAO,
 )
 from cupcam.ia.ferramentas.material import (
     QUANTIDADE_MAXIMA as QUANTIDADE_MAXIMA_DO_MATERIAL,
@@ -62,6 +66,9 @@ EXECUTORES = {
     "gerenciar_lembretes": planejamento._gerenciar_lembretes,
     "consultar_historico": historico._consultar_historico,
     "gerar_material_adaptado": material_adaptado._gerar_material_adaptado,
+    "listar_assuntos": exercicios._listar_assuntos,
+    "buscar_questoes": exercicios._buscar_questoes,
+    "montar_lista_de_exercicios": exercicios._montar_lista_de_exercicios,
 }
 
 # Descricao do parametro `sala`, identica nas 6 ferramentas que resolvem turma
@@ -943,6 +950,138 @@ def declaracoes():
                     },
                 },
                 "required": ["ra"],
+            },
+        },
+        {
+            "name": "listar_assuntos",
+            "description": (
+                "Mostra a lista FIXA de assuntos de uma matéria, pra você "
+                "traduzir o que o professor disse ('função quadrática', "
+                "'parábola') pro nome oficial que buscar_questoes aceita. Use "
+                "antes de buscar_questoes quando não tiver certeza do nome "
+                "exato do assunto."
+            ),
+            "parameters_json_schema": {
+                "type": "object",
+                "properties": {
+                    "materia": {
+                        "type": "string",
+                        "description": (
+                            "Nome da matéria, por exemplo 'Matemática' ou "
+                            "'Física'. Se não estiver na lista fixa, a "
+                            "ferramenta devolve as matérias válidas."
+                        ),
+                    },
+                },
+                "required": ["materia"],
+            },
+        },
+        {
+            "name": "buscar_questoes",
+            "description": (
+                "Busca questões REAIS de vestibular (ENEM, Fuvest, Unicamp) "
+                "no banco, pelos assuntos pedidos. Nunca escreva uma questão. "
+                "Se `assuntos_sem_questao` vier preenchido, DIGA ao professor "
+                "quais assuntos ficaram sem questão; não complete com questão "
+                "de outro assunto sem avisar. Se o banco estiver vazio, diga "
+                "isso ao professor em vez de inventar questão.\n"
+                "Com aulas anexadas, tire os assuntos do conteúdo registrado "
+                "dessas aulas (buscar_conteudo_das_aulas) e declare aula sem "
+                "registro — não peça ao professor pra dizer os assuntos de "
+                "uma aula que já está anexada."
+            ),
+            "parameters_json_schema": {
+                "type": "object",
+                "properties": {
+                    "assuntos": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": (
+                            "Assuntos a buscar, no nome oficial (use "
+                            "listar_assuntos se não tiver certeza do nome). "
+                            "Obrigatório, pelo menos 1."
+                        ),
+                    },
+                    "materia": {
+                        "type": "string",
+                        "description": (
+                            "Matéria dos assuntos. Opcional, mas recomendado: "
+                            "sem ela, um nome de assunto igual em duas "
+                            "matérias pode buscar questão da matéria errada."
+                        ),
+                    },
+                    "vestibulares": {
+                        "type": "array",
+                        "items": {"type": "string", "enum": ["enem", "fuvest", "unicamp"]},
+                        "description": (
+                            "Filtra por vestibular. Omita para buscar nos "
+                            "três."
+                        ),
+                    },
+                    "ano_de": {
+                        "type": "integer",
+                        "description": "Ano mínimo da prova. Omita para não filtrar.",
+                    },
+                    "ano_ate": {
+                        "type": "integer",
+                        "description": "Ano máximo da prova. Omita para não filtrar.",
+                    },
+                    "quantidade": {
+                        "type": "integer",
+                        "description": (
+                            f"Quantas questões trazer. Padrão {_QUANTIDADE_PADRAO}, "
+                            f"máximo {MAXIMO_DE_QUESTOES_PARA_DECLARACAO} — acima "
+                            "disso a busca corta no máximo e avisa."
+                        ),
+                    },
+                    "excluir_ids": {
+                        "type": "array",
+                        "items": {"type": "integer"},
+                        "description": (
+                            "Ids de questões a NÃO trazer de novo. Use pra "
+                            "trocar uma questão que o professor não gostou, "
+                            "sem repetir a mesma na busca seguinte."
+                        ),
+                    },
+                },
+                "required": ["assuntos"],
+            },
+        },
+        {
+            "name": "montar_lista_de_exercicios",
+            "description": (
+                "Grava uma lista de exercícios NOVA com as questões "
+                "escolhidas. Use só ids que buscar_questoes devolveu — nunca "
+                "um id inventado, e nunca escreva o enunciado de uma questão "
+                "você mesmo. Ordene da mais direta para a mais trabalhosa "
+                "pelo que o enunciado mostra, sem afirmar dificuldade como "
+                "dado (o banco não tem esse campo). Para trocar ou tirar "
+                "questões, busque de novo com excluir_ids e monte uma lista "
+                "nova — esta ferramenta não edita uma lista já criada."
+            ),
+            "parameters_json_schema": {
+                "type": "object",
+                "properties": {
+                    "titulo": {
+                        "type": "string",
+                        "description": (
+                            "Título curto da lista, como o professor diria "
+                            "('Revisão de funções', 'Lista pra prova de "
+                            "sexta'). Opcional."
+                        ),
+                    },
+                    "questao_ids": {
+                        "type": "array",
+                        "items": {"type": "integer"},
+                        "description": (
+                            "Ids das questões, NA ORDEM que devem aparecer na "
+                            "lista. Só ids que buscar_questoes devolveu, sem "
+                            "repetir nenhum, de 1 a "
+                            f"{MAXIMO_DE_QUESTOES_PARA_DECLARACAO}."
+                        ),
+                    },
+                },
+                "required": ["questao_ids"],
             },
         },
     ]
