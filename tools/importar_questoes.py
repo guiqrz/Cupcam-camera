@@ -344,12 +344,44 @@ def importar_bluex(baixar_json, baixar_bytes, limite=None, dormir=time.sleep):
 # Etiquetagem
 # --------------------------------------------------------------------------
 
+class ModeloIndisponivel(Exception):
+    """O Gemini continuou fora do ar (429/5xx) depois de todas as tentativas."""
+
+
+# Status do Gemini que valem nova tentativa: cota por minuto (429) e o "modelo
+# sobrecarregado" que ele devolve em pico de uso (503, visto de verdade no
+# teste de 29/09/2026 -- derrubou a etiquetagem com o traceback cru).
+_STATUS_TRANSITORIOS_DO_MODELO = {429, 500, 502, 503, 504}
+_ESPERAS_DO_MODELO = (5, 10, 20, 40)
+
+
+def _com_retentativas_do_modelo(chamar, dormir=time.sleep):
+    """Chama o modelo, esperando e tentando de novo em erro transitorio.
+
+    Erro que nao e' transitorio (chave invalida, prompt recusado) sobe na hora:
+    esperar nao conserta. Depois da ultima espera, ModeloIndisponivel.
+    """
+    for tentativa in range(len(_ESPERAS_DO_MODELO) + 1):
+        try:
+            return chamar()
+        except Exception as erro:
+            if getattr(erro, "code", None) not in _STATUS_TRANSITORIOS_DO_MODELO:
+                raise
+            if tentativa == len(_ESPERAS_DO_MODELO):
+                raise ModeloIndisponivel(str(erro)) from erro
+            dormir(_ESPERAS_DO_MODELO[tentativa])
+
+
 def etiquetar(perguntar_ao_modelo, materia=None, limite=None):
     """Etiqueta em lotes de `etiquetagem.TAMANHO_DO_LOTE`. `limite` conta questoes.
 
     Para quando um lote inteiro volta sem NENHUMA etiqueta valida (resposta
     ilegivel, ou so' nomes fora da lista fixa) -- sem isso um lote ruim faria o
     laco pedir a mesma coisa pra sempre.
+
+    Se o modelo ficar indisponivel (ModeloIndisponivel), PARA sem derrubar a
+    rodada: o que ja' foi etiquetado fica gravado, o relatorio sai, e rodar
+    `--so-etiquetar` depois continua de onde parou.
     """
     total = 0
     while limite is None or total < limite:
@@ -360,7 +392,15 @@ def etiquetar(perguntar_ao_modelo, materia=None, limite=None):
         if not lote:
             break
 
-        resposta = perguntar_ao_modelo(etiquetagem.montar_prompt(lote))
+        try:
+            resposta = perguntar_ao_modelo(etiquetagem.montar_prompt(lote))
+        except ModeloIndisponivel as erro:
+            print(
+                f"\nO Gemini ficou indisponivel ({erro}). Etiquetagem interrompida: "
+                "o que ja' foi etiquetado esta' salvo. Rode de novo com --so-etiquetar "
+                "mais tarde pra continuar."
+            )
+            break
         etiquetas = etiquetagem.interpretar_resposta(resposta, lote)
         if not etiquetas:
             break
@@ -407,7 +447,9 @@ def _perguntar_ao_modelo_real(prompt):
 
     modelo = preferencias.ler_modelo()
     cliente = genai.Client(api_key=chave)
-    resposta = cliente.models.generate_content(model=modelo, contents=[prompt])
+    resposta = _com_retentativas_do_modelo(
+        lambda: cliente.models.generate_content(model=modelo, contents=[prompt])
+    )
     return resposta.text
 
 

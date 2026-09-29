@@ -370,3 +370,61 @@ def test_sem_anos_o_enem_vai_de_2009_a_2023(banco_temporario, monkeypatch):
     importar_questoes.main(["--fonte", "enem", "--sem-etiquetar", "--sim"])
 
     assert chamadas["anos"] == list(range(2009, 2024))
+
+
+# --- Gemini fora do ar na etiquetagem (503 real em 29/09/2026) -----------------
+
+
+class _ErroDoGemini(Exception):
+    def __init__(self, code):
+        super().__init__(f"{code} UNAVAILABLE")
+        self.code = code
+
+
+def test_modelo_tenta_de_novo_em_503_e_depois_responde():
+    tentativas = []
+    esperas = []
+
+    def chamar():
+        tentativas.append(1)
+        if len(tentativas) < 3:
+            raise _ErroDoGemini(503)
+        return "ok"
+
+    assert importar_questoes._com_retentativas_do_modelo(chamar, dormir=esperas.append) == "ok"
+    assert esperas == [5, 10]
+
+
+def test_modelo_fora_de_vez_vira_modelo_indisponivel():
+    def chamar():
+        raise _ErroDoGemini(503)
+
+    with pytest.raises(importar_questoes.ModeloIndisponivel):
+        importar_questoes._com_retentativas_do_modelo(chamar, dormir=lambda s: None)
+
+
+def test_erro_do_modelo_que_nao_e_transitorio_sobe_na_hora():
+    esperas = []
+
+    def chamar():
+        raise _ErroDoGemini(400)
+
+    with pytest.raises(_ErroDoGemini):
+        importar_questoes._com_retentativas_do_modelo(chamar, dormir=esperas.append)
+    assert esperas == []
+
+
+def test_etiquetar_para_limpo_quando_o_modelo_fica_indisponivel(banco_temporario):
+    for n in range(1, 4):
+        repositorio.gravar_questao({
+            "vestibular": "enem", "ano": 2019, "numero": n, "area": "matematica",
+            "materia": None, "enunciado": "Uma urna tem bolas",
+            "alternativas": [{"letra": l, "texto": l, "imagem_id": None} for l in "ABCDE"],
+            "gabarito": "A", "fonte_dataset": "enem.dev", "imagem_ids": [],
+        })
+
+    def fora_do_ar(prompt):
+        raise importar_questoes.ModeloIndisponivel("503")
+
+    assert importar_questoes.etiquetar(fora_do_ar) == 0
+    assert len(repositorio.questoes_sem_etiqueta(10)) == 3
