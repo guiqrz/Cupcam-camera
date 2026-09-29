@@ -53,6 +53,8 @@ from cupcam.audio.gravacao import apagar_wavs_da_sessao, listar_wavs_da_sessao
 from cupcam import config
 from cupcam.config import API_KEY, AUDIO_DIR, COMANDO_AUDIO_PATH
 from cupcam.exportacao import gerar_pdf, gerar_pdf_slides, gerar_pptx
+from cupcam.exportacao import lista_exercicios as exportacao_lista
+from cupcam.questoes import repositorio as questoes_repositorio
 from cupcam.ia import anexos_pendentes
 from cupcam.ia import ferramentas as ferramentas_ia
 from cupcam.ia import chat as chat_ia
@@ -2918,7 +2920,7 @@ _FORMATOS_DE_EXPORTACAO = {
 _CARACTERES_DO_NOME = re.compile(r"[^A-Za-z0-9 \-]+")
 
 
-def _nome_do_arquivo(titulo, extensao, sufixo=""):
+def _nome_do_arquivo(titulo, extensao, sufixo="", prefixo="material"):
     """Nome de arquivo seguro a partir de um titulo que veio do cliente.
 
     O titulo vai pro header Content-Disposition. Um titulo com aspas ou \r\n
@@ -2926,11 +2928,13 @@ def _nome_do_arquivo(titulo, extensao, sufixo=""):
     apenas letra, numero, espaco e hifen.
 
     `sufixo` distingue formatos que compartilham extensao (o PDF documento e o
-    PDF de slides). Ele vem de constante nossa, nunca do cliente.
+    PDF de slides). `prefixo` distingue a FAMILIA do arquivo (o material do
+    aluno de `/ia/exportar` e' "material", a lista de exercicios da Task 9 e'
+    "exercicios") -- os dois vem de constante nossa, nunca do cliente.
     """
     limpo = _CARACTERES_DO_NOME.sub("-", titulo or "").strip(" -")
     limpo = limpo[:TAMANHO_MAXIMO_NOME_ARQUIVO_CARACTERES]
-    base = f"material-{datetime.date.today().isoformat()}{sufixo}"
+    base = f"{prefixo}-{datetime.date.today().isoformat()}{sufixo}"
     if limpo:
         base = f"{base}-{limpo.replace(' ', '-')}"
     return f"{base}.{extensao}"
@@ -3026,3 +3030,67 @@ def atualizar_lista_de_exercicios(lista_id: int, corpo: AtualizarQuestoesDaLista
         return listas_exercicios.atualizar_questoes(lista_id, corpo.questao_ids)
     except listas_exercicios.IdsInvalidosError as erro:
         raise HTTPException(status_code=422, detail=str(erro)) from erro
+
+
+# Geradores da Task 9, por (formato, parte): (funcao, tipo de midia, extensao,
+# sufixo do nome do arquivo). O PDF documento e o de slides de /ia/exportar
+# compartilham extensao; aqui pdf/docx ja' sao extensoes distintas, entao o
+# sufixo so' precisa separar lista de gabarito.
+_GERADORES_DO_ARQUIVO_DA_LISTA = {
+    ("pdf", "lista"): (exportacao_lista.gerar_lista_pdf, "application/pdf", "pdf", "-lista"),
+    ("pdf", "gabarito"): (
+        exportacao_lista.gerar_gabarito_pdf, "application/pdf", "pdf", "-gabarito",
+    ),
+    ("docx", "lista"): (
+        exportacao_lista.gerar_lista_docx,
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "docx",
+        "-lista",
+    ),
+    ("docx", "gabarito"): (
+        exportacao_lista.gerar_gabarito_docx,
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "docx",
+        "-gabarito",
+    ),
+}
+_FORMATOS_DO_ARQUIVO_DA_LISTA = {"pdf", "docx"}
+_PARTES_DO_ARQUIVO_DA_LISTA = {"lista", "gabarito"}
+
+
+@app.get("/listas/{lista_id}/arquivo")
+@_uma_conexao_por_requisicao
+def baixar_arquivo_da_lista(lista_id: int, formato: str, parte: str):
+    """PDF ou Word da lista/gabarito, montado SO' do banco de questoes (Task 9).
+
+    Nunca le' o texto da conversa: busca a lista, pega os ids das questoes NO
+    ESTADO ATUAL (o professor pode ter tirado alguma pelo X do cartao — spec
+    §9) e monta o arquivo com `questoes_por_id`, a mesma fonte que a
+    ferramenta do Cup AI usa pra montar a lista.
+    """
+    if formato not in _FORMATOS_DO_ARQUIVO_DA_LISTA:
+        validos = ", ".join(f"'{f}'" for f in sorted(_FORMATOS_DO_ARQUIVO_DA_LISTA))
+        raise HTTPException(status_code=400, detail=f"formato inválido: use {validos}")
+    if parte not in _PARTES_DO_ARQUIVO_DA_LISTA:
+        validos = ", ".join(f"'{p}'" for p in sorted(_PARTES_DO_ARQUIVO_DA_LISTA))
+        raise HTTPException(status_code=400, detail=f"parte inválida: use {validos}")
+
+    lista = listas_exercicios.buscar_lista(lista_id)
+    if lista is None:
+        raise HTTPException(status_code=404, detail=f"lista {lista_id} nao existe")
+
+    gerador, tipo_de_midia, extensao, sufixo = _GERADORES_DO_ARQUIVO_DA_LISTA[(formato, parte)]
+    ids = [q["id"] for q in lista["questoes"]]
+    questoes = questoes_repositorio.questoes_por_id(ids)
+
+    try:
+        dados = gerador(lista["titulo"], questoes)
+    except ValueError as erro:
+        raise HTTPException(status_code=400, detail=str(erro)) from erro
+
+    nome = _nome_do_arquivo(lista["titulo"], extensao, sufixo=sufixo, prefixo="exercicios")
+    return Response(
+        content=dados,
+        media_type=tipo_de_midia,
+        headers={"Content-Disposition": f'attachment; filename="{nome}"'},
+    )
