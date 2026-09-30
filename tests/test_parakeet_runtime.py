@@ -11,10 +11,30 @@ automatizado substitui isso.
 
 import sys
 import types
+import wave
 
+import numpy as np
 import pytest
 
 from cupcam.audio import parakeet_runtime
+
+TAXA = 16000
+
+
+def _escrever_wav(caminho, segundos, silencios=(), semente=0):
+    """Grava um WAV no formato que cupcam/audio/gravacao.py produz (int16 mono
+    16 kHz). O conteudo e' ruido — "fala" pro corte por silencio — com zeros nos
+    intervalos de `silencios` [(inicio_seg, fim_seg), ...]."""
+    gerador = np.random.default_rng(semente)
+    amostras = (gerador.standard_normal(int(segundos * TAXA)) * 8000).astype(np.int16)
+    for inicio, fim in silencios:
+        amostras[int(inicio * TAXA):int(fim * TAXA)] = 0
+    with wave.open(str(caminho), "wb") as arquivo:
+        arquivo.setnchannels(1)
+        arquivo.setsampwidth(2)
+        arquivo.setframerate(TAXA)
+        arquivo.writeframes(amostras.tobytes())
+    return str(caminho)
 
 
 @pytest.fixture(autouse=True)
@@ -53,9 +73,26 @@ class _ModeloFalso:
         return self._resultado
 
 
+class _ModeloQueRegistraPedacos(_ModeloFalso):
+    """Duble que guarda cada pedaco recebido e responde um resultado por vez."""
+
+    def __init__(self, resultados):
+        super().__init__(None)
+        self._resultados = list(resultados)
+        self.pedacos = []
+        self.taxas = []
+
+    def recognize(self, pedaco, **kwargs):
+        self.pedacos.append(pedaco)
+        self.taxas.append(kwargs.get("sample_rate"))
+        indice = len(self.pedacos) - 1
+        if indice < len(self._resultados):
+            return self._resultados[indice]
+        return _ResultadoFalso("")
+
+
 def test_transcrever_wav_devolve_texto_e_trechos(tmp_path, monkeypatch):
-    wav = tmp_path / "aula.wav"
-    wav.write_bytes(b"nao importa: o modelo e' duble")
+    wav = _escrever_wav(tmp_path / "aula.wav", 3)
 
     modelo = _ModeloFalso(
         _ResultadoFalso(
@@ -82,8 +119,7 @@ def test_trechos_ficam_em_ordem_e_nao_retrocedem(tmp_path, monkeypatch):
 
     A feature R cruza estes tempos com o minuto do engajamento; um intervalo
     invertido apontaria pro trecho errado da aula."""
-    wav = tmp_path / "aula.wav"
-    wav.write_bytes(b"x")
+    wav = _escrever_wav(tmp_path / "aula.wav", 3)
 
     modelo = _ModeloFalso(
         _ResultadoFalso(
@@ -106,8 +142,7 @@ def test_trechos_ficam_em_ordem_e_nao_retrocedem(tmp_path, monkeypatch):
 def test_sem_timestamps_ainda_devolve_texto(tmp_path, monkeypatch):
     """Trechos sao OPCIONAIS no contrato. Se o modelo nao devolver timestamps,
     a transcricao continua valida — so' perde a feature R."""
-    wav = tmp_path / "aula.wav"
-    wav.write_bytes(b"x")
+    wav = _escrever_wav(tmp_path / "aula.wav", 3)
     monkeypatch.setattr(
         parakeet_runtime,
         "_carregar_modelo",
@@ -123,8 +158,7 @@ def test_sem_timestamps_ainda_devolve_texto(tmp_path, monkeypatch):
 def test_resultado_em_texto_puro_e_aceito(tmp_path, monkeypatch):
     """Versao da lib que devolva str em vez do dataclass nao pode quebrar o
     encerramento da aula."""
-    wav = tmp_path / "aula.wav"
-    wav.write_bytes(b"x")
+    wav = _escrever_wav(tmp_path / "aula.wav", 3)
 
     class ModeloTextoPuro(_ModeloFalso):
         def recognize(self, caminho, **kwargs):
@@ -143,8 +177,7 @@ def test_resultado_em_texto_puro_e_aceito(tmp_path, monkeypatch):
 def test_lib_ausente_vira_erro_de_transcricao(tmp_path, monkeypatch):
     """Sem onnx-asr instalado, a mensagem tem que dizer COMO resolver — este
     erro vai aparecer no log de uma aula que ja terminou, longe de quem instala."""
-    wav = tmp_path / "aula.wav"
-    wav.write_bytes(b"x")
+    wav = _escrever_wav(tmp_path / "aula.wav", 3)
     # Simula a lib ausente: import de 'onnx_asr' passa a falhar.
     monkeypatch.setitem(sys.modules, "onnx_asr", None)
 
@@ -155,8 +188,7 @@ def test_lib_ausente_vira_erro_de_transcricao(tmp_path, monkeypatch):
 def test_falha_ao_carregar_modelo_vira_erro_de_transcricao(tmp_path, monkeypatch):
     """Modelo nao baixado / arquivo corrompido: erro tratado, nao excecao crua.
     pos_sessao.py depende disso pra PRESERVAR o WAV em vez de perder a aula."""
-    wav = tmp_path / "aula.wav"
-    wav.write_bytes(b"x")
+    wav = _escrever_wav(tmp_path / "aula.wav", 3)
 
     modulo_falso = types.SimpleNamespace(
         load_model=lambda *a, **k: (_ for _ in ()).throw(OSError("modelo ausente"))
@@ -171,8 +203,7 @@ def test_modelo_e_carregado_quantizado_em_int8(tmp_path, monkeypatch):
     """int8 nao e' detalhe de tamanho: sao 670 MB contra 2,55 GB do fp32, e a
     maquina tem 7,7 GB com YOLO + MediaPipe + insightface ja dentro. Quantizado
     tambem e' mais rapido em CPU, que e' onde isto roda."""
-    wav = tmp_path / "aula.wav"
-    wav.write_bytes(b"x")
+    wav = _escrever_wav(tmp_path / "aula.wav", 3)
     recebido = {}
 
     modelo = _ModeloFalso(_ResultadoFalso("oi"))
@@ -193,8 +224,7 @@ def test_modelo_e_carregado_quantizado_em_int8(tmp_path, monkeypatch):
 def test_modelo_e_carregado_uma_vez_so(tmp_path, monkeypatch):
     """Carregar custa segundos e centenas de MB. Duas aulas seguidas no mesmo
     processo nao podem pagar isso duas vezes."""
-    wav = tmp_path / "aula.wav"
-    wav.write_bytes(b"x")
+    wav = _escrever_wav(tmp_path / "aula.wav", 3)
     carregamentos = []
 
     modelo = _ModeloFalso(_ResultadoFalso("oi"))
@@ -210,8 +240,7 @@ def test_modelo_e_carregado_uma_vez_so(tmp_path, monkeypatch):
 
 
 def test_erro_do_reconhecimento_vira_erro_de_transcricao(tmp_path, monkeypatch):
-    wav = tmp_path / "aula.wav"
-    wav.write_bytes(b"x")
+    wav = _escrever_wav(tmp_path / "aula.wav", 3)
 
     class ModeloQuebrado(_ModeloFalso):
         def recognize(self, caminho, **kwargs):
@@ -303,3 +332,145 @@ def test_pontuacao_no_inicio_absoluto_nao_quebra():
     trechos = parakeet_runtime._agrupar_em_trechos([".", "Oi"], [0.0, 3.0])
 
     assert [t["texto"] for t in trechos] == [".", "Oi"]
+
+
+# --- Audio longo: corte em pedacos (30/09/2026) -----------------------------
+#
+# A sessao 73 (34 min) falhou com o onnxruntime pedindo 6,7 GB de uma vez: o
+# arquivo inteiro ia numa chamada so' pro modelo, e a memoria dele cresce muito
+# mais rapido que a duracao. Aulas de 3 min passavam; aula real de 50 min nao
+# passaria nunca.
+
+
+def test_audio_curto_vai_numa_chamada_so(tmp_path, monkeypatch):
+    wav = _escrever_wav(tmp_path / "aula.wav", 10)
+    modelo = _ModeloQueRegistraPedacos([_ResultadoFalso("oi")])
+    monkeypatch.setattr(parakeet_runtime, "_carregar_modelo", lambda: modelo)
+
+    parakeet_runtime.transcrever_wav(wav)
+
+    assert len(modelo.pedacos) == 1
+    assert len(modelo.pedacos[0]) == 10 * TAXA
+    assert modelo.taxas == [TAXA]
+
+
+def test_audio_longo_e_cortado_sem_perder_nem_repetir_amostra(tmp_path, monkeypatch):
+    wav = _escrever_wav(tmp_path / "aula.wav", 150)
+    modelo = _ModeloQueRegistraPedacos([])
+    monkeypatch.setattr(parakeet_runtime, "_carregar_modelo", lambda: modelo)
+
+    parakeet_runtime.transcrever_wav(wav)
+
+    limite = parakeet_runtime.DURACAO_MAX_PEDACO_SEG * TAXA
+    assert len(modelo.pedacos) >= 3
+    assert all(len(p) <= limite for p in modelo.pedacos)
+    # Emendados de volta, os pedacos sao o audio original, amostra por amostra.
+    with wave.open(wav, "rb") as arquivo:
+        original = np.frombuffer(arquivo.readframes(arquivo.getnframes()), dtype=np.int16)
+    emendado = np.concatenate(modelo.pedacos)
+    assert len(emendado) == len(original)
+    np.testing.assert_allclose(emendado, original.astype(np.float32) / 32768.0)
+
+
+def test_pedaco_e_float32_normalizado(tmp_path, monkeypatch):
+    """O onnx-asr aceita array float32 em [-1, 1] — int16 cru seria lido como
+    volume 32 mil vezes maior."""
+    wav = _escrever_wav(tmp_path / "aula.wav", 2)
+    modelo = _ModeloQueRegistraPedacos([_ResultadoFalso("oi")])
+    monkeypatch.setattr(parakeet_runtime, "_carregar_modelo", lambda: modelo)
+
+    parakeet_runtime.transcrever_wav(wav)
+
+    pedaco = modelo.pedacos[0]
+    assert pedaco.dtype == np.float32
+    assert np.abs(pedaco).max() <= 1.0
+
+
+def test_corte_cai_no_silencio_antes_do_limite(tmp_path, monkeypatch):
+    """Cortar exatamente no segundo 60 partiria uma palavra no meio. O corte
+    procura o trecho mais quieto na janela antes do limite."""
+    wav = _escrever_wav(tmp_path / "aula.wav", 70, silencios=[(57.0, 57.5)])
+    modelo = _ModeloQueRegistraPedacos([])
+    monkeypatch.setattr(parakeet_runtime, "_carregar_modelo", lambda: modelo)
+
+    parakeet_runtime.transcrever_wav(wav)
+
+    fim_do_primeiro = len(modelo.pedacos[0]) / TAXA
+    assert 57.0 <= fim_do_primeiro <= 57.5
+
+
+def test_tempos_do_pedaco_seguinte_sao_deslocados(tmp_path, monkeypatch):
+    """O modelo devolve tempos relativos AO PEDACO. Sem somar o inicio dele, o
+    "segundo 1" do segundo pedaco apareceria no comeco da aula, e a feature R
+    apontaria o trecho errado."""
+    wav = _escrever_wav(tmp_path / "aula.wav", 70, silencios=[(57.0, 57.5)])
+    modelo = _ModeloQueRegistraPedacos([
+        _ResultadoFalso("primeiro", tokens=["primeiro"], timestamps=[1.0]),
+        _ResultadoFalso("segundo", tokens=["segundo"], timestamps=[1.0]),
+    ])
+    monkeypatch.setattr(parakeet_runtime, "_carregar_modelo", lambda: modelo)
+
+    trechos = parakeet_runtime.transcrever_wav(wav)["trechos"]
+
+    inicio_do_segundo = len(modelo.pedacos[0]) / TAXA
+    assert [t["texto"] for t in trechos] == ["primeiro", "segundo"]
+    assert trechos[0]["segundo_inicio"] == 1
+    assert trechos[1]["segundo_inicio"] == int(inicio_do_segundo + 1.0)
+
+
+def test_texto_dos_pedacos_e_emendado_em_ordem(tmp_path, monkeypatch):
+    wav = _escrever_wav(tmp_path / "aula.wav", 130)
+    modelo = _ModeloQueRegistraPedacos([
+        _ResultadoFalso("Hoje vamos falar"),
+        _ResultadoFalso(""),  # pedaco so' de silencio
+        _ResultadoFalso("de mitose."),
+    ])
+    monkeypatch.setattr(parakeet_runtime, "_carregar_modelo", lambda: modelo)
+
+    resultado = parakeet_runtime.transcrever_wav(wav)
+
+    assert resultado["texto"] == "Hoje vamos falar de mitose."
+
+
+def test_primeiro_token_do_pedaco_nao_gruda_no_anterior(tmp_path, monkeypatch):
+    """O modelo manda a 1a palavra de cada chamada sem espaco na frente. Se o
+    corte cair no meio de uma frase (pausa curta), o trecho sairia "falarde"
+    em vez de "falar de"."""
+    wav = _escrever_wav(tmp_path / "aula.wav", 70, silencios=[(59.8, 60.0)])
+    modelo = _ModeloQueRegistraPedacos([
+        _ResultadoFalso("vamos falar", tokens=["vamos", " falar"], timestamps=[59.0, 59.5]),
+        _ResultadoFalso("de mitose", tokens=["de", " mitose"], timestamps=[0.0, 0.4]),
+    ])
+    monkeypatch.setattr(parakeet_runtime, "_carregar_modelo", lambda: modelo)
+
+    trechos = parakeet_runtime.transcrever_wav(wav)["trechos"]
+
+    assert [t["texto"] for t in trechos] == ["vamos falar de mitose"]
+
+
+def test_arquivo_que_nao_e_wav_vira_erro_de_transcricao(tmp_path, monkeypatch):
+    """pos_sessao.py so' preserva o WAV pra nova tentativa se a falha vier como
+    ErroDeTranscricao."""
+    wav = tmp_path / "aula.wav"
+    wav.write_bytes(b"isto nao e' um wav")
+    monkeypatch.setattr(
+        parakeet_runtime, "_carregar_modelo", lambda: _ModeloQueRegistraPedacos([])
+    )
+
+    with pytest.raises(parakeet_runtime.ErroDeTranscricao, match="ler"):
+        parakeet_runtime.transcrever_wav(str(wav))
+
+
+def test_wav_estereo_vira_erro_de_transcricao(tmp_path, monkeypatch):
+    caminho = tmp_path / "aula.wav"
+    with wave.open(str(caminho), "wb") as arquivo:
+        arquivo.setnchannels(2)
+        arquivo.setsampwidth(2)
+        arquivo.setframerate(TAXA)
+        arquivo.writeframes(np.zeros(TAXA * 2, dtype=np.int16).tobytes())
+    monkeypatch.setattr(
+        parakeet_runtime, "_carregar_modelo", lambda: _ModeloQueRegistraPedacos([])
+    )
+
+    with pytest.raises(parakeet_runtime.ErroDeTranscricao, match="mono"):
+        parakeet_runtime.transcrever_wav(str(caminho))
