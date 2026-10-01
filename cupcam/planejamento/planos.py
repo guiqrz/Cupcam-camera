@@ -32,22 +32,39 @@ def _tema_valido(bruto):
 
 
 def _aula_e_data_validas(conn, turma_id, aula_id, data):
-    """(aula_id, data, aviso). Qualquer incoerencia zera os dois e explica."""
+    """(aula_id, data, aviso). Qualquer incoerencia zera os dois e explica.
+
+    So' a data, sem aula: a aula sai da grade, a primeira da turma naquele dia
+    da semana — o mesmo criterio de contexto._proxima_aula, que e' de onde o
+    modelo tirou a data. Medido no Gemini real em 01/10/2026: 2 de 2 vezes ele
+    mandou a data sugerida e esqueceu o aula_id.
+    """
     if aula_id is None and data is None:
         return None, None, None
-    if aula_id is None or data is None:
-        return None, None, "plano salvo sem data: faltou a aula ou a data."
+    if data is None:
+        return None, None, "plano salvo sem data: faltou a data da aula."
+    try:
+        dia = date.fromisoformat(str(data).strip())
+    except ValueError:
+        return None, None, f"plano salvo sem data: '{data}' não é uma data (use AAAA-MM-DD)."
+    dia_semana = dia.isoweekday() % 7
+    sem_aula_no_dia = f"plano salvo sem data: {dia.isoformat()} não é dia de aula desta turma."
+    if aula_id is None:
+        linha = conn.execute(
+            "SELECT id FROM aulas WHERE turma_id = ? AND dia_semana = ? "
+            "ORDER BY hora_inicio, id LIMIT 1",
+            (turma_id, dia_semana),
+        ).fetchone()
+        if linha is None:
+            return None, None, sem_aula_no_dia
+        return linha["id"], dia.isoformat(), None
     linha = conn.execute(
         "SELECT dia_semana FROM aulas WHERE id = ? AND turma_id = ?", (aula_id, turma_id)
     ).fetchone()
     if linha is None:
         return None, None, "plano salvo sem data: essa aula não é desta turma."
-    try:
-        dia = date.fromisoformat(str(data).strip())
-    except ValueError:
-        return None, None, f"plano salvo sem data: '{data}' não é uma data (use AAAA-MM-DD)."
-    if dia.isoweekday() % 7 != linha["dia_semana"]:
-        return None, None, f"plano salvo sem data: {dia.isoformat()} não é dia de aula desta turma."
+    if dia_semana != linha["dia_semana"]:
+        return None, None, sem_aula_no_dia
     return aula_id, dia.isoformat(), None
 
 

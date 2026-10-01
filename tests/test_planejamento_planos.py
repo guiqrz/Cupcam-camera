@@ -99,3 +99,30 @@ def test_migracao_e_a_ultima_e_idempotente_em_banco_antigo(banco_temporario):
         colunas = {l["name"] for l in conn.execute("PRAGMA table_info(conversa_mensagens)")}
         assert "plano_de_aula_ids" in colunas
         assert conn.execute("SELECT COUNT(*) FROM planos_de_aula").fetchone()[0] == 0
+
+
+def test_so_a_data_resolve_a_aula_da_grade_naquele_dia(turma_com_terca):
+    # Gemini real (01/10/2026), 2 de 2 vezes: mandou a data que
+    # preparar_planejamento sugeriu e esqueceu o aula_id. O plano saia sem data
+    # e o botao da agenda ficava desativado com a resposta dizendo a data.
+    turma_id, aula_id = turma_com_terca
+    criado = planos.criar_plano(turma_id, "X", _CAMPOS, data="2026-10-06")
+    assert criado["aula_id"] == aula_id and criado["data"] == "2026-10-06"
+    assert criado["avisos"] == []
+
+
+def test_so_a_data_em_dia_sem_aula_salva_sem_data(turma_com_terca):
+    turma_id, _ = turma_com_terca
+    criado = planos.criar_plano(turma_id, "X", _CAMPOS, data="2026-10-08")  # quinta
+    assert criado["aula_id"] is None and criado["data"] is None
+    assert any("não é dia de aula" in a for a in criado["avisos"])
+
+
+def test_so_a_data_com_duas_aulas_no_dia_pega_a_primeira(turma_com_terca):
+    turma_id, aula_id = turma_com_terca
+    with banco.get_connection() as conn:
+        conn.execute(
+            "INSERT INTO aulas (turma_id, dia_semana, hora_inicio, hora_fim) VALUES (?, 2, '10:00', '11:40')",
+            (turma_id,),
+        )
+    assert planos.criar_plano(turma_id, "X", _CAMPOS, data="2026-10-06")["aula_id"] == aula_id
