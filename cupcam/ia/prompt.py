@@ -555,6 +555,66 @@ def montar_prompt_do_conteudo(
     return "\n".join(partes).strip()
 
 
+def montar_prompt_do_roteiro(plano, contexto=None):
+    """Prompt do ROTEIRO da aula (01/10/2026), a partir de um plano salvo.
+
+    O roteiro e' pro professor ESTUDAR antes da aula. As falas sao apoio em
+    tom natural, nao texto pra ler em voz alta: a critica documentada ao
+    "scripted teaching" e' justamente o roteiro palavra por palavra engessar o
+    professor. O codigo depois trava etapa e minutos no plano (planejamento/
+    roteiro.py), entao aqui so' se pede um bloco por etapa, na mesma ordem.
+    """
+    import json as _json
+
+    campos = plano["campos"]
+    etapas = "\n".join(
+        f"  {i + 1}. {e.get('etapa') or '(sem nome)'}"
+        f"{f' ({e['minutos']} min)' if e.get('minutos') else ''}: {e.get('descricao') or ''}"
+        for i, e in enumerate(campos.get("metodologia", []))
+    )
+    partes = [
+        "Você escreve o ROTEIRO de uma aula para o professor estudar na véspera.",
+        "",
+        f"Turma: {plano.get('turma')}. Tema: {plano.get('tema')}.",
+        "Objetivos: " + "; ".join(campos.get("objetivos", [])),
+        "Conteúdos: " + "; ".join(campos.get("conteudos", [])),
+        "Etapas do plano (o roteiro tem UM bloco por etapa, nesta ordem):",
+        etapas,
+        "Recomendações do plano: " + "; ".join(r["texto"] for r in campos.get("recomendacoes", [])),
+        "",
+        "Devolva APENAS um objeto JSON, sem texto antes ou depois, sem cercas de código:",
+        '  "abertura": como abrir a aula e chamar a atenção da turma (fala natural).',
+        '  "blocos": lista, um por etapa, cada um com:',
+        '    "topicos": o que cobrir no bloco (lista curta);',
+        '    "falas": o que dizer, em tom natural de professor — apoio, não texto para ler;',
+        '    "perguntas": lista de {"pergunta", "resposta_esperada"} que verificam entendimento '
+        '(nunca "alguém tem dúvida?");',
+        '    "duvidas_provaveis": lista de {"duvida", "como_responder"} com erros comuns do tema;',
+        '    "exemplos": exemplos e analogias do cotidiano para os conceitos difíceis.',
+        '  "fechamento": como amarrar a aula e preparar a próxima.',
+        "",
+        "Regras:",
+        "- NUNCA copie trecho da transcrição: ela é só para você decidir (dúvida que apareceu, "
+        "ponto que ficou corrido).",
+        "- NUNCA cite nome de aluno. Engajamento é sempre da turma inteira.",
+        "- Não invente o que a turma já viu: use o 'onde parou' quando houver.",
+    ]
+    if contexto:
+        partes += [
+            "",
+            "Histórico da turma (" + contexto.get("aviso_transcricao", "") + "):",
+            _json.dumps(
+                {
+                    "onde_parou": contexto.get("onde_parou", []),
+                    "aulas_sem_registro": contexto.get("aulas_sem_registro", []),
+                    "engajamento": contexto.get("engajamento", []),
+                    "transcricao": contexto.get("transcricao", []),
+                },
+                ensure_ascii=False,
+            ),
+        ]
+    return "\n".join(partes)
+
 def _data_legivel(timestamp):
     """"2026-08-05 17:11:44" vira "05/08/2026". String vazia se nao der pra ler.
 

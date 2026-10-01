@@ -63,7 +63,7 @@ class ErroDeConteudo(Exception):
     """Falha ao gerar o registro. Quem chama loga e segue — nunca derruba a aula."""
 
 
-def _limpar_cerca(texto):
+def limpar_cerca(texto):
     """Tira ```json ... ``` em volta da resposta, se houver."""
     return _CERCA_DE_CODIGO.sub("", (texto or "").strip()).strip()
 
@@ -97,12 +97,12 @@ def _topicos_validos(valor):
     return limpos[:LIMITE_DE_TOPICOS]
 
 
-def _erro_transitorio(erro):
+def erro_transitorio(erro):
     """True se o erro do SDK e' do tipo que passa esperando (ver _STATUS_TRANSITORIOS)."""
     return getattr(erro, "code", None) in _STATUS_TRANSITORIOS
 
 
-def _enviar_com_tentativas(enviar, prompt, modelo, chave, dormir):
+def enviar_com_tentativas(enviar, prompt, modelo, chave, dormir):
     """Manda o prompt insistindo em erro transitorio. Devolve (texto, modelo que respondeu).
 
     Tenta o modelo escolhido com as esperas de _ESPERAS_ENTRE_TENTATIVAS e,
@@ -112,8 +112,11 @@ def _enviar_com_tentativas(enviar, prompt, modelo, chave, dormir):
 
     Erro NAO transitorio sobe na primeira vez. O ultimo erro transitorio sobe
     quando as tentativas acabam.
+
+    Publica desde 01/10/2026: o roteiro da aula (ia/roteiro.py) usa a mesma
+    insistencia.
     """
-    modelos = [modelo] if modelo == MODELO_DE_RESERVA else [modelo, MODELO_DE_RESERVA]
+    modelos =[modelo] if modelo == MODELO_DE_RESERVA else [modelo, MODELO_DE_RESERVA]
     ultimo_erro = None
     for modelo_da_vez in modelos:
         for tentativa in range(len(_ESPERAS_ENTRE_TENTATIVAS) + 1):
@@ -122,7 +125,7 @@ def _enviar_com_tentativas(enviar, prompt, modelo, chave, dormir):
             try:
                 return enviar(prompt, modelo_da_vez, chave), modelo_da_vez
             except Exception as erro:
-                if not _erro_transitorio(erro):
+                if not erro_transitorio(erro):
                     raise
                 ultimo_erro = erro
                 logger.info(
@@ -177,7 +180,7 @@ def gerar_conteudo(
     )
 
     try:
-        bruto, modelo = _enviar_com_tentativas(
+        bruto, modelo = enviar_com_tentativas(
             enviar, prompt, modelo, os.environ["GEMINI_API_KEY"].strip(), dormir
         )
     except Exception as erro:
@@ -194,7 +197,7 @@ def gerar_conteudo(
         ) from erro
 
     try:
-        dados = json.loads(_limpar_cerca(bruto))
+        dados = json.loads(limpar_cerca(bruto))
     except (TypeError, ValueError) as erro:
         # O texto cru vai pro log, nao pro banco: e' o que permite entender
         # depois por que uma aula ficou sem registro.
