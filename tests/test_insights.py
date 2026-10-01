@@ -193,6 +193,33 @@ def test_queda_detectada_gera_recomendacao_por_janela(banco_temporario, monkeypa
     assert gravados["queda_atencao"]["baseado_em"] == "dados coletivos e anônimos da turma"
 
 
+def _janelas(*minutos):
+    return {"janelas": [{"minuto_inicio": m, "minuto_fim": m + 3, "pico": 0.8} for m in minutos]}
+
+
+_RESUMO_BAIXO = {"desatencao_media": 0.1}
+
+
+def test_varias_quedas_viram_uma_recomendacao_so_sem_minuto_repetido():
+    # Visto no relatorio real (01/10/2026): a MESMA frase saia 3 vezes, uma
+    # por janela, inclusive duas com "~15min".
+    recomendacoes = insights._gerar_recomendacao(_RESUMO_BAIXO, _janelas(15, 15, 21))["recomendacoes"]
+
+    assert len(recomendacoes) == 1
+    assert recomendacoes[0].startswith("Quedas de atenção sustentadas aos ~15 e ~21min.")
+    assert recomendacoes[0].count("Ruhl") == 1
+
+
+def test_tres_quedas_listadas_com_virgula_e_e():
+    recomendacao = insights._gerar_recomendacao(_RESUMO_BAIXO, _janelas(10, 20, 30))["recomendacoes"][0]
+    assert recomendacao.startswith("Quedas de atenção sustentadas aos ~10, ~20 e ~30min.")
+
+
+def test_uma_queda_continua_no_singular():
+    recomendacao = insights._gerar_recomendacao(_RESUMO_BAIXO, _janelas(15))["recomendacoes"][0]
+    assert recomendacao.startswith("Queda de atenção sustentada aos ~15min. Uma pausa")
+
+
 def test_aula_estavel_gera_recomendacao_sem_acao(banco_temporario):
     turma_id = _criar_turma()
     sessao_id = _criar_sessao(turma_id, _minuto("08", 0), _minuto("09", 0))

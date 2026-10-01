@@ -1246,9 +1246,15 @@ def montar_relatorio_da_sessao(sessao_id):
                     "minuto_fim": janela["minuto_fim"],
                     "pico_desatencao_pct": pico_desatencao_pct,
                     "descricao": (
-                        f"Entre os minutos {janela['minuto_inicio']} e "
-                        f"{janela['minuto_fim']}, até {pico_desatencao_pct}% da "
-                        "turma dispersa."
+                        # Janela de um minuto so' diz "No minuto 15": "Entre os
+                        # minutos 15 e 15" saia no relatorio real (01/10/2026).
+                        (
+                            f"No minuto {janela['minuto_inicio']}"
+                            if janela["minuto_inicio"] == janela["minuto_fim"]
+                            else f"Entre os minutos {janela['minuto_inicio']} e "
+                            f"{janela['minuto_fim']}"
+                        )
+                        + f", até {pico_desatencao_pct}% da turma dispersa."
                     ),
                 }
             )

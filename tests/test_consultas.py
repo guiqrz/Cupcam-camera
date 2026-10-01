@@ -820,6 +820,18 @@ def test_montar_relatorio_traduz_insights_gravados(banco_temporario):
     assert relatorio["variacao_vs_historico_pct"] == 10
 
 
+def test_janela_de_um_minuto_so_nao_diz_entre_15_e_15(banco_temporario):
+    # Visto no relatorio real (01/10/2026): "Entre os minutos 15 e 15".
+    turma_id = _criar_turma()
+    sessao_id = _criar_sessao(turma_id)
+    _gravar_insight("sala_32A", sessao_id, "queda_atencao",
+                    {"janelas": [{"minuto_inicio": 15, "minuto_fim": 15, "pico": 0.82}]})
+
+    feed = consultas.montar_relatorio_da_sessao(sessao_id)["feed_insights"]
+
+    assert feed[0]["descricao"] == "No minuto 15, até 82% da turma dispersa."
+
+
 def test_montar_relatorio_anuncia_modos_que_nao_medem_atencao(banco_temporario):
     """Trocas pra Descanso/Prova entram no feed; Aula nao.
 

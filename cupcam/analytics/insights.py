@@ -328,14 +328,25 @@ def _gerar_recomendacao(resumo, queda):
     """
     recomendacoes = []
 
-    # Uma recomendacao por janela de queda, no maximo 3 pra nao virar uma lista
-    # enorme numa aula muito agitada.
-    for janela in queda["janelas"][:3]:
+    # UMA recomendacao pra todas as quedas (01/10/2026). Antes era uma por
+    # janela, e a mesma explicacao saia ate' 3 vezes seguidas no relatorio,
+    # duas delas com o mesmo minuto. No maximo 3 momentos, sem repetir.
+    minutos = list(dict.fromkeys(j["minuto_inicio"] for j in queda["janelas"]))[:3]
+    if len(minutos) == 1:
         recomendacoes.append(
-            f"Queda de atenção sustentada aos ~{janela['minuto_inicio']}min. "
+            f"Queda de atenção sustentada aos ~{minutos[0]}min. "
             f"Uma pausa de {PAUSA_RECOMENDADA_MIN} minutos nesse ponto, com os "
             "alunos comparando e completando anotações em duplas, é a "
             "intervenção mais bem documentada para isso (Ruhl et al., 1987)."
+        )
+    elif minutos:
+        momentos = ", ".join(f"~{m}" for m in minutos[:-1]) + f" e ~{minutos[-1]}"
+        recomendacoes.append(
+            f"Quedas de atenção sustentadas aos {momentos}min. "
+            f"Uma pausa de {PAUSA_RECOMENDADA_MIN} minutos em cada um desses "
+            "pontos, com os alunos comparando e completando anotações em "
+            "duplas, é a intervenção mais bem documentada para isso (Ruhl et "
+            "al., 1987)."
         )
 
     if resumo["desatencao_media"] >= LIMIAR_DESATENCAO_MEDIA_ALTA:
