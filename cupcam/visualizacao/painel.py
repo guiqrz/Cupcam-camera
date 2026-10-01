@@ -54,6 +54,18 @@ MAX_RAS_LISTADOS = 6  # quantos RAs presentes listar antes de resumir em "+K out
 
 FONTE = cv2.FONT_HERSHEY_SIMPLEX
 
+# --- Janela ---
+
+NOME_DA_JANELA = "CUPCAM - Painel"
+# NORMAL = redimensionavel: maximizada, a imagem ESCALA junto. Sem namedWindow o
+# imshow cria a janela no modo AUTOSIZE, presa ao tamanho da imagem (960x480), e
+# maximizar so' aumentava o cinza em volta (relatado em 01/10/2026).
+# KEEPRATIO = escala sem distorcer o video; a imagem e' 2:1, quase a proporcao
+# da tela maximizada, entao sobra no maximo uma fresta.
+FLAGS_DA_JANELA = cv2.WINDOW_NORMAL | cv2.WINDOW_KEEPRATIO
+JANELA_NORMAL = cv2.WINDOW_NORMAL  # valor de WND_PROP_FULLSCREEN pra sair da tela cheia
+TECLA_TELA_CHEIA = ord("f")
+
 
 class Painel:
     """Desenha o painel completo do CUPCAM numa unica janela do OpenCV.
@@ -74,6 +86,9 @@ class Painel:
         # monotonic() e' imune a ajustes do relogio do sistema — ideal pra medir
         # duracao decorrida (nao queremos que um acerto de horario "pule" a duracao).
         self._inicio = time.monotonic()
+        # A janela nasce no primeiro desenhar (precisa do tamanho do canvas).
+        self._janela_criada = False
+        self._tela_cheia = False
 
     def desenhar(self, frame, dados):
         """Desenha o frame + barra lateral e mostra a janela. Devolve True se o
@@ -90,10 +105,24 @@ class Painel:
         # hstack cola video (esquerda) e lateral (direita) numa imagem so' — uma
         # janela unica e' mais simples de gerenciar que duas (posicao, foco, fechar).
         canvas = np.hstack((frame, lateral))
-        cv2.imshow("CUPCAM - Painel", canvas)
+        if not self._janela_criada:
+            cv2.namedWindow(NOME_DA_JANELA, FLAGS_DA_JANELA)
+            # Abre no tamanho da imagem, como antes; dai' em diante o professor
+            # maximiza ou aperta f, e a imagem acompanha.
+            cv2.resizeWindow(NOME_DA_JANELA, canvas.shape[1], canvas.shape[0])
+            self._janela_criada = True
+        cv2.imshow(NOME_DA_JANELA, canvas)
 
         tecla = cv2.waitKey(1) & 0xFF
+        if tecla == TECLA_TELA_CHEIA:
+            self._alternar_tela_cheia()
         return tecla == ord("q")
+
+    def _alternar_tela_cheia(self):
+        """f = tela cheia de verdade (sem barra de titulo nem do Windows); f de novo volta."""
+        self._tela_cheia = not self._tela_cheia
+        valor = cv2.WINDOW_FULLSCREEN if self._tela_cheia else JANELA_NORMAL
+        cv2.setWindowProperty(NOME_DA_JANELA, cv2.WND_PROP_FULLSCREEN, valor)
 
     def fechar(self):
         """Fecha a janela do OpenCV. Chamado no finally do main, so' se o painel
@@ -219,7 +248,7 @@ class Painel:
         if dados["modo_calibracao"]:
             self._linha(lateral, "MODO CALIBRACAO", altura - 44, cor=COR_AVISO, espessura=2)
 
-        self._linha(lateral, "q = sair", altura - 16, cor=COR_INATIVO)
+        self._linha(lateral, "q = sair  f = tela cheia", altura - 16, cor=COR_INATIVO)
 
         return lateral
 

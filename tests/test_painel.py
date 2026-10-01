@@ -13,8 +13,16 @@ class CV2Falso:
     """
 
     FONT_HERSHEY_SIMPLEX = 0
+    # Valores reais do OpenCV, pra os bits combinados (NORMAL | KEEPRATIO) baterem.
+    WINDOW_NORMAL = 0x00000000
+    WINDOW_KEEPRATIO = 0x00000000
+    WINDOW_GUI_EXPANDED = 0x00000000
+    WND_PROP_FULLSCREEN = 0
+    WINDOW_FULLSCREEN = 1
 
     def __init__(self):
+        self.janelas_criadas = []  # (nome, flags) de cada namedWindow
+        self.propriedades = []     # (nome, prop, valor) de cada setWindowProperty
         self.retangulos = []  # (pt1, pt2, cor, espessura)
         self.textos = []      # so' o texto, pra facilitar as asserções
         self.imshow_chamado = False
@@ -37,6 +45,15 @@ class CV2Falso:
 
     def destroyAllWindows(self):
         self.destroy_chamado = True
+
+    def namedWindow(self, nome_janela, flags):
+        self.janelas_criadas.append((nome_janela, flags))
+
+    def setWindowProperty(self, nome_janela, prop, valor):
+        self.propriedades.append((nome_janela, prop, valor))
+
+    def resizeWindow(self, nome_janela, largura, altura):
+        pass
 
 
 @pytest.fixture
@@ -188,6 +205,31 @@ def test_outra_tecla_devolve_false(cv2_falso):
     cv2_falso.tecla_a_devolver = ord("x")
     painel = Painel("sala_32A")
     assert painel.desenhar(_frame(), _dados()) is False
+
+
+def test_janela_e_criada_redimensionavel_uma_vez_so(cv2_falso):
+    # Sem namedWindow o imshow cria janela de tamanho FIXO: maximizada, o painel
+    # ficava num canto e o resto da tela era cinza (relatado em 01/10/2026).
+    painel = Painel("sala_32A")
+    painel.desenhar(_frame(), _dados())
+    painel.desenhar(_frame(), _dados())
+    assert cv2_falso.janelas_criadas == [("CUPCAM - Painel", painel_mod.FLAGS_DA_JANELA)]
+
+
+def test_tecla_f_alterna_tela_cheia(cv2_falso):
+    painel = Painel("sala_32A")
+    cv2_falso.tecla_a_devolver = ord("f")
+    assert painel.desenhar(_frame(), _dados()) is False  # f nao fecha o painel
+    painel.desenhar(_frame(), _dados())
+    assert cv2_falso.propriedades == [
+        ("CUPCAM - Painel", cv2_falso.WND_PROP_FULLSCREEN, cv2_falso.WINDOW_FULLSCREEN),
+        ("CUPCAM - Painel", cv2_falso.WND_PROP_FULLSCREEN, painel_mod.JANELA_NORMAL),
+    ]
+
+
+def test_legenda_mostra_a_tecla_da_tela_cheia(cv2_falso):
+    Painel("sala_32A").desenhar(_frame(), _dados())
+    assert "q = sair  f = tela cheia" in cv2_falso.textos
 
 
 def test_modo_calibracao_mostra_similaridade_do_reconhecido(cv2_falso):
