@@ -13,10 +13,15 @@ from cupcam.planejamento.campos import CamposInvalidosError
 MAXIMO_DE_TURMAS = 6
 
 
+def _id_valido(valor):
+    """Inteiro positivo, ou None. bool e' subclasse de int e nao e' id."""
+    return valor if isinstance(valor, int) and not isinstance(valor, bool) and valor > 0 else None
+
+
 def _ids_de_turma(valor):
     if not isinstance(valor, list):
         return []
-    return [i for i in valor if isinstance(i, int) and not isinstance(i, bool) and i > 0][:MAXIMO_DE_TURMAS]
+    return [i for i in map(_id_valido, valor) if i is not None][:MAXIMO_DE_TURMAS]
 
 
 def _preparar_planejamento(argumentos):
@@ -46,11 +51,16 @@ def _salvar_planos_de_aula(argumentos):
         if not isinstance(bruto, dict):
             erros.append("um dos planos não é um objeto.")
             continue
-        turma_id = bruto.get("turma_id")
+        # Id de tipo errado (objeto, lista) chegaria ao SQLite e derrubaria a
+        # resposta inteira; aqui vira erro do plano (turma) ou plano sem aula.
+        turma_id = _id_valido(bruto.get("turma_id"))
+        if turma_id is None:
+            erros.append(f"turma_id inválido: {bruto.get('turma_id')!r} (use o id de listar_turmas).")
+            continue
         try:
             criados.append(planos.criar_plano(
                 turma_id, bruto.get("tema"), bruto.get("campos"),
-                aula_id=bruto.get("aula_id"), data=_texto(bruto.get("data")) or None,
+                aula_id=_id_valido(bruto.get("aula_id")), data=_texto(bruto.get("data")) or None,
             ))
         except (planos.TurmaInexistenteError, CamposInvalidosError) as erro:
             erros.append(f"turma {turma_id}: {erro}")

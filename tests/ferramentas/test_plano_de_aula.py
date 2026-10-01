@@ -66,3 +66,16 @@ def test_salvar_nao_grava_transcricao(banco):
 def test_declaracoes_existem():
     nomes = {d["name"] for d in ferramentas.declaracoes()}
     assert {"preparar_planejamento", "salvar_planos_de_aula"} <= nomes
+
+
+def test_salvar_com_ids_de_tipo_errado_nao_derruba_a_resposta(banco):
+    # O modelo pode mandar objeto/lista no lugar do id; sem a guarda, o SQLite
+    # levantava InterfaceError e a pergunta inteira do professor dava 500.
+    a = _turma("1A")
+    r = ferramentas.executar("salvar_planos_de_aula", {"planos": [
+        {"turma_id": {"id": a}, "tema": "Foto", "campos": _CAMPOS},
+        {"turma_id": a, "aula_id": [1], "data": "2026-10-06", "tema": "Foto", "campos": _CAMPOS},
+    ]})
+    assert r["ok"] is True and len(r["plano_ids"]) == 1
+    assert len(r["erros"]) == 1
+    assert planos.buscar_plano(r["plano_ids"][0])["aula_id"] is None
