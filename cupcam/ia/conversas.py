@@ -5,7 +5,10 @@ COMPLETO fica no banco (e' o registro dele), mas so' uma janela das mensagens
 mais recentes vai pro modelo — ver JANELA_MENSAGENS.
 """
 
+import json
+
 from cupcam.persistencia.banco import conexao_compartilhada, get_connection
+from cupcam.planejamento import planos as planos_de_aula
 from cupcam.questoes import listas as listas_exercicios
 
 # 10 trocas = 20 mensagens (pergunta + resposta). O modelo nao tem memoria: cada
@@ -68,7 +71,8 @@ def buscar_conversa(conversa_id):
             return None
 
         mensagens = conn.execute(
-            "SELECT id, papel, texto, criada_em, anexos, lista_exercicios_id "
+            "SELECT id, papel, texto, criada_em, anexos, lista_exercicios_id, "
+            "plano_de_aula_ids "
             "FROM conversa_mensagens WHERE conversa_id = ? ORDER BY id",
             (conversa_id,),
         ).fetchall()
@@ -77,14 +81,21 @@ def buscar_conversa(conversa_id):
     # `anexos` sai como LISTA pro site, nao como a string separada por " | " que
     # o banco guarda: quem exibe nao deveria precisar saber o separador. NULL
     # (mensagem sem anexo, ou anterior a esta coluna) vira lista vazia.
+    # `plano_de_aula_ids` idem: JSON no banco, lista pro site, vazia se NULL.
     resultado["mensagens"] = [
-        {**dict(m), "anexos": m["anexos"].split(" | ") if m["anexos"] else []}
+        {
+            **dict(m),
+            "anexos": m["anexos"].split(" | ") if m["anexos"] else [],
+            "plano_de_aula_ids": json.loads(m["plano_de_aula_ids"]) if m["plano_de_aula_ids"] else [],
+        }
         for m in mensagens
     ]
     return resultado
 
 
-def adicionar_mensagem(conversa_id, papel, texto, anexos=None, lista_exercicios_id=None):
+def adicionar_mensagem(
+    conversa_id, papel, texto, anexos=None, lista_exercicios_id=None, plano_de_aula_ids=None
+):
     """Grava uma mensagem e traz a conversa pro topo da lista.
 
     `anexos` e' uma lista de ROTULOS ("prova.pdf", "Aula 31/07") — nunca o
@@ -98,18 +109,23 @@ def adicionar_mensagem(conversa_id, papel, texto, anexos=None, lista_exercicios_
     que ela montou (Task 8) — e' o que faz o cartao da lista reaparecer quando
     o professor reabre a conversa. So' a rota do chat preenche isto; o resto do
     projeto continua chamando esta funcao sem o parametro.
+
+    `plano_de_aula_ids` (29/09/2026) faz o mesmo pros planos de aula, mas e'
+    LISTA: um pedido gera um plano por turma. Vazia vira NULL.
     """
     if papel not in _PAPEIS_VALIDOS:
         raise ValueError(f"papel invalido: {papel!r}")
 
     rotulos = " | ".join(anexos) if anexos else None
+    planos_json = json.dumps(list(plano_de_aula_ids)) if plano_de_aula_ids else None
 
     with get_connection() as conn:
         cursor = conn.execute(
             "INSERT INTO conversa_mensagens "
-            "(conversa_id, papel, texto, criada_em, anexos, lista_exercicios_id) "
-            "VALUES (?, ?, ?, datetime('now', 'localtime'), ?, ?)",
-            (conversa_id, papel, texto, rotulos, lista_exercicios_id),
+            "(conversa_id, papel, texto, criada_em, anexos, lista_exercicios_id, "
+            "plano_de_aula_ids) "
+            "VALUES (?, ?, ?, datetime('now', 'localtime'), ?, ?, ?)",
+            (conversa_id, papel, texto, rotulos, lista_exercicios_id, planos_json),
         )
         conn.execute(
             "UPDATE conversas SET atualizada_em = datetime('now', 'localtime') "
@@ -137,6 +153,19 @@ def _bloco_da_lista(lista_id):
     return f"\n[Lista de exercícios montada: {itens}]"
 
 
+def _bloco_dos_planos(plano_ids):
+    """Bloco curto com os planos que esta resposta montou, pro modelo saber o que
+    ja' existe quando o professor pede ajuste. Plano sumido some do bloco."""
+    linhas = []
+    for plano_id in plano_ids:
+        plano = planos_de_aula.buscar_plano(plano_id)
+        if plano is None:
+            continue
+        data = plano["data"] or "sem data"
+        linhas.append(f"{plano['turma']} — {plano['tema']} — {data} (id {plano_id})")
+    return f"\n[Planos de aula montados: {'; '.join(linhas)}]" if linhas else ""
+
+
 def historico_para_prompt(conversa_id):
     """Ultimas JANELA_MENSAGENS mensagens, em ordem cronologica.
 
@@ -144,7 +173,8 @@ def historico_para_prompt(conversa_id):
     o modelo precisa ler a conversa na ordem em que aconteceu.
 
     Mensagem do assistente com lista_exercicios_id ganha, no fim do texto, um
-    bloco com a lista atual — ver _bloco_da_lista.
+    bloco com a lista atual — ver _bloco_da_lista. Com plano_de_aula_ids, um
+    bloco com os planos — ver _bloco_dos_planos.
 
     Tudo numa conexao so' (banco.conexao_compartilhada): cada lista na janela
     custaria duas conexoes a mais no Turso, e isto roda a CADA pergunta.
@@ -152,7 +182,8 @@ def historico_para_prompt(conversa_id):
     with conexao_compartilhada():
         with get_connection() as conn:
             linhas = conn.execute(
-                "SELECT papel, texto, lista_exercicios_id FROM conversa_mensagens "
+                "SELECT papel, texto, lista_exercicios_id, plano_de_aula_ids "
+                "FROM conversa_mensagens "
                 "WHERE conversa_id = ? ORDER BY id DESC LIMIT ?",
                 (conversa_id, JANELA_MENSAGENS),
             ).fetchall()
@@ -162,6 +193,8 @@ def historico_para_prompt(conversa_id):
             texto = linha["texto"]
             if linha["papel"] == "assistente" and linha["lista_exercicios_id"] is not None:
                 texto += _bloco_da_lista(linha["lista_exercicios_id"])
+            if linha["papel"] == "assistente" and linha["plano_de_aula_ids"]:
+                texto += _bloco_dos_planos(json.loads(linha["plano_de_aula_ids"]))
             historico.append({"papel": linha["papel"], "texto": texto})
     return historico
 

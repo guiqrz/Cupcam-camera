@@ -55,6 +55,7 @@ from cupcam import config
 from cupcam.config import API_KEY, AUDIO_DIR, COMANDO_AUDIO_PATH
 from cupcam.exportacao import gerar_pdf, gerar_pdf_slides, gerar_pptx
 from cupcam.exportacao import lista_exercicios as exportacao_lista
+from cupcam.planejamento import planos as planos_de_aula
 from cupcam.questoes import repositorio as questoes_repositorio
 from cupcam.ia import anexos_pendentes
 from cupcam.ia import ferramentas as ferramentas_ia
@@ -2557,8 +2558,21 @@ async def perguntar_ao_assistente(
     )
     if lista_id is not None:
         listas_exercicios.vincular_a_conversa(lista_id, conversa_id)
+    # Mesmo desenho da lista: a ferramenta nao sabe a conversa, a rota liga.
+    # Todos os planos salvos nesta resposta (um pedido pode salvar em mais de
+    # uma chamada, ex.: professor pediu ajuste de uma turma so').
+    plano_ids = [
+        plano_id
+        for acao in resultado.get("acoes", [])
+        if acao.get("ferramenta") == "salvar_planos_de_aula"
+        and acao.get("resultado", {}).get("ok")
+        for plano_id in acao["resultado"].get("plano_ids", [])
+    ]
+    if plano_ids:
+        planos_de_aula.vincular_a_conversa(plano_ids, conversa_id)
     ia_conversas.adicionar_mensagem(
-        conversa_id, "assistente", resultado["resposta"], lista_exercicios_id=lista_id
+        conversa_id, "assistente", resultado["resposta"], lista_exercicios_id=lista_id,
+        plano_de_aula_ids=plano_ids or None,
     )
     return resultado
 
