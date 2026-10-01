@@ -62,6 +62,8 @@ TABELAS_DA_AULA = (
 # gravados pela API na nuvem (e o banco de questoes, pelo importador rodado
 # contra o Turso). O banco de questoes tem ~460 MB: descer pro notebook seria
 # inviavel.
+#
+# Desde 29/09/2026 tambem os planos de aula, gravados pelo Cup AI na nuvem.
 TABELAS_SO_DA_NUVEM = frozenset(
     {
         "usuarios",
@@ -72,6 +74,7 @@ TABELAS_SO_DA_NUVEM = frozenset(
         "questao_assuntos",
         "questao_imagens",
         "listas_exercicios",
+        "planos_de_aula",
     }
 )
 

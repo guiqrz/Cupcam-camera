@@ -180,7 +180,9 @@ CREATE TABLE IF NOT EXISTS conversa_mensagens (
     criada_em   TEXT NOT NULL,
     anexos      TEXT,
     -- lista de exercicios que esta resposta montou (27/09/2026); NULL nas demais
-    lista_exercicios_id INTEGER
+    lista_exercicios_id INTEGER,
+    -- planos de aula que esta resposta montou (29/09/2026): JSON [id, ...]
+    plano_de_aula_ids TEXT
 );
 
 -- Quadro capturado no modo Lousa: a foto do que o professor escreveu, e o
@@ -606,6 +608,21 @@ CREATE TABLE IF NOT EXISTS listas_exercicios (
     questao_ids   TEXT NOT NULL,
     criada_em     TEXT NOT NULL,
     atualizada_em TEXT NOT NULL
+);
+
+-- Plano de aula montado pelo Cup AI (29/09/2026), um por turma. `campos_json`
+-- guarda os campos ja' validados (cupcam/planejamento/campos.py). `aula_id` e
+-- `data` ficam nulos quando a data pedida nao e' dia de aula da turma.
+CREATE TABLE IF NOT EXISTS planos_de_aula (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    conversa_id   INTEGER,
+    turma_id      INTEGER NOT NULL,
+    aula_id       INTEGER,
+    data          TEXT,
+    tema          TEXT NOT NULL,
+    campos_json   TEXT NOT NULL,
+    criado_em     TEXT NOT NULL,
+    atualizado_em TEXT NOT NULL
 );
 """
 
@@ -1827,6 +1844,35 @@ def _migrar_banco_de_questoes(conn):
         conn.execute("ALTER TABLE conversa_mensagens ADD COLUMN lista_exercicios_id INTEGER")
 
 
+_BLOCO_DOS_PLANOS_DE_AULA = """
+    CREATE TABLE IF NOT EXISTS planos_de_aula (
+        id            INTEGER PRIMARY KEY AUTOINCREMENT,
+        conversa_id   INTEGER,
+        turma_id      INTEGER NOT NULL,
+        aula_id       INTEGER,
+        data          TEXT,
+        tema          TEXT NOT NULL,
+        campos_json   TEXT NOT NULL,
+        criado_em     TEXT NOT NULL,
+        atualizado_em TEXT NOT NULL
+    )
+"""
+
+
+def _migrar_planos_de_aula(conn):
+    """Tabela dos planos de aula + coluna na mensagem (29/09/2026).
+
+    Idempotente. `plano_de_aula_ids` e' JSON com a LISTA de ids: um pedido do
+    professor gera um plano por turma, entao uma mensagem aponta pra varios.
+    """
+    conn.execute(_BLOCO_DOS_PLANOS_DE_AULA)
+    colunas = {
+        l["name"] for l in conn.execute("PRAGMA table_info(conversa_mensagens)").fetchall()
+    }
+    if "plano_de_aula_ids" not in colunas:
+        conn.execute("ALTER TABLE conversa_mensagens ADD COLUMN plano_de_aula_ids TEXT")
+
+
 # AS MIGRACOES, NA ORDEM EM QUE RODAM.
 #
 # E' uma lista, e nao uma sequencia de chamadas soltas, por um motivo pratico: o
@@ -1875,6 +1921,7 @@ _MIGRACOES = (
     _migrar_nome_nos_usuarios,
     _migrar_indice_da_chamada,
     _migrar_banco_de_questoes,
+    _migrar_planos_de_aula,
 )
 
 # A versao do schema que ESTE codigo sabe montar: uma por migracao registrada.

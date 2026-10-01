@@ -30,8 +30,9 @@ def test_migracao_em_banco_antigo_e_idempotente(banco_temporario):
         assert "lista_exercicios_id" in _colunas(conn, "conversa_mensagens")
 
 
-def test_migracao_e_a_ultima():
-    assert banco._MIGRACOES[-1] is banco._migrar_banco_de_questoes
+def test_migracao_fica_na_24a_posicao():
+    # Era a ultima ate' 29/09/2026; a dos planos de aula entrou depois dela.
+    assert banco._MIGRACOES[23] is banco._migrar_banco_de_questoes
 
 
 def test_questao_repetida_na_origem_e_barrada(banco_temporario):
