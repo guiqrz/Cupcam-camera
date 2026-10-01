@@ -29,7 +29,10 @@ def test_campos_validos_passam_normalizados():
     }
 
 
-@pytest.mark.parametrize("codigo", ["EF09CI07", "EM13CNT202", " em13cnt202 "])
+@pytest.mark.parametrize("codigo", [
+    "EF09CI07", "EF15LP01", "EF69AR03", "EM13CNT202", "EM13CHS101", "EM13LGG303",
+    "EM13MAT101", "EM13LP01", " em13cnt202 ",
+])
 def test_bncc_em_formato_oficial_e_aceita(codigo):
     limpos, descartadas = campos.validar_campos(_minimo(
         habilidades_bncc=[{"codigo": codigo, "descricao": "x"}]))
@@ -37,7 +40,11 @@ def test_bncc_em_formato_oficial_e_aceita(codigo):
     assert limpos["habilidades_bncc"][0]["codigo"] == codigo.strip().upper()
 
 
-@pytest.mark.parametrize("codigo", ["EM13XYZ", "EF9CI07", "BNCC-1", "", "EM13CNT2020", 42])
+@pytest.mark.parametrize("codigo", [
+    "EM13XYZ", "EF9CI07", "BNCC-1", "", "EM13CNT2020", 42,
+    # Formato certo, area inventada: o Gemini real gerou EM13BIO303 em 01/10/2026.
+    "EM13BIO303", "EF09BI07", "EM13LP001",
+])
 def test_bncc_fora_do_formato_e_descartada_e_contada(codigo):
     limpos, descartadas = campos.validar_campos(_minimo(
         habilidades_bncc=[{"codigo": codigo, "descricao": "x"}]))

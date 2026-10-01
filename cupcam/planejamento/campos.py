@@ -24,10 +24,20 @@ MAXIMO_DE_ETAPAS = 20
 MAXIMO_DE_CARACTERES = 2000
 MINUTOS_MINIMO, MINUTOS_MAXIMO = 1, 240
 
-# Formato oficial: Fundamental EF + 2 digitos + 2 letras + 2 digitos
-# (EF09CI07); Medio EM13 + 3 letras + 3 digitos (EM13CNT202). Formato certo
-# NAO prova que o codigo existe — risco assumido pelo usuario em 29/09/2026.
-_FORMATO_BNCC = re.compile(r"^(EF\d{2}[A-Z]{2}\d{2}|EM13[A-Z]{3}\d{3})$")
+# Formato oficial, so' com os componentes/areas que EXISTEM na BNCC:
+# - Fundamental: EF + 2 digitos (ano ou bloco) + componente + 2 digitos
+#   (EF09CI07). Componentes: LP, AR, EF, LI, MA, CI, GE, HI, ER.
+# - Medio: EM13 + area + 3 digitos (EM13CNT202), areas CNT, CHS, LGG, MAT;
+#   Lingua Portuguesa tem formato proprio, EM13LP + 2 digitos (EM13LP01).
+# A lista de areas entrou em 01/10/2026: o Gemini real gerou EM13BIO303 (BIO
+# nao e' area — biologia e' CNT), e so' com o formato o codigo passava.
+# Ainda assim, codigo valido NAO prova que a habilidade existe — risco
+# assumido pelo usuario em 29/09/2026, por isso o aviso fixo no arquivo.
+_FORMATO_BNCC = re.compile(
+    r"^(EF\d{2}(LP|AR|EF|LI|MA|CI|GE|HI|ER)\d{2}"
+    r"|EM13(CNT|CHS|LGG|MAT)\d{3}"
+    r"|EM13LP\d{2})$"
+)
 
 
 class CamposInvalidosError(ValueError):
