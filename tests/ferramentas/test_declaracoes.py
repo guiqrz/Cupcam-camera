@@ -58,6 +58,10 @@ def test_a_lista_de_ferramentas_e_fechada():
     IA, so' leem o banco de questoes (mesmo principio de
     buscar_conteudo_das_aulas); a terceira so' grava ids que buscar_questoes
     ja devolveu, nunca escreve uma questao.
+
+    preparar_planejamento e salvar_planos_de_aula entraram em 29/09/2026
+    (planejamento de aula): a primeira so' le o historico COLETIVO da turma,
+    a segunda so' CRIA planos — gravar na agenda e' botao do professor.
     """
     assert {d["name"] for d in ferramentas.declaracoes()} == {
         "listar_turmas", "listar_alunos", "buscar_aluno", "ver_grade",
@@ -66,6 +70,7 @@ def test_a_lista_de_ferramentas_e_fechada():
         "gerenciar_agenda", "gerenciar_plano", "gerenciar_lembretes",
         "consultar_historico", "gerar_material_adaptado",
         "listar_assuntos", "buscar_questoes", "montar_lista_de_exercicios",
+        "preparar_planejamento", "salvar_planos_de_aula",
     }
 
 

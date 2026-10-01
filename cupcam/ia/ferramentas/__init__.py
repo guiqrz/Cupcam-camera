@@ -35,7 +35,7 @@ import logging
 
 from cupcam.ia.ferramentas import (
     agenda, aluno, consulta, exercicios, historico, material, material_adaptado,
-    planejamento, turma,
+    planejamento, plano_de_aula, turma,
 )
 from cupcam.ia.ferramentas.exercicios import (
     MAXIMO_DE_QUESTOES as MAXIMO_DE_QUESTOES_PARA_DECLARACAO,
@@ -69,6 +69,8 @@ EXECUTORES = {
     "listar_assuntos": exercicios._listar_assuntos,
     "buscar_questoes": exercicios._buscar_questoes,
     "montar_lista_de_exercicios": exercicios._montar_lista_de_exercicios,
+    "preparar_planejamento": plano_de_aula._preparar_planejamento,
+    "salvar_planos_de_aula": plano_de_aula._salvar_planos_de_aula,
 }
 
 # Descricao do parametro `sala`, identica nas 6 ferramentas que resolvem turma
@@ -1079,6 +1081,80 @@ def declaracoes():
                     },
                 },
                 "required": ["questao_ids"],
+            },
+        },
+        {
+            "name": "preparar_planejamento",
+            "description": (
+                "Lê o histórico de cada turma para montar um plano de aula: próxima "
+                "aula na grade, onde a turma parou, engajamento COLETIVO e trechos "
+                "das últimas transcrições (uso interno: nunca copie trechos para o "
+                "plano). Chame ANTES de escrever qualquer plano."
+            ),
+            "parameters_json_schema": {
+                "type": "object",
+                "properties": {
+                    "turma_ids": {"type": "array", "items": {"type": "integer"},
+                                  "description": "Ids das turmas (use listar_turmas)."},
+                    "tema": {"type": "string", "description": "O que o professor vai ensinar."},
+                    "data": {"type": "string", "description": "AAAA-MM-DD, se o professor disse o dia. Opcional."},
+                },
+                "required": ["turma_ids", "tema"],
+            },
+        },
+        {
+            "name": "salvar_planos_de_aula",
+            "description": (
+                "Grava os planos de aula, UM POR TURMA, no formato do plano formal da "
+                "escola. Cria sempre planos novos (ajuste = plano novo). Use aula_id e "
+                "data que preparar_planejamento devolveu em proxima_aula."
+            ),
+            "parameters_json_schema": {
+                "type": "object",
+                "properties": {
+                    "planos": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "turma_id": {"type": "integer"},
+                                "aula_id": {"type": "integer"},
+                                "data": {"type": "string", "description": "AAAA-MM-DD"},
+                                "tema": {"type": "string"},
+                                "campos": {
+                                    "type": "object",
+                                    "properties": {
+                                        "objetivos": {"type": "array", "items": {"type": "string"}},
+                                        "habilidades_bncc": {"type": "array", "items": {
+                                            "type": "object",
+                                            "properties": {"codigo": {"type": "string"}, "descricao": {"type": "string"}},
+                                        }},
+                                        "conteudos": {"type": "array", "items": {"type": "string"}},
+                                        "metodologia": {"type": "array", "items": {
+                                            "type": "object",
+                                            "properties": {
+                                                "etapa": {"type": "string"},
+                                                "minutos": {"type": "integer"},
+                                                "descricao": {"type": "string"},
+                                            },
+                                        }},
+                                        "recursos": {"type": "array", "items": {"type": "string"}},
+                                        "avaliacao": {"type": "string"},
+                                        "recomendacoes": {"type": "array", "items": {
+                                            "type": "object",
+                                            "properties": {
+                                                "texto": {"type": "string"},
+                                                "base": {"type": "string", "enum": ["onde_parou", "engajamento", "transcricao"]},
+                                            },
+                                        }},
+                                    },
+                                },
+                            },
+                            "required": ["turma_id", "tema", "campos"],
+                        },
+                    },
+                },
+                "required": ["planos"],
             },
         },
     ]
