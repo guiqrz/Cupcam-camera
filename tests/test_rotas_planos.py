@@ -3,6 +3,7 @@
 import pytest
 from fastapi.testclient import TestClient
 
+import cupcam.gestao.planos as gestao_planos
 import cupcam.gestao.turmas as gestao_turmas
 import cupcam.persistencia.banco as banco
 import cupcam.web.api as api
@@ -72,3 +73,71 @@ def test_rota_do_chat_vincula_planos_da_resposta(cliente, turma_com_terca, monke
     assert r.status_code == 200
     assert conversas.buscar_conversa(conversa_id)["mensagens"][-1]["plano_de_aula_ids"] == [plano_id]
     assert planos.buscar_plano(plano_id)["conversa_id"] == conversa_id
+
+
+def _plano_com_data(turma_com_terca):
+    turma_id, aula_id = turma_com_terca
+    return planos.criar_plano(turma_id, "Fotossíntese", _CAMPOS, aula_id=aula_id, data="2026-10-06")["id"], aula_id
+
+
+def test_get_plano(cliente, turma_com_terca):
+    plano_id, _ = _plano_com_data(turma_com_terca)
+    r = cliente.get(f"/planos-de-aula/{plano_id}", headers=HEADERS)
+    assert r.status_code == 200 and r.json()["tema"] == "Fotossíntese"
+    assert cliente.get("/planos-de-aula/999", headers=HEADERS).status_code == 404
+    assert cliente.get(f"/planos-de-aula/{plano_id}").status_code == 401
+
+
+@pytest.mark.parametrize("formato, tipo", [
+    ("pdf", "application/pdf"),
+    ("docx", "application/vnd.openxmlformats-officedocument.wordprocessingml.document"),
+])
+def test_arquivo(cliente, turma_com_terca, formato, tipo):
+    plano_id, _ = _plano_com_data(turma_com_terca)
+    r = cliente.get(f"/planos-de-aula/{plano_id}/arquivo", headers=HEADERS, params={"formato": formato})
+    assert r.status_code == 200 and r.headers["content-type"] == tipo
+    assert f'filename="plano-1a-fotossintese.{formato}"' in r.headers["content-disposition"]
+
+
+def test_arquivo_formato_invalido_e_inexistente(cliente, turma_com_terca):
+    plano_id, _ = _plano_com_data(turma_com_terca)
+    assert cliente.get(f"/planos-de-aula/{plano_id}/arquivo", headers=HEADERS,
+                       params={"formato": "pptx"}).status_code == 422
+    assert cliente.get("/planos-de-aula/999/arquivo", headers=HEADERS,
+                       params={"formato": "pdf"}).status_code == 404
+
+
+def test_agenda_grava_quando_vazia(cliente, turma_com_terca):
+    plano_id, aula_id = _plano_com_data(turma_com_terca)
+    r = cliente.post(f"/planos-de-aula/{plano_id}/agenda", headers=HEADERS, json={"substituir": False})
+    assert r.status_code == 200
+    texto = gestao_planos.buscar_plano(aula_id, data="2026-10-06")
+    assert "Fotossíntese" in texto and "Retome a clorofila" in texto
+
+
+def test_agenda_com_plano_existente_pede_confirmacao_e_substitui(cliente, turma_com_terca):
+    plano_id, aula_id = _plano_com_data(turma_com_terca)
+    gestao_planos.definir_plano(aula_id, "Plano escrito à mão pelo professor", data="2026-10-06")
+    r = cliente.post(f"/planos-de-aula/{plano_id}/agenda", headers=HEADERS, json={"substituir": False})
+    assert r.status_code == 409
+    assert r.json()["detail"] == {"motivo": "plano_existente", "previa": "Plano escrito à mão pelo professor"}
+    assert gestao_planos.buscar_plano(aula_id, data="2026-10-06") == "Plano escrito à mão pelo professor"
+
+    r = cliente.post(f"/planos-de-aula/{plano_id}/agenda", headers=HEADERS, json={"substituir": True})
+    assert r.status_code == 200
+    assert "Fotossíntese" in gestao_planos.buscar_plano(aula_id, data="2026-10-06")
+
+
+def test_agenda_sem_data_409(cliente, turma_com_terca):
+    turma_id, _ = turma_com_terca
+    plano_id = planos.criar_plano(turma_id, "X", _CAMPOS)["id"]
+    r = cliente.post(f"/planos-de-aula/{plano_id}/agenda", headers=HEADERS, json={"substituir": False})
+    assert r.status_code == 409 and r.json()["detail"] == {"motivo": "sem_data"}
+
+
+def test_texto_da_agenda_nao_tem_transcricao(turma_com_terca):
+    from cupcam.planejamento import agenda
+    plano_id, _ = _plano_com_data(turma_com_terca)
+    texto = agenda.texto_para_agenda(planos.buscar_plano(plano_id))
+    assert texto.startswith("Plano de aula — Fotossíntese")
+    assert "Objetivos" in texto and "Metodologia" in texto

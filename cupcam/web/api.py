@@ -55,6 +55,8 @@ from cupcam import config
 from cupcam.config import API_KEY, AUDIO_DIR, COMANDO_AUDIO_PATH
 from cupcam.exportacao import gerar_pdf, gerar_pdf_slides, gerar_pptx
 from cupcam.exportacao import lista_exercicios as exportacao_lista
+from cupcam.exportacao import plano_de_aula as exportacao_plano
+from cupcam.planejamento import agenda as agenda_do_plano
 from cupcam.planejamento import planos as planos_de_aula
 from cupcam.questoes import repositorio as questoes_repositorio
 from cupcam.ia import anexos_pendentes
@@ -3195,3 +3197,62 @@ def baixar_arquivo_da_lista(lista_id: int, formato: str, parte: str):
         media_type=tipo_de_midia,
         headers={"Content-Disposition": f'attachment; filename="{nome}"'},
     )
+
+
+# --- Planos de aula do Cup AI (29/09/2026) -------------------------------------
+
+class GravarPlanoNaAgenda(BaseModel):
+    substituir: bool = False
+
+
+_ARQUIVOS_DO_PLANO = {
+    "pdf": (exportacao_plano.gerar_plano_pdf, "application/pdf"),
+    "docx": (
+        exportacao_plano.gerar_plano_docx,
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    ),
+}
+
+
+def _plano_ou_404(plano_id):
+    plano = planos_de_aula.buscar_plano(plano_id)
+    if plano is None:
+        raise HTTPException(status_code=404, detail=f"plano {plano_id} nao existe")
+    return plano
+
+
+@app.get("/planos-de-aula/{plano_id}")
+@_uma_conexao_por_requisicao
+def buscar_plano_de_aula(plano_id: int):
+    return _plano_ou_404(plano_id)
+
+
+@app.get("/planos-de-aula/{plano_id}/arquivo")
+@_uma_conexao_por_requisicao
+def baixar_arquivo_do_plano(plano_id: int, formato: str):
+    """Word ou PDF montado SO' dos campos salvos, nunca do texto da conversa."""
+    if formato not in _ARQUIVOS_DO_PLANO:
+        raise HTTPException(status_code=422, detail="formato inválido: use 'pdf' ou 'docx'")
+    plano = _plano_ou_404(plano_id)
+    gerador, tipo = _ARQUIVOS_DO_PLANO[formato]
+    nome = f"{exportacao_plano.nome_do_arquivo(plano)}.{formato}"
+    return Response(
+        content=gerador(plano),
+        media_type=tipo,
+        headers={"Content-Disposition": f'attachment; filename="{nome}"'},
+    )
+
+
+@app.post("/planos-de-aula/{plano_id}/agenda")
+def gravar_plano_na_agenda(plano_id: int, corpo: GravarPlanoNaAgenda):
+    """Grava o plano no encontro (aula, data) da turma. 409 pede confirmacao."""
+    try:
+        agenda_do_plano.gravar_na_agenda(plano_id, corpo.substituir)
+    except agenda_do_plano.PlanoInexistenteError:
+        raise HTTPException(status_code=404, detail=f"plano {plano_id} nao existe")
+    except agenda_do_plano.SemDataError:
+        raise HTTPException(status_code=409, detail={"motivo": "sem_data"})
+    except agenda_do_plano.PlanoAtualExisteError as erro:
+        raise HTTPException(status_code=409, detail={"motivo": "plano_existente", "previa": erro.previa})
+    plano = planos_de_aula.buscar_plano(plano_id)
+    return {"ok": True, "aula_id": plano["aula_id"], "data": plano["data"]}
