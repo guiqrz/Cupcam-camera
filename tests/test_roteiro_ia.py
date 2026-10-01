@@ -101,3 +101,16 @@ def test_sem_chave_levanta(monkeypatch):
 def test_prompt_sem_contexto_funciona():
     r = modulo_roteiro.gerar_roteiro(PLANO, None, enviar=lambda *a, **k: _OK)
     assert r["conteudo"]["fechamento"] == "Até"
+
+
+def test_prompt_exige_um_bloco_por_etapa_mesmo_a_de_fechamento():
+    # Gemini real (01/10/2026): plano com etapa "Fechamento" -> o modelo jogou
+    # o conteudo dela no campo `fechamento` e devolveu um bloco a menos.
+    from cupcam.ia.prompt import montar_prompt_do_roteiro
+    plano = {**PLANO, "campos": {**PLANO["campos"], "metodologia": [
+        {"etapa": "Início", "minutos": 10, "descricao": "d"},
+        {"etapa": "Fechamento", "minutos": 10, "descricao": "d"},
+    ]}}
+    prompt = montar_prompt_do_roteiro(plano, None)
+    assert "EXATAMENTE 2 blocos" in prompt
+    assert "inclusive a etapa chamada Fechamento" in prompt

@@ -584,14 +584,20 @@ def montar_prompt_do_roteiro(plano, contexto=None):
         "",
         "Devolva APENAS um objeto JSON, sem texto antes ou depois, sem cercas de código:",
         '  "abertura": como abrir a aula e chamar a atenção da turma (fala natural).',
-        '  "blocos": lista, um por etapa, cada um com:',
+        # Numero explicito: com uma etapa chamada "Fechamento", o Gemini real
+        # (01/10/2026) jogou o conteudo dela no campo `fechamento` e devolveu
+        # um bloco a menos.
+        f'  "blocos": lista com EXATAMENTE {len(campos.get("metodologia", []))} blocos, '
+        "um por etapa, na ordem — inclusive a etapa chamada Fechamento, se houver. "
+        "Cada bloco com:",
         '    "topicos": o que cobrir no bloco (lista curta);',
         '    "falas": o que dizer, em tom natural de professor — apoio, não texto para ler;',
         '    "perguntas": lista de {"pergunta", "resposta_esperada"} que verificam entendimento '
         '(nunca "alguém tem dúvida?");',
         '    "duvidas_provaveis": lista de {"duvida", "como_responder"} com erros comuns do tema;',
         '    "exemplos": exemplos e analogias do cotidiano para os conceitos difíceis.',
-        '  "fechamento": como amarrar a aula e preparar a próxima.',
+        '  "fechamento": SÓ a fala final, em 1 ou 2 frases, para amarrar a aula e preparar '
+        "a próxima. O conteúdo da última etapa vai no último bloco, não aqui.",
         "",
         "Regras:",
         "- NUNCA copie trecho da transcrição: ela é só para você decidir (dúvida que apareceu, "
