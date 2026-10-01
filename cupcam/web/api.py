@@ -56,7 +56,10 @@ from cupcam.config import API_KEY, AUDIO_DIR, COMANDO_AUDIO_PATH
 from cupcam.exportacao import gerar_pdf, gerar_pdf_slides, gerar_pptx
 from cupcam.exportacao import lista_exercicios as exportacao_lista
 from cupcam.exportacao import plano_de_aula as exportacao_plano
+from cupcam.exportacao import roteiro_de_aula as exportacao_roteiro
+from cupcam.ia import roteiro as ia_roteiro
 from cupcam.planejamento import agenda as agenda_do_plano
+from cupcam.planejamento import roteiros as roteiros_de_aula
 from cupcam.planejamento import planos as planos_de_aula
 from cupcam.questoes import repositorio as questoes_repositorio
 from cupcam.ia import anexos_pendentes
@@ -3256,3 +3259,69 @@ def gravar_plano_na_agenda(plano_id: int, corpo: GravarPlanoNaAgenda):
         raise HTTPException(status_code=409, detail={"motivo": "plano_existente", "previa": erro.previa})
     plano = planos_de_aula.buscar_plano(plano_id)
     return {"ok": True, "aula_id": plano["aula_id"], "data": plano["data"]}
+
+
+# --- Roteiro da aula (01/10/2026) ---------------------------------------------
+
+_ARQUIVOS_DO_ROTEIRO = {
+    "pdf": (exportacao_roteiro.gerar_roteiro_pdf, "application/pdf"),
+    "docx": (
+        exportacao_roteiro.gerar_roteiro_docx,
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    ),
+}
+
+
+def _roteiro_ou_404(plano_id):
+    roteiro = roteiros_de_aula.buscar_roteiro(plano_id)
+    if roteiro is None:
+        raise HTTPException(status_code=404, detail=f"o plano {plano_id} ainda não tem roteiro")
+    return roteiro
+
+
+@app.post("/planos-de-aula/{plano_id}/roteiro")
+def gerar_roteiro_do_plano(plano_id: int):
+    """Gera (ou gera de novo) o roteiro. Pode levar ~40s quando o Gemini insiste.
+
+    O anterior so' e' substituido depois que o novo validou: falha aqui nunca
+    deixa o professor sem roteiro.
+    """
+    try:
+        return roteiros_de_aula.gerar_e_salvar(plano_id)
+    except roteiros_de_aula.PlanoInexistenteError:
+        raise HTTPException(status_code=404, detail=f"plano {plano_id} nao existe")
+    except roteiros_de_aula.SemEtapasError:
+        raise HTTPException(status_code=409, detail={"motivo": "sem_etapas"})
+    except ia_roteiro.ErroDeRoteiro as erro:
+        if erro.transitorio:
+            raise HTTPException(
+                status_code=503,
+                detail="a IA está sobrecarregada agora; tente de novo em alguns instantes",
+            )
+        raise HTTPException(
+            status_code=502, detail="não foi possível montar o roteiro; tente gerar de novo"
+        )
+
+
+@app.get("/planos-de-aula/{plano_id}/roteiro")
+@_uma_conexao_por_requisicao
+def buscar_roteiro_do_plano(plano_id: int):
+    _plano_ou_404(plano_id)
+    return _roteiro_ou_404(plano_id)
+
+
+@app.get("/planos-de-aula/{plano_id}/roteiro/arquivo")
+@_uma_conexao_por_requisicao
+def baixar_arquivo_do_roteiro(plano_id: int, formato: str):
+    """Word ou PDF montado SO' do roteiro salvo."""
+    if formato not in _ARQUIVOS_DO_ROTEIRO:
+        raise HTTPException(status_code=422, detail="formato inválido: use 'pdf' ou 'docx'")
+    plano = _plano_ou_404(plano_id)
+    roteiro = _roteiro_ou_404(plano_id)
+    gerador, tipo = _ARQUIVOS_DO_ROTEIRO[formato]
+    nome = f"{exportacao_roteiro.nome_do_arquivo(plano)}.{formato}"
+    return Response(
+        content=gerador(plano, roteiro["conteudo"]),
+        media_type=tipo,
+        headers={"Content-Disposition": f'attachment; filename="{nome}"'},
+    )

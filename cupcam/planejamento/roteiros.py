@@ -8,7 +8,17 @@ continua la' (o professor nunca fica sem nada por um clique em "gerar de novo").
 import json
 from datetime import datetime
 
+from cupcam.ia.roteiro import gerar_roteiro
 from cupcam.persistencia.banco import get_connection, inicializar_banco
+from cupcam.planejamento import contexto, planos
+
+
+class PlanoInexistenteError(LookupError):
+    pass
+
+
+class SemEtapasError(ValueError):
+    """O plano nao tem etapas: o roteiro e' um bloco por etapa, sem elas nao ha roteiro."""
 
 
 def salvar_roteiro(plano_id, conteudo, modelo):
@@ -34,3 +44,21 @@ def buscar_roteiro(plano_id):
     resultado = dict(linha)
     resultado["conteudo"] = json.loads(resultado.pop("conteudo_json"))
     return resultado
+
+
+def gerar_e_salvar(plano_id, enviar=None, dormir=None):
+    """Gera o roteiro do plano e substitui o anterior SO' se o novo validou.
+
+    `contexto.montar_contexto` e' lido pelo modulo (e nao importado por nome)
+    de proposito: o teste da sentinela troca essa funcao pra provar que o
+    contexto chega ao modelo e nunca e' gravado.
+    """
+    plano = planos.buscar_plano(plano_id)
+    if plano is None:
+        raise PlanoInexistenteError(plano_id)
+    if not plano["campos"].get("metodologia"):
+        raise SemEtapasError()
+    ctx = contexto.montar_contexto(plano["turma_id"], data=plano["data"])
+    gerado = gerar_roteiro(plano, ctx, enviar=enviar, dormir=dormir)
+    salvar_roteiro(plano_id, gerado["conteudo"], gerado["modelo"])
+    return buscar_roteiro(plano_id)
