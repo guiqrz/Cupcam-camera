@@ -98,11 +98,12 @@ def buscar_plano(plano_id):
     inicializar_banco()
     with get_connection() as conn:
         linha = conn.execute(
-            "SELECT p.*, t.nome AS turma, m.nome AS materia "
+            "SELECT p.*, t.nome AS turma, m.nome AS materia, r.gerado_em AS roteiro_gerado_em "
             "FROM planos_de_aula p "
             "JOIN turmas t ON t.id = p.turma_id "
             "LEFT JOIN aulas a ON a.id = p.aula_id "
             "LEFT JOIN materias m ON m.id = a.materia_id "
+            "LEFT JOIN roteiros_de_aula r ON r.plano_id = p.id "
             "WHERE p.id = ?",
             (plano_id,),
         ).fetchone()

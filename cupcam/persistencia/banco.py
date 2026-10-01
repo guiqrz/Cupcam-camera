@@ -624,6 +624,15 @@ CREATE TABLE IF NOT EXISTS planos_de_aula (
     criado_em     TEXT NOT NULL,
     atualizado_em TEXT NOT NULL
 );
+
+-- Roteiro da aula (01/10/2026): um por plano, gerado sob demanda pelo botao
+-- "Gerar roteiro". `plano_id` e' a PK: gerar de novo substitui.
+CREATE TABLE IF NOT EXISTS roteiros_de_aula (
+    plano_id      INTEGER PRIMARY KEY,
+    conteudo_json TEXT NOT NULL,
+    modelo        TEXT,
+    gerado_em     TEXT NOT NULL
+);
 """
 
 
@@ -1873,6 +1882,21 @@ def _migrar_planos_de_aula(conn):
         conn.execute("ALTER TABLE conversa_mensagens ADD COLUMN plano_de_aula_ids TEXT")
 
 
+_BLOCO_DOS_ROTEIROS_DE_AULA = """
+    CREATE TABLE IF NOT EXISTS roteiros_de_aula (
+        plano_id      INTEGER PRIMARY KEY,
+        conteudo_json TEXT NOT NULL,
+        modelo        TEXT,
+        gerado_em     TEXT NOT NULL
+    )
+"""
+
+
+def _migrar_roteiros_de_aula(conn):
+    """Tabela do roteiro da aula (01/10/2026). Idempotente."""
+    conn.execute(_BLOCO_DOS_ROTEIROS_DE_AULA)
+
+
 # AS MIGRACOES, NA ORDEM EM QUE RODAM.
 #
 # E' uma lista, e nao uma sequencia de chamadas soltas, por um motivo pratico: o
@@ -1922,6 +1946,7 @@ _MIGRACOES = (
     _migrar_indice_da_chamada,
     _migrar_banco_de_questoes,
     _migrar_planos_de_aula,
+    _migrar_roteiros_de_aula,
 )
 
 # A versao do schema que ESTE codigo sabe montar: uma por migracao registrada.

@@ -87,7 +87,7 @@ def test_tabela_so_da_nuvem():
 
 
 def test_migracao_e_a_ultima_e_idempotente_em_banco_antigo(banco_temporario):
-    assert banco._MIGRACOES[-1] is banco._migrar_planos_de_aula
+    assert banco._MIGRACOES[24] is banco._migrar_planos_de_aula
     with banco.get_connection() as conn:
         conn.execute("DROP TABLE planos_de_aula")
         # Recria a mensagem sem a coluna, como num banco de antes de 29/09/2026
