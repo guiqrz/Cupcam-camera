@@ -83,6 +83,7 @@ from cupcam.gestao import materias as gestao_materias
 from cupcam.gestao import planos as gestao_planos
 from cupcam.gestao import turmas as gestao_turmas
 from cupcam.gestao import convites as gestao_convites
+from cupcam.gestao import equipe as gestao_equipe
 from cupcam.gestao import usuarios as gestao_usuarios
 from cupcam.gestao.alunos import (
     HistoricoExistente,
@@ -764,6 +765,194 @@ def sair(x_sessao: str = Header(default="")):
     e um erro aqui so' atrapalharia o botao de sair do app.
     """
     gestao_usuarios.encerrar_sessao(x_sessao)
+    return Response(status_code=204)
+
+
+# --- Tela Conta e aba Equipe: /conta/* (subprojeto A, 27/09/2026) ------------
+#
+# Mesmo contrato das rotas /conta acima: chamadas pelo SERVIDOR do app-cupcam,
+# com a X-API-Key (exigir_chave global) e a sessao do professor em X-Sessao.
+#
+# Sessao ausente/invalida e' 401 com detail PROPRIO ("sessao invalida ou
+# expirada."): o 401 da chave tem outro detail, e o app-cupcam le o detail
+# pra decidir se desloga a pessoa ou se e' configuracao do servidor.
+# Quem pode o que vem de gestao/equipe.py -- o app so' esconde os botoes.
+
+_DETALHE_SESSAO_INVALIDA = "sessao invalida ou expirada."
+
+
+def usuario_da_requisicao(x_sessao: str = Header(default="")) -> dict:
+    """Dono da sessao do header X-Sessao, ou 401."""
+    usuario = gestao_usuarios.usuario_da_sessao(x_sessao)
+    if usuario is None:
+        raise HTTPException(status_code=401, detail=_DETALHE_SESSAO_INVALIDA)
+    return usuario
+
+
+def membro_da_equipe(usuario: dict = Depends(usuario_da_requisicao)) -> dict:
+    """Admin ou coordenacao, ou 403."""
+    if not gestao_equipe.pode_ver_equipe(usuario["papel"]):
+        raise HTTPException(status_code=403, detail="sem permissao.")
+    return usuario
+
+
+class NomeDaConta(BaseModel):
+    nome: str
+
+
+class TrocaDeSenha(BaseModel):
+    senha_atual: str
+    senha_nova: str
+
+
+class NovoConvite(BaseModel):
+    email: str
+    papel: str
+
+
+def _log_equipe(ator: dict, acao: str, alvo_id: int) -> None:
+    """Rastro das acoes da equipe, sem email em claro (so' ids)."""
+    logger.info("[equipe] %s %s %s", ator["id"], acao, alvo_id)
+
+
+@app.get("/conta/eu")
+def minha_conta(usuario: dict = Depends(usuario_da_requisicao)):
+    dados = gestao_usuarios.dados_da_conta(usuario["id"])
+    return {chave: dados[chave] for chave in ("id", "nome", "email", "papel", "criado_em")}
+
+
+@app.patch("/conta/nome")
+def alterar_meu_nome(corpo: NomeDaConta, usuario: dict = Depends(usuario_da_requisicao)):
+    try:
+        return {"nome": gestao_usuarios.alterar_nome(usuario["id"], corpo.nome)}
+    except gestao_usuarios.NomeInvalidoError as erro:
+        raise HTTPException(status_code=422, detail=str(erro))
+
+
+@app.post("/conta/senha")
+def trocar_minha_senha(
+    corpo: TrocaDeSenha,
+    x_sessao: str = Header(default=""),
+    usuario: dict = Depends(usuario_da_requisicao),
+):
+    """Troca a senha; as OUTRAS sessoes caem, a desta requisicao continua.
+
+    Senha atual errada conta no limite de tentativas: sem isso, uma sessao
+    roubada viraria um jeito de testar senhas a vontade.
+
+    O "IP" da reserva e' a propria CONTA, e nao o IP de quem chama: quem
+    chama e' sempre o servidor do app (o mesmo IP da Vercel pra todo mundo),
+    e 5 erros de uma pessoa travariam a troca de senha da escola inteira.
+    """
+    try:
+        tentativa_id = gestao_usuarios.reservar_tentativa_de_login(
+            f"conta-{usuario['id']}", usuario["email"]
+        )
+    except gestao_usuarios.LimiteDeTentativasError as erro:
+        raise HTTPException(status_code=429, detail=str(erro))
+    try:
+        gestao_usuarios.trocar_senha(usuario["id"], corpo.senha_atual, corpo.senha_nova, x_sessao)
+    except gestao_usuarios.SenhaAtualIncorretaError as erro:
+        raise HTTPException(status_code=400, detail=str(erro))
+    except gestao_usuarios.SenhaInvalidaError as erro:
+        gestao_usuarios.liberar_tentativa_de_login(tentativa_id)
+        raise HTTPException(status_code=422, detail=str(erro))
+    gestao_usuarios.liberar_tentativa_de_login(tentativa_id)
+    return {"ok": True}
+
+
+@app.post("/conta/sair-de-todos", status_code=204)
+def sair_de_todos(usuario: dict = Depends(usuario_da_requisicao)):
+    gestao_usuarios.encerrar_todas_as_sessoes(usuario["id"])
+    return Response(status_code=204)
+
+
+@app.get("/conta/equipe")
+def ver_equipe(ator: dict = Depends(membro_da_equipe)):
+    """Pessoas (com o que ESTE ator pode fazer em cada uma) e convites pendentes.
+
+    O `pode` vem pronto do backend: o app so' desenha os botoes que estao
+    liberados, sem reimplementar a regra -- e a rota da acao confere de novo.
+    """
+    admins_ativos = gestao_usuarios.contar_admins_ativos()
+    pessoas = []
+    for pessoa in gestao_usuarios.listar_pessoas():
+        pessoa["pode"] = {
+            acao: gestao_equipe.pode_gerenciar_pessoa(ator, pessoa, acao, admins_ativos)
+            for acao in ("nova_senha", "desativar", "reativar")
+        }
+        pessoas.append(pessoa)
+    return {
+        "pessoas": pessoas,
+        "convites_pendentes": gestao_convites.listar_convites_pendentes(),
+        "papeis_convidaveis": list(gestao_equipe.papeis_que_pode_convidar(ator["papel"])),
+    }
+
+
+@app.post("/conta/convites", status_code=201)
+def convidar(corpo: NovoConvite, ator: dict = Depends(membro_da_equipe)):
+    if not gestao_equipe.pode_convidar(ator["papel"], corpo.papel):
+        raise HTTPException(status_code=403, detail="sem permissao.")
+    try:
+        gerado = gestao_convites.gerar_convite(corpo.email, corpo.papel, ator["id"])
+    except gestao_usuarios.EmailDuplicadoError as erro:
+        raise HTTPException(status_code=409, detail=str(erro))
+    except (gestao_convites.EmailInvalidoError, gestao_usuarios.PapelInvalidoError) as erro:
+        raise HTTPException(status_code=422, detail=str(erro))
+    _log_equipe(ator, "convidou", gerado["id"])
+    return gerado
+
+
+@app.delete("/conta/convites/{convite_id}", status_code=204)
+def cancelar_convite(convite_id: int, ator: dict = Depends(membro_da_equipe)):
+    convite = gestao_convites.buscar_convite(convite_id)
+    vivo = (
+        convite is not None
+        and convite["tipo"] == "convite"
+        and convite["usado_em"] is None
+        and convite["cancelado_em"] is None
+    )
+    if not vivo:
+        raise HTTPException(status_code=404, detail="convite nao encontrado.")
+    if not gestao_equipe.pode_convidar(ator["papel"], convite["papel"]):
+        raise HTTPException(status_code=403, detail="sem permissao.")
+    gestao_convites.cancelar_convite(convite_id)
+    _log_equipe(ator, "cancelou convite", convite_id)
+    return Response(status_code=204)
+
+
+def _alvo_permitido(ator: dict, usuario_id: int, acao: str) -> dict:
+    """Conta alvo, se existe e o ator pode `acao` sobre ela; senao 404/403."""
+    alvo = gestao_usuarios.dados_da_conta(usuario_id)
+    if alvo is None or alvo["papel"] == "aluno":
+        raise HTTPException(status_code=404, detail="conta nao encontrada.")
+    admins_ativos = gestao_usuarios.contar_admins_ativos()
+    if not gestao_equipe.pode_gerenciar_pessoa(ator, alvo, acao, admins_ativos):
+        raise HTTPException(status_code=403, detail="sem permissao.")
+    return alvo
+
+
+@app.post("/conta/usuarios/{usuario_id}/nova-senha", status_code=201)
+def gerar_link_de_nova_senha(usuario_id: int, ator: dict = Depends(membro_da_equipe)):
+    _alvo_permitido(ator, usuario_id, "nova_senha")
+    gerado = gestao_convites.gerar_link_nova_senha(usuario_id, ator["id"])
+    _log_equipe(ator, "gerou nova senha para", usuario_id)
+    return gerado
+
+
+@app.post("/conta/usuarios/{usuario_id}/desativar", status_code=204)
+def desativar_conta(usuario_id: int, ator: dict = Depends(membro_da_equipe)):
+    _alvo_permitido(ator, usuario_id, "desativar")
+    gestao_usuarios.definir_ativo(usuario_id, False)
+    _log_equipe(ator, "desativou", usuario_id)
+    return Response(status_code=204)
+
+
+@app.post("/conta/usuarios/{usuario_id}/reativar", status_code=204)
+def reativar_conta(usuario_id: int, ator: dict = Depends(membro_da_equipe)):
+    _alvo_permitido(ator, usuario_id, "reativar")
+    gestao_usuarios.definir_ativo(usuario_id, True)
+    _log_equipe(ator, "reativou", usuario_id)
     return Response(status_code=204)
 
 
