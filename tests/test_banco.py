@@ -1784,3 +1784,13 @@ def test_migracao_28_e_idempotente(banco_temporario):
     with banco.get_connection() as conn:
         # Segunda vez nao pode estourar "duplicate column".
         banco._migrar_professor_id(conn)
+
+
+def test_iniciar_sessao_grava_quem_ligou(banco_temporario):
+    with banco.get_connection() as conn:
+        turma = conn.execute("INSERT INTO turmas (nome, sala_id) VALUES ('1A','s1')").lastrowid
+    com_dono = banco.iniciar_sessao(turma, professor_id=7)
+    sem_dono = banco.iniciar_sessao(turma)
+    with banco.get_connection() as conn:
+        donos = dict(conn.execute("SELECT id, professor_id FROM sessoes").fetchall())
+    assert donos == {com_dono: 7, sem_dono: None}

@@ -1152,6 +1152,11 @@ class LigarCamera(BaseModel):
     turma_id: int | None = None
     modo: str | None = None
     audio: bool | None = None
+    # Quem ligou (papeis, 03/10/2026). Preenchido pela PONTE da Vercel com o id
+    # do cookie de sessao -- o navegador nao fala com esta rota, e a chave da
+    # camera so' existe no servidor do app. O notebook nao tem as sessoes de
+    # login pra conferir por conta propria (tabela so' da nuvem).
+    professor_id: int | None = None
 
 
 class ModoCamera(BaseModel):
@@ -2510,7 +2515,10 @@ def ligar_camera(corpo: LigarCamera = LigarCamera()):
         raise HTTPException(status_code=422, detail=f"modo desconhecido: {corpo.modo}")
     try:
         return camera_control.ligar(
-            turma_id=corpo.turma_id, modo=corpo.modo, audio=corpo.audio
+            turma_id=corpo.turma_id,
+            modo=corpo.modo,
+            audio=corpo.audio,
+            professor_id=corpo.professor_id,
         )
     except CameraJaRodando:
         raise HTTPException(status_code=409, detail="uma camera ja esta em execucao")

@@ -2189,7 +2189,7 @@ def buscar_turma_por_id(turma_id):
         ).fetchone()
 
 
-def iniciar_sessao(turma_id, aula_id=None):
+def iniciar_sessao(turma_id, aula_id=None, professor_id=None):
     """Cria a sessao e ja marca todos os alunos da turma como ausentes por padrao.
 
     Assim, quem nunca for detectado durante a aula fica com presente=0 explicito
@@ -2198,12 +2198,16 @@ def iniciar_sessao(turma_id, aula_id=None):
     aula_id (opcional): a aula em curso quando a captura ligou automatico. Fica
     NULL na selecao manual sem aula agendada — a sessao vale pela turma escolhida,
     so' nao carrega materia/horario de uma aula especifica.
+
+    professor_id (opcional, papeis 03/10/2026): quem ligou a camera pelo app. E'
+    o dono da sessao; NULL (modo automatico, sem app) cai pro dono da aula e,
+    sem aula, so' o admin ve (ver cupcam/gestao/escopo.py).
     """
     with get_connection() as conn:
         cursor = conn.execute(
-            "INSERT INTO sessoes (turma_id, aula_id, iniciada_em) "
-            "VALUES (?, ?, datetime('now', 'localtime'))",
-            (turma_id, aula_id),
+            "INSERT INTO sessoes (turma_id, aula_id, iniciada_em, professor_id) "
+            "VALUES (?, ?, datetime('now', 'localtime'), ?)",
+            (turma_id, aula_id, professor_id),
         )
         sessao_id = cursor.lastrowid
 

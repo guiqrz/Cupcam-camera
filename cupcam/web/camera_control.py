@@ -147,7 +147,7 @@ def _esperar_morte(pid, timeout):
     return not _pid_vivo(pid)
 
 
-def ligar(turma_id=None, modo=None, audio=None):
+def ligar(turma_id=None, modo=None, audio=None, professor_id=None):
     """Dispara cupcam.main como processo filho desacoplado. Recusa se ja rodando.
 
     turma_id (opcional): turma escolhida a mao na tela de Camera. Passada ao
@@ -159,6 +159,9 @@ def ligar(turma_id=None, modo=None, audio=None):
 
     audio (opcional): True se o professor marcou o microfone antes de ligar.
     None/False = a captura sobe sem gravar audio.
+
+    professor_id (opcional): quem ligou, mandado pela ponte da Vercel (papeis,
+    03/10/2026). Vai ao main por CUPCAM_PROFESSOR_ID e vira o dono da sessao.
     """
     if _camera_ativa():
         raise CameraJaRodando("uma camera ja esta em execucao")
@@ -191,6 +194,12 @@ def ligar(turma_id=None, modo=None, audio=None):
         ambiente["CUPCAM_TURMA_ID"] = str(turma_id)
     if modo is not None:
         ambiente["CUPCAM_MODO_INICIAL"] = str(modo)
+    if professor_id is not None:
+        ambiente["CUPCAM_PROFESSOR_ID"] = str(professor_id)
+    else:
+        # Uma var herdada do ambiente da API nao pode dar dono a sessao de
+        # ninguem: so' vale o id que veio NESTE pedido.
+        ambiente.pop("CUPCAM_PROFESSOR_ID", None)
     if audio:
         # So' quando True: sem a var, o main cai no padrao (desligado). Passar
         # "0" seria equivalente, mas a ausencia deixa o padrao explicito.

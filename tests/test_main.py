@@ -226,7 +226,9 @@ def _mockar_banco(monkeypatch, turma=None, sessao_id=1, aula_id=99):
     )
     monkeypatch.setattr(m, "buscar_aula_atual", lambda sala_id: aula)
     monkeypatch.setattr(m, "buscar_turma_por_id", lambda turma_id: turma)
-    monkeypatch.setattr(m, "iniciar_sessao", lambda turma_id, aula_id=None: sessao_id)
+    monkeypatch.setattr(
+        m, "iniciar_sessao", lambda turma_id, aula_id=None, professor_id=None: sessao_id
+    )
     monkeypatch.setattr(m, "encerrar_sessao", lambda sessao_id: None)
     monkeypatch.setattr(m, "marcar_presenca", lambda sessao_id, ra: None)
     monkeypatch.setattr(m, "registrar_engajamento", lambda sala_id, media, percentuais: None)
@@ -388,7 +390,7 @@ def test_turma_ativa_marca_presenca_uma_vez_por_aluno(monkeypatch, capsys, relog
         m, "buscar_turma_por_id", lambda turma_id: {"id": 1, "nome": "32TB - Biologia", "sala_id": None}
     )
 
-    def iniciar_sessao_falso(turma_id, aula_id=None):
+    def iniciar_sessao_falso(turma_id, aula_id=None, professor_id=None):
         chamadas_iniciar_sessao.append((turma_id, aula_id))
         return 7
 
@@ -778,7 +780,7 @@ def test_debug_identidade_so_aparece_no_frame_em_que_reconhecimento_rodou(monkey
     monkeypatch.setattr(
         m, "buscar_turma_por_id", lambda turma_id: {"id": 1, "nome": "32TB - Biologia", "sala_id": None}
     )
-    monkeypatch.setattr(m, "iniciar_sessao", lambda turma_id, aula_id=None: 7)
+    monkeypatch.setattr(m, "iniciar_sessao", lambda turma_id, aula_id=None, professor_id=None: 7)
     monkeypatch.setattr(m, "encerrar_sessao", lambda sessao_id: None)
     monkeypatch.setattr(m, "marcar_presenca", lambda sessao_id, ra: None)
     monkeypatch.setattr(m, "registrar_engajamento", lambda sala_id, media, percentuais: None)
@@ -1195,7 +1197,7 @@ def _preparar_ciclo_com_modo(monkeypatch, relogio, modo_inicial=None, frames=2):
         m, "buscar_turma_por_id", lambda turma_id: {"id": 1, "nome": "3B", "sala_id": "sala_32A"}
     )
     monkeypatch.setattr(m, "Reconhecedor", lambda turma_id: _ReconhecedorVazio())
-    monkeypatch.setattr(m, "iniciar_sessao", lambda turma_id, aula_id=None: 7)
+    monkeypatch.setattr(m, "iniciar_sessao", lambda turma_id, aula_id=None, professor_id=None: 7)
     monkeypatch.setattr(m, "encerrar_sessao", lambda sessao_id: None)
     monkeypatch.setattr(m, "marcar_presenca", lambda sessao_id, ra: None)
     monkeypatch.setattr(m, "gerar_insights_da_sessao", lambda sessao_id: [])
@@ -2361,3 +2363,12 @@ def test_inicializa_o_banco_antes_de_sincronizar(monkeypatch):
 
     assert m._inicializar_e_sincronizar_banco() is True
     assert ordem == ["inicializar", "sincronizar"]
+
+
+def test_professor_que_ligou_pelo_ambiente(monkeypatch):
+    monkeypatch.setenv("CUPCAM_PROFESSOR_ID", "12")
+    assert m._professor_que_ligou() == 12
+    monkeypatch.setenv("CUPCAM_PROFESSOR_ID", "abc")
+    assert m._professor_que_ligou() is None
+    monkeypatch.delenv("CUPCAM_PROFESSOR_ID", raising=False)
+    assert m._professor_que_ligou() is None

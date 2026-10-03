@@ -125,6 +125,19 @@ def _turma_escolhida():
     return buscar_turma_por_id(turma_id)
 
 
+def _professor_que_ligou():
+    """Conta que ligou a camera pelo app (CUPCAM_PROFESSOR_ID), ou None.
+
+    E' o dono da sessao (papeis, 03/10/2026). Sem a var -- modo automatico,
+    disparo por horario -- a sessao nasce sem dono e herda o da aula.
+    """
+    bruto = os.environ.get("CUPCAM_PROFESSOR_ID", "").strip()
+    try:
+        return int(bruto) if bruto else None
+    except ValueError:
+        return None
+
+
 def _modo_inicial():
     """Modo escolhido a mao pela API via CUPCAM_MODO_INICIAL, ou o PADRAO.
 
@@ -650,7 +663,9 @@ def main():
                     em_thread=PROCESSAMENTO_EM_SEGUNDO_PLANO,
                 )
             aula_id = aula_atual["aula_id"] if aula_atual is not None else None
-            sessao_id = iniciar_sessao(turma_atual["id"], aula_id)
+            sessao_id = iniciar_sessao(
+                turma_atual["id"], aula_id, professor_id=_professor_que_ligou()
+            )
             # Lido UMA vez, aqui: o valor nao muda enquanto a sessao vive, e
             # consultar o banco a cada ciclo do estado ao vivo (1x por segundo)
             # seria uma ida ao disco por nada.

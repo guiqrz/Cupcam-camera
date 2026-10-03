@@ -1656,7 +1656,7 @@ def test_camera_estado_parada(cliente, monkeypatch):
 def test_camera_ligar_ja_rodando_devolve_409(cliente, monkeypatch):
     from cupcam.web.camera_control import CameraJaRodando
 
-    def _levanta(turma_id=None, modo=None, audio=None):
+    def _levanta(turma_id=None, modo=None, audio=None, professor_id=None):
         raise CameraJaRodando("uma camera ja esta em execucao")
 
     monkeypatch.setattr(api.camera_control, "ligar", _levanta)
@@ -1668,7 +1668,7 @@ def test_camera_ligar_ja_rodando_devolve_409(cliente, monkeypatch):
 
 def test_camera_ligar_ok(cliente, monkeypatch):
     monkeypatch.setattr(
-        api.camera_control, "ligar", lambda turma_id=None, modo=None, audio=None: {"iniciando": True}
+        api.camera_control, "ligar", lambda turma_id=None, modo=None, audio=None, professor_id=None: {"iniciando": True}
     )
 
     resposta = cliente.post("/camera/ligar", headers=HEADERS)
@@ -1683,7 +1683,7 @@ def test_camera_ligar_sem_corpo_usa_turma_automatica(cliente, monkeypatch):
     monkeypatch.setattr(
         api.camera_control,
         "ligar",
-        lambda turma_id=None, modo=None, audio=None: recebido.update(turma_id=turma_id, modo=modo)
+        lambda turma_id=None, modo=None, audio=None, professor_id=None: recebido.update(turma_id=turma_id, modo=modo)
         or {"iniciando": True},
     )
 
@@ -1699,7 +1699,7 @@ def test_camera_ligar_com_turma_id_repassa_a_escolha(cliente, monkeypatch):
     monkeypatch.setattr(
         api.camera_control,
         "ligar",
-        lambda turma_id=None, modo=None, audio=None: recebido.update(turma_id=turma_id, modo=modo)
+        lambda turma_id=None, modo=None, audio=None, professor_id=None: recebido.update(turma_id=turma_id, modo=modo)
         or {"iniciando": True},
     )
 
@@ -1736,7 +1736,7 @@ def test_camera_ligar_com_modo_repassa_a_escolha(cliente, monkeypatch):
     monkeypatch.setattr(
         api.camera_control,
         "ligar",
-        lambda turma_id=None, modo=None, audio=None: recebido.update(turma_id=turma_id, modo=modo)
+        lambda turma_id=None, modo=None, audio=None, professor_id=None: recebido.update(turma_id=turma_id, modo=modo)
         or {"iniciando": True},
     )
 
@@ -1754,7 +1754,7 @@ def test_camera_ligar_com_modo_invalido_devolve_422(cliente, monkeypatch):
     monkeypatch.setattr(
         api.camera_control,
         "ligar",
-        lambda turma_id=None, modo=None, audio=None: chamou.append(True) or {"iniciando": True},
+        lambda turma_id=None, modo=None, audio=None, professor_id=None: chamou.append(True) or {"iniciando": True},
     )
 
     resposta = cliente.post("/camera/ligar", headers=HEADERS, json={"modo": "ferias"})
@@ -4213,3 +4213,27 @@ def test_as_duas_rotas_juntas_cobrem_a_visao_geral_inteira(cliente):
 
     remontada = {**numeros, "semana": semana}
     assert remontada == inteira
+
+
+def test_ligar_camera_repassa_professor_ao_processo(cliente, monkeypatch):
+    """A ponte da Vercel manda o id de quem esta logado; a API so' repassa."""
+    monkeypatch.setattr(api.config, "CAMERA_API_KEY", CHAVE_CAMERA)
+    capturado = {}
+
+    def ligar_falso(**kwargs):
+        capturado.update(kwargs)
+        return {"rodando": True}
+
+    monkeypatch.setattr(api.camera_control, "ligar", ligar_falso)
+    resposta = cliente.post(
+        "/camera/ligar", json={"professor_id": 5}, headers={"X-API-Key": CHAVE_CAMERA}
+    )
+    assert resposta.status_code == 200
+    assert capturado["professor_id"] == 5
+
+
+def test_so_admin_troca_o_modelo_da_ia(mundo):
+    m = mundo
+    assert m["c"].put("/ia/config", headers=m["h_a"], json={"modelo": "x"}).status_code == 403
+    assert m["c"].put("/ia/config", headers=m["h_coord"], json={"modelo": "x"}).status_code == 403
+    assert m["c"].get("/ia/config", headers=m["h_coord"]).status_code == 200
