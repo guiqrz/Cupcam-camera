@@ -1944,6 +1944,48 @@ def _migrar_tabela_convites(conn):
     )
     conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_convites_token ON convites (token)")
 
+
+# Tabelas com dono proprio (subprojetos B+C, 03/10/2026). As filhas herdam o
+# dono pelo vinculo (chamada/engajamento/transcricao pela sessao, anexo/conteudo
+# pela aula...). professor_id NULL = "da administracao": visivel so' pros admins.
+# E' o que faz os dados de antes desta migracao continuarem aparecendo pro admin
+# sem mover linha nenhuma -- e funciona igual no notebook, que nao tem usuarios.
+TABELAS_COM_DONO = (
+    "aulas",
+    "sessoes",
+    "conversas",
+    "agenda_eventos",
+    "lembretes",
+    "listas_exercicios",
+    "planos_de_aula",
+)
+
+
+def _migrar_professor_id(conn):
+    """Acrescenta professor_id + indice nas TABELAS_COM_DONO. Idempotente.
+
+    Ler `PRAGMA table_info` e' permitido no Turso (escrever pragma nao e'); e
+    ALTER TABLE ADD COLUMN numa coluna existente estoura "duplicate column",
+    dai a conferencia antes.
+
+    SEM `REFERENCES usuarios(id)`, de proposito: `usuarios` e' tabela so' da
+    nuvem (nunca desce pro notebook), e aulas/sessoes/conversas/agenda/lembretes
+    sincronizam. Com a chave estrangeira o notebook teria aula apontando pra um
+    usuario que ele nao tem, e a ordem pai->filho do sync deixaria de fechar.
+    """
+    for tabela in TABELAS_COM_DONO:
+        colunas = {
+            linha["name"]
+            for linha in conn.execute(f"PRAGMA table_info({tabela})").fetchall()
+        }
+        if "professor_id" not in colunas:
+            conn.execute(
+                f"ALTER TABLE {tabela} ADD COLUMN professor_id INTEGER"
+            )
+        conn.execute(
+            f"CREATE INDEX IF NOT EXISTS idx_{tabela}_professor ON {tabela} (professor_id)"
+        )
+
 # AS MIGRACOES, NA ORDEM EM QUE RODAM.
 #
 # E' uma lista, e nao uma sequencia de chamadas soltas, por um motivo pratico: o
@@ -1996,6 +2038,8 @@ _MIGRACOES = (
     _migrar_roteiros_de_aula,
     # Depois de _migrar_tabelas_login: convites referencia usuarios(id).
     _migrar_tabela_convites,
+    # Depois de _migrar_planos_de_aula: precisa de planos_de_aula existindo.
+    _migrar_professor_id,
 )
 
 # A versao do schema que ESTE codigo sabe montar: uma por migracao registrada.

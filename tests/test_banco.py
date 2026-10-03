@@ -1758,4 +1758,29 @@ def test_migracao_dos_convites_e_idempotente(banco_temporario):
 def test_migracao_dos_convites_e_a_27a(banco_temporario):
     """Migracao nova vai no FIM: as anteriores ja' rodaram em bancos reais."""
     assert banco._MIGRACOES[26] is banco._migrar_tabela_convites
-    assert len(banco._MIGRACOES) == 27
+
+
+def test_migracao_do_professor_id_e_a_28a(banco_temporario):
+    """Migracao nova vai no FIM: as anteriores ja' rodaram em bancos reais."""
+    assert banco._MIGRACOES[27] is banco._migrar_professor_id
+    assert len(banco._MIGRACOES) == 28
+
+
+# --- Migracao 28: professor_id nas tabelas com dono (subprojetos B+C) ---------
+
+
+def test_migracao_28_cria_professor_id_e_indice_nas_tabelas_com_dono(banco_temporario):
+    banco.inicializar_banco()
+    with banco.get_connection() as conn:
+        for tabela in banco.TABELAS_COM_DONO:
+            colunas = {l["name"] for l in conn.execute(f"PRAGMA table_info({tabela})")}
+            assert "professor_id" in colunas, tabela
+            indices = {l["name"] for l in conn.execute(f"PRAGMA index_list({tabela})")}
+            assert f"idx_{tabela}_professor" in indices, tabela
+
+
+def test_migracao_28_e_idempotente(banco_temporario):
+    banco.inicializar_banco()
+    with banco.get_connection() as conn:
+        # Segunda vez nao pode estourar "duplicate column".
+        banco._migrar_professor_id(conn)
