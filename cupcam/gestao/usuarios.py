@@ -2,8 +2,7 @@
 
 4 papeis: admin, coordenacao, professor, aluno. `aluno` nasce sempre
 bloqueado (ativo=0) -- a conta existe no schema mas o login e' recusado,
-"em breve". So' o admin cria conta de coordenacao/professor (ver rota
-POST /auth/criar-usuario em cupcam/web/api.py, que exige sessao admin).
+"em breve". Conta nova nasce por convite (gestao/convites.py, 27/09/2026).
 
 Sem validacao de email nesta fatia -- fora de escopo (spec de 22/09).
 
@@ -62,6 +61,13 @@ LIMITE_DE_TENTATIVAS_POR_CONTA = 10
 # caracteres: "é" ocupa 2 bytes em UTF-8.
 LIMITE_DE_BYTES_DA_SENHA = 72
 
+# Minimo de caracteres de uma senha NOVA (convite, nova senha, troca). A rota
+# antiga de criacao ja' exigia 6 (Field(min_length=6)); aqui a regra passa a
+# morar num lugar so', usada por todos os caminhos que criam senha.
+TAMANHO_MINIMO_DA_SENHA = 6
+TAMANHO_MINIMO_DO_NOME = 2
+TAMANHO_MAXIMO_DO_NOME = 120
+
 # Hash bcrypt de um valor aleatorio descartado, gerado uma vez com o custo
 # padrao do bcrypt.gensalt() (12). Serve so' pra `autenticar` GASTAR TEMPO
 # quando nao ha' conta pra conferir -- ver o comentario la'.
@@ -83,6 +89,18 @@ class PapelInvalidoError(ValueError):
 
 class SenhaInvalidaError(ValueError):
     """Senha que o bcrypt nao consegue guardar inteira. Vira 422 na camada web."""
+
+
+class NomeInvalidoError(ValueError):
+    """Nome de exibicao vazio, curto ou longo demais. Vira 422 na camada web."""
+
+
+class SenhaAtualIncorretaError(ValueError):
+    """Senha atual errada ao trocar a senha. Vira 400 na camada web.
+
+    400, e nao 401: nas rotas /conta o 401 ja' significa sessao ou chave
+    invalida, e o app-cupcam desloga a pessoa quando ve um 401.
+    """
 
 
 class CredenciaisInvalidasError(ValueError):
@@ -139,6 +157,35 @@ def _normalizar_email(email):
     return (email or "").strip().lower()
 
 
+def validar_senha_nova(senha):
+    """Recusa senha curta (< 6 caracteres) ou longa demais pro bcrypt (> 72 bytes)."""
+    if len(senha) < TAMANHO_MINIMO_DA_SENHA:
+        raise SenhaInvalidaError(
+            f"a senha precisa de pelo menos {TAMANHO_MINIMO_DA_SENHA} caracteres."
+        )
+    if len(senha.encode("utf-8")) > LIMITE_DE_BYTES_DA_SENHA:
+        raise SenhaInvalidaError(
+            f"senha longa demais: o limite e' {LIMITE_DE_BYTES_DA_SENHA} bytes "
+            "(letras com acento contam 2)."
+        )
+
+
+def validar_nome(nome):
+    """Devolve o nome sem espacos nas pontas, ou recusa (2 a 120 caracteres)."""
+    limpo = (nome or "").strip()
+    if not TAMANHO_MINIMO_DO_NOME <= len(limpo) <= TAMANHO_MAXIMO_DO_NOME:
+        raise NomeInvalidoError(
+            f"o nome precisa ter de {TAMANHO_MINIMO_DO_NOME} a "
+            f"{TAMANHO_MAXIMO_DO_NOME} caracteres."
+        )
+    return limpo
+
+
+def hash_da_senha(senha):
+    """bcrypt com o custo padrao (12). Quem chama ja' validou o tamanho."""
+    return bcrypt.hashpw(senha.encode("utf-8"), bcrypt.gensalt()).decode("utf-8")
+
+
 def criar_usuario(email, senha, papel):
     """Cria uma conta e devolve o id. `aluno` nasce sempre bloqueado."""
     inicializar_banco()
@@ -154,7 +201,7 @@ def criar_usuario(email, senha, papel):
             "(letras com acento contam 2)."
         )
 
-    senha_hash = bcrypt.hashpw(senha_bytes, bcrypt.gensalt()).decode("utf-8")
+    senha_hash = hash_da_senha(senha)
     ativo = 0 if papel == "aluno" else 1
 
     with get_connection() as conn:
@@ -349,7 +396,7 @@ def encerrar_sessao(sessao):
         )
 
 
-def reservar_tentativa_de_login(ip, email):
+def reservar_tentativa_de_login(ip, email=None):
     """Reserva uma tentativa de login ANTES de conferir a senha. Devolve o id.
 
     Levanta LimiteDeTentativasError se o IP ou a conta ja' estourou o limite.
@@ -373,9 +420,14 @@ def reservar_tentativa_de_login(ip, email):
 
     Limpeza: toda reserva apaga as linhas mais velhas que a maior janela.
     Nenhuma consulta olha pra tras alem dela, entao sao so' lixo.
+
+    `email=None` (rotas de link: convite e nova senha, onde nao ha' conta
+    alvo antes de ler o token) conta SO' por IP. Passar "" em vez de None
+    juntaria todos os IPs do mundo num mesmo "email vazio" e travaria a
+    escola inteira com 10 falhas de qualquer pessoa.
     """
     inicializar_banco()
-    email_normalizado = _normalizar_email(email)
+    email_normalizado = _normalizar_email(email) if email is not None else None
     agora = _agora_iso()
     limite_ip = _agora_iso(menos=timedelta(minutes=JANELA_DE_TENTATIVAS_MINUTOS))
     limite_conta = _agora_iso(
@@ -401,11 +453,13 @@ def reservar_tentativa_de_login(ip, email):
             "WHERE ip = ? AND ocorrido_em >= ? AND id <> ?",
             (ip, limite_ip, tentativa_id),
         ).fetchone()["total"]
-        falhas_da_conta = conn.execute(
-            "SELECT COUNT(*) AS total FROM tentativas_login_falhas "
-            "WHERE email = ? AND ocorrido_em >= ? AND id <> ?",
-            (email_normalizado, limite_conta, tentativa_id),
-        ).fetchone()["total"]
+        falhas_da_conta = 0
+        if email_normalizado is not None:
+            falhas_da_conta = conn.execute(
+                "SELECT COUNT(*) AS total FROM tentativas_login_falhas "
+                "WHERE email = ? AND ocorrido_em >= ? AND id <> ?",
+                (email_normalizado, limite_conta, tentativa_id),
+            ).fetchone()["total"]
 
         barrada = (
             falhas_do_ip >= LIMITE_DE_TENTATIVAS
@@ -431,3 +485,111 @@ def liberar_tentativa_de_login(tentativa_id):
         conn.execute(
             "DELETE FROM tentativas_login_falhas WHERE id = ?", (tentativa_id,)
         )
+
+
+def dados_da_conta(usuario_id):
+    """{id, nome, email, papel, ativo, criado_em} ou None. Nunca o hash."""
+    inicializar_banco()
+    with get_connection() as conn:
+        linha = conn.execute(
+            "SELECT id, nome, email, papel, ativo, criado_em FROM usuarios WHERE id = ?",
+            (usuario_id,),
+        ).fetchone()
+    if linha is None:
+        return None
+    dados = dict(linha)
+    dados["ativo"] = bool(dados["ativo"])
+    return dados
+
+
+def alterar_nome(usuario_id, nome):
+    """Troca o nome de exibicao. Devolve o nome como ficou gravado."""
+    limpo = validar_nome(nome)
+    inicializar_banco()
+    with get_connection() as conn:
+        conn.execute("UPDATE usuarios SET nome = ? WHERE id = ?", (limpo, usuario_id))
+    return limpo
+
+
+def encerrar_todas_as_sessoes(usuario_id, exceto_sessao=None):
+    """Apaga as sessoes da conta; `exceto_sessao` (cru) sobrevive, se vier."""
+    inicializar_banco()
+    with get_connection() as conn:
+        if exceto_sessao:
+            conn.execute(
+                "DELETE FROM sessoes_login WHERE usuario_id = ? AND token <> ?",
+                (usuario_id, _impressao_digital(exceto_sessao)),
+            )
+        else:
+            conn.execute("DELETE FROM sessoes_login WHERE usuario_id = ?", (usuario_id,))
+
+
+def trocar_senha(usuario_id, senha_atual, senha_nova, sessao_mantida):
+    """Troca a senha conferindo a atual; derruba as OUTRAS sessoes da conta.
+
+    Mantem a sessao de quem trocou: sair do aparelho em que a pessoa acabou
+    de provar que sabe a senha so' a obrigaria a logar de novo por nada. As
+    outras caem porque trocar a senha costuma ser reacao a "alguem pode ter
+    visto a minha".
+    """
+    validar_senha_nova(senha_nova)
+    inicializar_banco()
+    with get_connection() as conn:
+        linha = conn.execute(
+            "SELECT senha_hash FROM usuarios WHERE id = ? AND ativo = 1", (usuario_id,)
+        ).fetchone()
+
+    atual_bytes = senha_atual.encode("utf-8")
+    confere = (
+        linha is not None
+        and len(atual_bytes) <= LIMITE_DE_BYTES_DA_SENHA
+        and bcrypt.checkpw(atual_bytes, linha["senha_hash"].encode("utf-8"))
+    )
+    if not confere:
+        raise SenhaAtualIncorretaError("senha atual incorreta.")
+
+    with get_connection() as conn:
+        conn.execute(
+            "UPDATE usuarios SET senha_hash = ? WHERE id = ?",
+            (hash_da_senha(senha_nova), usuario_id),
+        )
+    encerrar_todas_as_sessoes(usuario_id, exceto_sessao=sessao_mantida)
+
+
+def definir_ativo(usuario_id, ativo):
+    """Ativa ou desativa a conta. Desativar tambem apaga as sessoes dela.
+
+    usuario_da_sessao ja' ignora conta inativa; apagar as sessoes e' o cinto
+    de seguranca: se um dia alguem reativar, ninguem volta "logado sozinho"
+    com uma sessao de antes da desativacao.
+    """
+    inicializar_banco()
+    with get_connection() as conn:
+        conn.execute(
+            "UPDATE usuarios SET ativo = ? WHERE id = ?", (1 if ativo else 0, usuario_id)
+        )
+    if not ativo:
+        encerrar_todas_as_sessoes(usuario_id)
+
+
+def listar_pessoas():
+    """Todas as contas (sem `aluno`), pra aba Equipe. Nunca o hash da senha."""
+    inicializar_banco()
+    with get_connection() as conn:
+        linhas = conn.execute(
+            "SELECT id, nome, email, papel, ativo, criado_em FROM usuarios "
+            "WHERE papel <> 'aluno' ORDER BY ativo DESC, lower(nome), lower(email)"
+        ).fetchall()
+    pessoas = [dict(linha) for linha in linhas]
+    for pessoa in pessoas:
+        pessoa["ativo"] = bool(pessoa["ativo"])
+    return pessoas
+
+
+def contar_admins_ativos():
+    """Quantos admins ativos existem: o ultimo nao pode ser desativado."""
+    inicializar_banco()
+    with get_connection() as conn:
+        return conn.execute(
+            "SELECT COUNT(*) AS total FROM usuarios WHERE papel = 'admin' AND ativo = 1"
+        ).fetchone()["total"]

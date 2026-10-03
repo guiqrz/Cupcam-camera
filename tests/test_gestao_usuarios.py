@@ -485,3 +485,95 @@ def test_sessao_e_troca_de_token_devolvem_o_nome(banco_temporario):
     troca = gestao_usuarios.trocar_token_por_sessao(token)
     assert troca["usuario"]["nome"] == "Strix"
     assert gestao_usuarios.usuario_da_sessao(troca["sessao"])["nome"] == "Strix"
+
+
+# --- subprojeto A: conta, senha, sessoes, pessoas (27/09/2026) ---------------
+
+
+def _nova_sessao_de(usuario_id):
+    token = gestao_usuarios.gerar_token_de_login(usuario_id)
+    return gestao_usuarios.trocar_token_por_sessao(token)["sessao"]
+
+
+def test_validar_senha_nova_exige_6_caracteres_e_ate_72_bytes():
+    gestao_usuarios.validar_senha_nova("123456")
+    with pytest.raises(gestao_usuarios.SenhaInvalidaError):
+        gestao_usuarios.validar_senha_nova("12345")
+    with pytest.raises(gestao_usuarios.SenhaInvalidaError):
+        gestao_usuarios.validar_senha_nova("é" * 37)  # 74 bytes
+
+
+def test_validar_nome_tira_espacos_e_exige_2_a_120():
+    assert gestao_usuarios.validar_nome("  Ana Prado ") == "Ana Prado"
+    for ruim in ["", " ", "A", "x" * 121]:
+        with pytest.raises(gestao_usuarios.NomeInvalidoError):
+            gestao_usuarios.validar_nome(ruim)
+
+
+def test_dados_da_conta_e_alterar_nome(banco_temporario):
+    uid = gestao_usuarios.criar_usuario("ana@escola.com", "senha1", "professor")
+    assert gestao_usuarios.alterar_nome(uid, "  Ana  ") == "Ana"
+    dados = gestao_usuarios.dados_da_conta(uid)
+    assert dados["nome"] == "Ana"
+    assert dados["email"] == "ana@escola.com"
+    assert dados["papel"] == "professor"
+    assert dados["ativo"] is True
+    assert gestao_usuarios.dados_da_conta(9999) is None
+
+
+def test_trocar_senha_confere_a_atual_e_derruba_so_as_outras_sessoes(banco_temporario):
+    uid = gestao_usuarios.criar_usuario("ana@escola.com", "senha-velha", "professor")
+    esta = _nova_sessao_de(uid)
+    outra = _nova_sessao_de(uid)
+
+    with pytest.raises(gestao_usuarios.SenhaAtualIncorretaError):
+        gestao_usuarios.trocar_senha(uid, "errada", "senha-nova", esta)
+
+    gestao_usuarios.trocar_senha(uid, "senha-velha", "senha-nova", esta)
+    assert gestao_usuarios.usuario_da_sessao(esta) is not None
+    assert gestao_usuarios.usuario_da_sessao(outra) is None
+    assert gestao_usuarios.autenticar("ana@escola.com", "senha-nova")["id"] == uid
+
+
+def test_trocar_senha_valida_a_nova(banco_temporario):
+    uid = gestao_usuarios.criar_usuario("ana@escola.com", "senha-velha", "professor")
+    with pytest.raises(gestao_usuarios.SenhaInvalidaError):
+        gestao_usuarios.trocar_senha(uid, "senha-velha", "123", _nova_sessao_de(uid))
+
+
+def test_encerrar_todas_as_sessoes(banco_temporario):
+    uid = gestao_usuarios.criar_usuario("ana@escola.com", "senha1", "professor")
+    a, b = _nova_sessao_de(uid), _nova_sessao_de(uid)
+    gestao_usuarios.encerrar_todas_as_sessoes(uid)
+    assert gestao_usuarios.usuario_da_sessao(a) is None
+    assert gestao_usuarios.usuario_da_sessao(b) is None
+
+
+def test_desativar_derruba_sessoes_e_reativar_volta_o_login(banco_temporario):
+    uid = gestao_usuarios.criar_usuario("ana@escola.com", "senha1", "professor")
+    sessao = _nova_sessao_de(uid)
+    gestao_usuarios.definir_ativo(uid, False)
+    assert gestao_usuarios.usuario_da_sessao(sessao) is None
+    with pytest.raises(gestao_usuarios.CredenciaisInvalidasError):
+        gestao_usuarios.autenticar("ana@escola.com", "senha1")
+    gestao_usuarios.definir_ativo(uid, True)
+    assert gestao_usuarios.autenticar("ana@escola.com", "senha1")["id"] == uid
+
+
+def test_listar_pessoas_e_contar_admins(banco_temporario):
+    admin = gestao_usuarios.criar_usuario("admin@escola.com", "senha1", "admin")
+    prof = gestao_usuarios.criar_usuario("prof@escola.com", "senha1", "professor")
+    gestao_usuarios.definir_ativo(prof, False)
+    pessoas = {p["id"]: p for p in gestao_usuarios.listar_pessoas()}
+    assert pessoas[admin]["ativo"] is True and pessoas[prof]["ativo"] is False
+    assert "senha_hash" not in pessoas[admin]
+    assert gestao_usuarios.contar_admins_ativos() == 1
+
+
+def test_reservar_tentativa_sem_email_conta_so_por_ip(banco_temporario):
+    for _ in range(gestao_usuarios.LIMITE_DE_TENTATIVAS):
+        gestao_usuarios.reservar_tentativa_de_login("10.0.0.9", None)
+    with pytest.raises(gestao_usuarios.LimiteDeTentativasError):
+        gestao_usuarios.reservar_tentativa_de_login("10.0.0.9", None)
+    # Outro IP nao herda o bloqueio: sem email, nao ha' contador "por conta".
+    gestao_usuarios.reservar_tentativa_de_login("10.0.0.10", None)
