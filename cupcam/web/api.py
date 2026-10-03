@@ -1270,15 +1270,13 @@ def _uma_conexao_por_requisicao(rota):
 
 @app.get("/turmas")
 @_uma_conexao_por_requisicao
-def turmas(todas: bool = False, escopo: Escopo = Depends(qualquer_papel)):
+def turmas(escopo: Escopo = Depends(qualquer_papel)):
     """Turmas do dropdown 'Escolha uma turma' das telas.
 
-    Professor: so' as turmas onde da' aula (papeis, 03/10/2026). `?todas=1`
-    devolve todas mesmo pra ele -- o formulario de criar aula na agenda precisa
-    de qualquer turma, e nome de turma e' dado compartilhado da escola.
+    Professor: so' as turmas onde da' aula (papeis, 03/10/2026) -- e e' nelas
+    tambem que ele pode criar aula nova na agenda.
     """
-    professor_id = None if todas else escopo.professor_filtrado
-    return consultas.listar_turmas(professor_id=professor_id)
+    return consultas.listar_turmas(professor_id=escopo.professor_filtrado)
 
 
 @app.get("/visao-geral")
@@ -2110,6 +2108,11 @@ def criar_aula(id_turma: int, corpo: NovaAula, escopo: Escopo = Depends(qualquer
     Ordem dos excepts e' critica: ConflitoDeHorario e' subclasse de ValueError —
     precisa vir ANTES do except generico pra virar 409, nao 422.
     """
+    # Professor so' cria aula em turma onde JA' da' aula: criar numa turma alheia
+    # daria a ele os alunos e as fichas dela (a visibilidade de turma vem das
+    # aulas). Acesso a turma nova so' pela coordenacao.
+    if escopo.e_professor:
+        exigir_turma_visivel(escopo, id_turma)
     # Professor vira dono do que cria; coordenacao/admin escolhem (ou deixam sem).
     dono = escopo.usuario_id if escopo.e_professor else corpo.professor_id
     try:

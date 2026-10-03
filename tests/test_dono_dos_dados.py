@@ -80,7 +80,7 @@ def _ids_da_semana(resposta):
     return sorted(a["id"] for dia in resposta.json() for a in dia["aulas"])
 
 
-def test_turmas_do_professor_e_todas(mundo):
+def test_turmas_do_professor(mundo):
     m = mundo
     with banco.get_connection() as conn:
         conn.execute("INSERT INTO turmas (nome, sala_id) VALUES ('9Z','s9')")
@@ -89,7 +89,6 @@ def test_turmas_do_professor_e_todas(mundo):
         return sorted(t["nome"] for t in resposta.json())
 
     assert nomes(m["c"].get("/turmas", headers=m["h_a"])) == ["1A"]
-    assert nomes(m["c"].get("/turmas?todas=1", headers=m["h_a"])) == ["1A", "9Z"]
     assert nomes(m["c"].get("/turmas", headers=m["h_admin"])) == ["1A", "9Z"]
     assert nomes(m["c"].get("/turmas", headers=m["h_coord"])) == ["1A", "9Z"]
 

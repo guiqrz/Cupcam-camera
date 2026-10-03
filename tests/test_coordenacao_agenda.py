@@ -156,3 +156,18 @@ def test_lista_de_professores_so_ativos_professor_ou_admin(mundo):
     professores = m["c"].get("/coordenacao/professores", headers=m["h_coord"]).json()
     assert {p["id"] for p in professores} == {m["a"], m["admin"]}
     assert set(professores[0]) == {"id", "nome", "papel"}
+
+
+def test_professor_nao_cria_aula_em_turma_onde_nao_da_aula(mundo):
+    """Criar aula numa turma alheia daria a ele os alunos e as fichas dela.
+
+    Acesso a turma nova so' vem pela coordenacao (achado da revisao de seguranca).
+    """
+    m = mundo
+    with banco.get_connection() as conn:
+        t9 = conn.execute("INSERT INTO turmas (nome, sala_id) VALUES ('9Z','s9')").lastrowid
+    r = m["c"].post(f"/admin/turmas/{t9}/aulas", headers=m["h_a"], json=AULA_NOVA)
+    assert r.status_code == 404
+    with banco.get_connection() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM aulas WHERE turma_id = ?", (t9,)).fetchone()[0] == 0
+    assert m["c"].get(f"/admin/turmas/{t9}/fichas", headers=m["h_a"]).status_code == 404
