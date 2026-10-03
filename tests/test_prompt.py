@@ -646,3 +646,16 @@ def test_as_tags_do_prompt_ficam_balanceadas():
 
     # <aula> abre com atributos (numero, turma, data), entao conta pelo prefixo.
     assert texto.count("<aula ") == texto.count("</aula>")
+
+
+def test_prompt_do_assistente_diz_o_papel_da_conta():
+    """Papeis (03/10/2026): o modelo precisa saber que nao ve as aulas do professor."""
+    from cupcam.gestao import escopo as esc
+
+    assert "COORDENAÇÃO" not in montar_prompt_do_assistente("oi")
+    with esc.usando(esc.Escopo(1, "coordenacao")):
+        texto = montar_prompt_do_assistente("oi")
+    assert "COORDENAÇÃO" in texto
+    with esc.usando(esc.Escopo(2, "professor")):
+        texto = montar_prompt_do_assistente("oi")
+    assert "só as turmas e as aulas deste professor" in texto

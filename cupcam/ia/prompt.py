@@ -9,6 +9,8 @@ por isso o v1 manda a transcricao inteira em vez de fazer busca semantica.
 
 from datetime import date, datetime
 
+from cupcam.gestao import escopo as esc
+
 # ~120 mil caracteres deixa margem larga pro limite de contexto do modelo, mesmo
 # contando a pergunta e as instrucoes. Aula normal nao chega perto.
 LIMITE_CARACTERES_CONTEXTO = 120000
@@ -779,6 +781,32 @@ def _bloco_de_anexos(anexos):
     )
 
 
+def _bloco_do_papel():
+    """Quem esta' do outro lado (papeis, 03/10/2026).
+
+    As ferramentas ja' vem cortadas por papel (ferramentas/__init__.py); isto
+    so' evita o modelo OFERECER o que a conta nao pode -- "quer que eu veja a
+    frequencia da ultima aula?" pra uma coordenacao que nao tem essa ferramenta.
+    """
+    escopo = esc.escopo_atual()
+    if escopo is None or escopo.e_admin:
+        return ""
+    if escopo.e_coordenacao:
+        return (
+            "\nQuem está falando com você é a COORDENAÇÃO da escola, não um "
+            "professor. Você ajuda com turmas, alunos, grade de horários, agenda "
+            "e lembretes. Você NÃO tem acesso a aulas dadas, chamada, "
+            "engajamento, transcrição, conteúdo das aulas, planos nem material "
+            "dos professores — isso é do professor. Se pedirem, diga que essa "
+            "informação fica com o professor da turma; não invente.\n"
+        )
+    return (
+        "\nVocê enxerga só as turmas e as aulas deste professor. Se ele citar "
+        "uma turma que não aparece para você, diga que ela não está entre as "
+        "turmas dele e que a coordenação é quem atribui aulas.\n"
+    )
+
+
 def montar_prompt_do_assistente(
     pergunta, historico=None, aulas=None, hoje=None, anexos=None
 ):
@@ -795,6 +823,7 @@ def montar_prompt_do_assistente(
     """
     return (
         _INSTRUCOES_DO_ASSISTENTE
+        + _bloco_do_papel()
         + _bloco_de_hoje(hoje)
         + _bloco_de_aulas(aulas)
         + _bloco_de_anexos(anexos)

@@ -103,6 +103,7 @@ from cupcam.persistencia import banco, consultas
 from cupcam.persistencia.banco import ESTADO_TRANSCREVENDO
 from cupcam.web import camera_control, comando_lousa, comando_modo
 from cupcam.web.camera_control import CameraJaRodando
+from cupcam.gestao import escopo as escopo_da_conta
 from cupcam.gestao.escopo import Escopo
 from cupcam.web.permissoes import (
     exigir_aluno_visivel,
@@ -2882,6 +2883,8 @@ async def perguntar_ao_assistente(
         except ValueError:
             raise HTTPException(status_code=400, detail=f"sessao invalida: {bruto!r}")
 
+        # Papeis: a transcricao e' so' do dono da sessao (inclusive pro admin).
+        exigir_transcricao_visivel(escopo, sessao_id)
         aula = consultas.montar_transcricao_da_sessao(sessao_id)
         if aula is None:
             raise HTTPException(
@@ -2932,12 +2935,15 @@ async def perguntar_ao_assistente(
     arquivos_da_vez = arquivos or anexos_pendentes.recuperar(conversa_id)
 
     try:
-        resultado = chat_ia.responder_na_conversa(
-            pergunta=pergunta,
-            historico=ia_conversas.historico_para_prompt(conversa_id),
-            aulas=aulas,
-            arquivos=arquivos_da_vez,
-        )
+        # O escopo vale pras ferramentas que o modelo chamar dentro da resposta:
+        # quais ele recebe e o que cada uma enxerga (gestao/escopo.py).
+        with escopo_da_conta.usando(escopo):
+            resultado = chat_ia.responder_na_conversa(
+                pergunta=pergunta,
+                historico=ia_conversas.historico_para_prompt(conversa_id),
+                aulas=aulas,
+                arquivos=arquivos_da_vez,
+            )
     except chat_ia.ErroDeChat as erro:
         # A pergunta ja esta gravada de proposito: o professor nao perde o que
         # escreveu por causa de uma falha de rede.

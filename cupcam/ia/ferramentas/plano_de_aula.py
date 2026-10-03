@@ -6,6 +6,7 @@ de montar_lista_de_exercicios). Sobrescrever a agenda e' botao do professor
 no cartao, nunca acao do modelo.
 """
 
+from cupcam.gestao import escopo as esc
 from cupcam.ia.ferramentas._comum import _texto
 from cupcam.planejamento import contexto, planos
 from cupcam.planejamento.campos import CamposInvalidosError
@@ -33,13 +34,24 @@ def _preparar_planejamento(argumentos):
         return {"ok": False, "erro": "informe o tema: pergunte ao professor o que ele vai ensinar."}
     data = _texto(argumentos.get("data")) or None
     turmas, erros = [], []
+    escopo = esc.escopo_atual()
     for turma_id in turma_ids:
-        ctx = contexto.montar_contexto(turma_id, data=data)
+        # Papeis: turma onde o professor nao da' aula responde igual a
+        # inexistente (o contexto traz conteudo e falas das aulas dela).
+        if escopo is not None and not _turma_visivel(escopo, turma_id):
+            ctx = None
+        else:
+            ctx = contexto.montar_contexto(turma_id, data=data, escopo=escopo)
         if ctx is None:
             erros.append(f"turma {turma_id} não existe.")
         else:
             turmas.append(ctx)
     return {"ok": bool(turmas), "tema": tema, "turmas": turmas, "erros": erros}
+
+
+def _turma_visivel(escopo, turma_id):
+    """pode_ver_turma tolerante a id de tipo errado (vem do modelo)."""
+    return isinstance(turma_id, int) and esc.pode_ver_turma(escopo, turma_id)
 
 
 def _salvar_planos_de_aula(argumentos):
@@ -57,10 +69,15 @@ def _salvar_planos_de_aula(argumentos):
         if turma_id is None:
             erros.append(f"turma_id inválido: {bruto.get('turma_id')!r} (use o id de listar_turmas).")
             continue
+        escopo = esc.escopo_atual()
+        if escopo is not None and not _turma_visivel(escopo, turma_id):
+            erros.append(f"turma {turma_id} não existe.")
+            continue
         try:
             criados.append(planos.criar_plano(
                 turma_id, bruto.get("tema"), bruto.get("campos"),
                 aula_id=_id_valido(bruto.get("aula_id")), data=_texto(bruto.get("data")) or None,
+                professor_id=esc.dono_para_gravar(),
             ))
         except (planos.TurmaInexistenteError, CamposInvalidosError) as erro:
             erros.append(f"turma {turma_id}: {erro}")

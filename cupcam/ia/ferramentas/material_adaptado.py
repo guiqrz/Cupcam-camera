@@ -49,6 +49,7 @@ invencao.
 import logging
 import unicodedata
 
+from cupcam.gestao import escopo as esc
 from cupcam.gestao import fichas as gestao_fichas
 from cupcam.ia.ferramentas._comum import _texto
 from cupcam.ia.ferramentas.material import _buscar_conteudo_das_aulas
@@ -137,7 +138,10 @@ def _gerar_material_adaptado(argumentos):
         }
 
     aluno = _dados_do_aluno(ra)
-    if not aluno:
+    escopo = esc.escopo_atual()
+    # Papeis: aluno de turma onde o professor nao da' aula responde igual a
+    # aluno inexistente -- a ficha (laudo, necessidades) nao pode vazar.
+    if not aluno or (escopo is not None and not esc.pode_ver_aluno(escopo, ra)):
         return {"ok": False, "erro": f"não existe aluno com RA {ra}"}
 
     # O conteudo vem da ferramenta irma, com as travas dela intactas: aula sem

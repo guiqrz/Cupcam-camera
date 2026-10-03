@@ -28,6 +28,7 @@ Dai as duas regras que governam o retorno:
    pediu, e o aluno estudaria materia de duas semanas atras.
 """
 
+from cupcam.gestao import escopo as esc
 from cupcam.ia.continuidade import FONTE_SEM_MATERIAL, aulas_uteis
 from cupcam.ia.ferramentas._comum import _texto, resolver_turma_por_nome
 from cupcam.persistencia.banco import (
@@ -181,7 +182,9 @@ def _buscar_conteudo_das_aulas(argumentos):
                 ),
             }
 
-        registros = listar_sessoes_por_id_com_conteudo(sessao_ids, turma_id=turma_id)
+        registros = listar_sessoes_por_id_com_conteudo(
+            sessao_ids, turma_id=turma_id, professor_id=esc.professor_filtrado_atual()
+        )
 
         # Comparar os tamanhos e' o que revela id inexistente OU sessao de
         # outra turma: os dois somem da consulta do mesmo jeito. Recusa em vez
@@ -209,7 +212,9 @@ def _buscar_conteudo_das_aulas(argumentos):
         # deixando uma aula mais antiga entrar no lugar dela sem aviso). O
         # corte e' aqui, antes do filtro de aula util: e' o que impede a busca
         # de andar pra tras pra completar a conta.
-        registros = listar_sessoes_da_turma_com_conteudo(turma_id, limite=quantidade)
+        registros = listar_sessoes_da_turma_com_conteudo(
+            turma_id, limite=quantidade, professor_id=esc.professor_filtrado_atual()
+        )
 
     # Reusa o filtro da feature D de proposito. Duas regras de "aula util"
     # fariam a tela do 'onde parei' e este material discordarem sobre o que

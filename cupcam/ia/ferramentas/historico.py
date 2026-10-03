@@ -20,6 +20,7 @@ fulano faltou"). Por isso o retorno separa as duas naturezas de dado e diz ao
 modelo, no proprio payload, o que ele nao pode fazer com elas.
 """
 
+from cupcam.gestao import escopo as esc
 from cupcam.ia.ferramentas._comum import _texto, resolver_turma_por_nome
 from cupcam.persistencia import consultas
 from cupcam.persistencia.banco import get_connection
@@ -41,16 +42,32 @@ AVISO_COLETIVO = (
 
 
 def _sessoes_da_turma(turma_id, quantidade):
-    """As ultimas N sessoes ENCERRADAS da turma, da mais recente pra tras."""
+    """As ultimas N sessoes ENCERRADAS da turma, da mais recente pra tras.
+
+    Papeis (03/10/2026): pro professor, so' as sessoes de que ele e' dono.
+    """
+    professor_id = esc.professor_filtrado_atual()
     with get_connection() as conn:
-        linhas = conn.execute(
-            """SELECT id, iniciada_em, encerrada_em
-                 FROM sessoes
-                WHERE turma_id = ? AND encerrada_em IS NOT NULL
-             ORDER BY iniciada_em DESC
-                LIMIT ?""",
-            (turma_id, quantidade),
-        ).fetchall()
+        if professor_id is None:
+            linhas = conn.execute(
+                """SELECT id, iniciada_em, encerrada_em
+                     FROM sessoes
+                    WHERE turma_id = ? AND encerrada_em IS NOT NULL
+                 ORDER BY iniciada_em DESC
+                    LIMIT ?""",
+                (turma_id, quantidade),
+            ).fetchall()
+        else:
+            linhas = conn.execute(
+                f"""SELECT s.id, s.iniciada_em, s.encerrada_em
+                      FROM sessoes s
+                      LEFT JOIN aulas a ON a.id = s.aula_id
+                     WHERE s.turma_id = ? AND s.encerrada_em IS NOT NULL
+                       AND {esc.SQL_DONO_DA_SESSAO} = ?
+                  ORDER BY s.iniciada_em DESC
+                     LIMIT ?""",
+                (turma_id, professor_id, quantidade),
+            ).fetchall()
     return [dict(linha) for linha in linhas]
 
 

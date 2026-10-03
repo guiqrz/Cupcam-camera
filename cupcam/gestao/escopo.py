@@ -196,3 +196,15 @@ def pode_ver_do_criador(escopo, tabela, linha_id):
             (linha_id, *parametros),
         ).fetchone()
     return linha is not None
+
+
+def professor_filtrado_atual():
+    """professor_filtrado do escopo em curso; None sem escopo ou fora do professor."""
+    escopo = escopo_atual()
+    return escopo.professor_filtrado if escopo is not None else None
+
+
+def dono_para_gravar():
+    """Quem grava, pro professor_id do que se cria; None sem escopo (antes dos papeis)."""
+    escopo = escopo_atual()
+    return escopo.usuario_id if escopo is not None else None

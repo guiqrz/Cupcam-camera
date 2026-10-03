@@ -15,6 +15,7 @@ percebe na hora da prova. Por isso `assuntos_sem_questao` e' sempre devolvido
 professor, nunca completar com questao de outro assunto sem avisar.
 """
 
+from cupcam.gestao import escopo as esc
 from cupcam.ia.ferramentas._comum import _texto
 from cupcam.questoes import assuntos as vocabulario
 from cupcam.questoes import listas, repositorio
@@ -133,7 +134,9 @@ def _montar_lista_de_exercicios(argumentos):
         }
 
     try:
-        lista_id = listas.criar_lista(argumentos.get("titulo"), list(questao_ids))
+        lista_id = listas.criar_lista(
+            argumentos.get("titulo"), list(questao_ids), professor_id=esc.dono_para_gravar()
+        )
     except listas.IdsInvalidosError as erro:
         return {"ok": False, "erro": str(erro)}
 

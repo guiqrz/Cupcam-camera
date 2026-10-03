@@ -3083,7 +3083,7 @@ def _linha_de_conteudo(linha):
     return item
 
 
-def listar_sessoes_por_id_com_conteudo(sessao_ids, turma_id=None):
+def listar_sessoes_por_id_com_conteudo(sessao_ids, turma_id=None, professor_id=None):
     """As sessoes pedidas por ID, com o conteudo registrado quando existe.
 
     Irma de `listar_sessoes_da_turma_com_conteudo`: mesmos campos e mesma
@@ -3112,7 +3112,11 @@ def listar_sessoes_por_id_com_conteudo(sessao_ids, turma_id=None):
     # (o modelo os repassa do que a tela mandou).
     marcadores = ",".join("?" for _ in ids)
     condicao_de_turma = " AND s.turma_id = ?" if turma_id is not None else ""
-    parametros = [*ids, turma_id] if turma_id is not None else ids
+    parametros = [*ids, turma_id] if turma_id is not None else list(ids)
+    # Papeis (03/10/2026): sessao de outro dono some como se o id nao existisse.
+    if professor_id is not None:
+        condicao_de_turma += " AND COALESCE(s.professor_id, aulas.professor_id) = ?"
+        parametros.append(professor_id)
 
     with get_connection() as conn:
         linhas = conn.execute(
@@ -3133,7 +3137,7 @@ def listar_sessoes_por_id_com_conteudo(sessao_ids, turma_id=None):
     return [_linha_de_conteudo(linha) for linha in linhas]
 
 
-def listar_sessoes_da_turma_com_conteudo(turma_id, limite=20):
+def listar_sessoes_da_turma_com_conteudo(turma_id, limite=20, professor_id=None):
     """As N ultimas SESSOES (aulas que aconteceram) de uma turma, com o
     conteudo registrado quando existe.
 
@@ -3167,7 +3171,14 @@ def listar_sessoes_da_turma_com_conteudo(turma_id, limite=20):
     achou material). Os dois sao "sem conteudo aproveitavel" do ponto de
     vista de `continuidade.aulas_uteis`, mas so' o primeiro caso nao tem nada
     que o professor possa editar na tela do relatorio.
+
+    `professor_id` (papeis, 03/10/2026): so' as sessoes de que ele e' dono; o
+    LIMIT conta as aulas DELE, nao as da turma.
     """
+    filtro, parametros = "", (turma_id, limite)
+    if professor_id is not None:
+        filtro = "AND COALESCE(s.professor_id, aulas.professor_id) = ? "
+        parametros = (turma_id, professor_id, limite)
     with get_connection() as conn:
         linhas = conn.execute(
             "SELECT c.id, c.topicos_json, c.resumo, c.ate_onde, "
@@ -3179,9 +3190,10 @@ def listar_sessoes_da_turma_com_conteudo(turma_id, limite=20):
             "LEFT JOIN aulas ON aulas.id = s.aula_id "
             "LEFT JOIN materias ON materias.id = aulas.materia_id "
             "WHERE s.turma_id = ? "
-            "ORDER BY s.iniciada_em DESC, s.id DESC "
+            + filtro
+            + "ORDER BY s.iniciada_em DESC, s.id DESC "
             "LIMIT ?",
-            (turma_id, limite),
+            parametros,
         ).fetchall()
 
     return [_linha_de_conteudo(linha) for linha in linhas]

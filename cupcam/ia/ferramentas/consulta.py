@@ -6,7 +6,13 @@ Se alguma funcao daqui algum dia precisar escrever, ela muda de arquivo.
 """
 
 from cupcam.gestao.turmas import DIAS_SEMANA
-from cupcam.ia.ferramentas._comum import _sem_acento, _texto, resolver_turma_por_nome
+from cupcam.gestao import escopo as esc
+from cupcam.ia.ferramentas._comum import (
+    _sem_acento,
+    _texto,
+    resolver_turma_por_nome,
+    turmas_visiveis,
+)
 from cupcam.persistencia.banco import get_connection
 
 # Teto de resultados da busca por nome. Uma escola inteira no retorno encheria
@@ -22,9 +28,7 @@ def _listar_turmas(_argumentos):
     pra avisar de conflito de horario com a grade ja' existente.
     """
     with get_connection() as conn:
-        linhas = conn.execute(
-            "SELECT id, nome, sala_id FROM turmas ORDER BY nome"
-        ).fetchall()
+        linhas = turmas_visiveis(conn)
     return {
         "ok": True,
         "turmas": [
@@ -78,13 +82,16 @@ def _buscar_aluno(argumentos):
 
     alvo = _sem_acento(termo)
     with get_connection() as conn:
+        # Papeis: so' alunos das turmas que a conta enxerga.
+        ids_visiveis = {linha["id"] for linha in turmas_visiveis(conn)}
         linhas = conn.execute(
             """
-            SELECT alunos.ra, alunos.nome, turmas.nome AS turma
+            SELECT alunos.ra, alunos.nome, alunos.turma_id, turmas.nome AS turma
             FROM alunos JOIN turmas ON turmas.id = alunos.turma_id
             ORDER BY alunos.nome
             """
         ).fetchall()
+    linhas = [linha for linha in linhas if linha["turma_id"] in ids_visiveis]
 
     achados = [
         {"ra": linha["ra"], "nome": linha["nome"], "turma": linha["turma"]}
@@ -115,16 +122,23 @@ def _ver_grade(argumentos):
     if erro:
         return erro
 
+    # Papeis: o professor ve so' as aulas dele na grade da turma.
+    escopo = esc.escopo_atual()
+    filtro, parametros = "", (turma_id,)
+    if escopo is not None and escopo.e_professor:
+        filtro, parametros = " AND aulas.professor_id = ?", (turma_id, escopo.usuario_id)
     with get_connection() as conn:
         linhas = conn.execute(
             """
             SELECT aulas.dia_semana, aulas.hora_inicio, aulas.hora_fim,
                    materias.nome AS materia
             FROM aulas LEFT JOIN materias ON materias.id = aulas.materia_id
-            WHERE aulas.turma_id = ?
+            WHERE aulas.turma_id = ?"""
+            + filtro
+            + """
             ORDER BY aulas.dia_semana, aulas.hora_inicio
             """,
-            (turma_id,),
+            parametros,
         ).fetchall()
 
     return {
