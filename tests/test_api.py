@@ -23,6 +23,8 @@ from cupcam.exportacao.fonte import FonteIndisponivelError
 from cupcam.gestao import lembretes as gestao_lembretes
 from cupcam.web.api import LimitadorDeCorpo
 
+from conftest import headers_de_admin
+
 CHAVE_TESTE = "chave-de-teste"
 HEADERS = {"X-API-Key": CHAVE_TESTE}
 
@@ -31,7 +33,7 @@ HEADERS = {"X-API-Key": CHAVE_TESTE}
 def cliente(banco_temporario, monkeypatch):
     """TestClient com banco isolado e chave de API conhecida."""
     monkeypatch.setattr(api, "API_KEY", CHAVE_TESTE)
-    return TestClient(api.app)
+    return TestClient(api.app, headers=headers_de_admin())
 
 
 # --- Helpers de montagem (mesmo estilo de test_consultas.py) ------------------
@@ -3197,7 +3199,7 @@ def test_exportar_pdf_sem_fonte_devolve_erro_de_servidor(cliente, monkeypatch):
         api._FORMATOS_DE_EXPORTACAO, "pdf", (_levanta_sem_fonte, original[1], original[2])
     )
 
-    cliente_sem_relevantar = TestClient(api.app, raise_server_exceptions=False)
+    cliente_sem_relevantar = TestClient(api.app, raise_server_exceptions=False, headers=headers_de_admin())
     resposta = cliente_sem_relevantar.post(
         "/ia/exportar",
         json={"texto": MATERIAL_DE_EXEMPLO, "formato": "pdf"},

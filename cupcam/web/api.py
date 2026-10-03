@@ -102,6 +102,21 @@ from cupcam.persistencia import banco, consultas
 from cupcam.persistencia.banco import ESTADO_TRANSCREVENDO
 from cupcam.web import camera_control, comando_lousa, comando_modo
 from cupcam.web.camera_control import CameraJaRodando
+from cupcam.gestao.escopo import Escopo
+from cupcam.web.permissoes import (
+    exigir_aluno_visivel,
+    exigir_aula_editavel,
+    exigir_aula_visivel,
+    exigir_sessao_visivel,
+    exigir_transcricao_visivel,
+    exigir_turma_visivel,
+    lado_coordenacao,
+    lado_professor,
+    membro_da_equipe,
+    qualquer_papel,
+    so_admin,
+    usuario_da_requisicao,
+)
 
 # Limite de tamanho da foto enviada por upload — protege memoria/tempo de resposta
 # contra arquivos absurdamente grandes (a foto nunca toca o disco, so' fica em RAM).
@@ -778,22 +793,8 @@ def sair(x_sessao: str = Header(default="")):
 # pra decidir se desloga a pessoa ou se e' configuracao do servidor.
 # Quem pode o que vem de gestao/equipe.py -- o app so' esconde os botoes.
 
-_DETALHE_SESSAO_INVALIDA = "sessao invalida ou expirada."
-
-
-def usuario_da_requisicao(x_sessao: str = Header(default="")) -> dict:
-    """Dono da sessao do header X-Sessao, ou 401."""
-    usuario = gestao_usuarios.usuario_da_sessao(x_sessao)
-    if usuario is None:
-        raise HTTPException(status_code=401, detail=_DETALHE_SESSAO_INVALIDA)
-    return usuario
-
-
-def membro_da_equipe(usuario: dict = Depends(usuario_da_requisicao)) -> dict:
-    """Admin ou coordenacao, ou 403."""
-    if not gestao_equipe.pode_ver_equipe(usuario["papel"]):
-        raise HTTPException(status_code=403, detail="sem permissao.")
-    return usuario
+# usuario_da_requisicao e membro_da_equipe moram em cupcam/web/permissoes.py
+# desde os papeis (03/10/2026), junto das dependencias de papel e dono.
 
 
 class NomeDaConta(BaseModel):

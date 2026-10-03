@@ -19,6 +19,8 @@ import cupcam.web.api as api
 from cupcam.exportacao import lista_exercicios as export_lista
 from cupcam.questoes import listas, repositorio
 
+from conftest import headers_de_admin
+
 CHAVE_TESTE = "chave-de-teste"
 HEADERS = {"X-API-Key": CHAVE_TESTE}
 
@@ -238,7 +240,7 @@ def test_nenhum_texto_de_aluno_fora_do_cabecalho_nome(banco_temporario):
 @pytest.fixture
 def cliente(banco_temporario, monkeypatch):
     monkeypatch.setattr(api, "API_KEY", CHAVE_TESTE)
-    return TestClient(api.app)
+    return TestClient(api.app, headers=headers_de_admin())
 
 
 _TIPOS_ESPERADOS = {

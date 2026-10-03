@@ -11,6 +11,8 @@ import cupcam.web.api as api
 from cupcam.ia import chat
 from cupcam.planejamento import contexto, planos, roteiros
 
+from conftest import headers_de_admin
+
 CHAVE_TESTE = "chave-de-teste"
 HEADERS = {"X-API-Key": CHAVE_TESTE}
 _CAMPOS = {"objetivos": ["x"], "metodologia": [{"etapa": "Início", "minutos": 10, "descricao": "d"}]}
@@ -30,7 +32,7 @@ def cliente(banco_temporario, monkeypatch):
     # Zera as esperas da insistencia (4s/12s por modelo): gerar_roteiro resolve
     # `time.sleep` na chamada, entao trocar aqui vale pra rota inteira.
     monkeypatch.setattr("cupcam.ia.roteiro.time.sleep", lambda s: None)
-    return TestClient(api.app)
+    return TestClient(api.app, headers=headers_de_admin())
 
 
 @pytest.fixture

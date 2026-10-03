@@ -10,6 +10,8 @@ import cupcam.web.api as api
 from cupcam.ia import conversas
 from cupcam.planejamento import planos
 
+from conftest import headers_de_admin
+
 CHAVE_TESTE = "chave-de-teste"
 HEADERS = {"X-API-Key": CHAVE_TESTE}
 _CAMPOS = {"objetivos": ["Explicar"], "metodologia": [{"etapa": "A", "minutos": 10, "descricao": "d"}],
@@ -19,7 +21,7 @@ _CAMPOS = {"objetivos": ["Explicar"], "metodologia": [{"etapa": "A", "minutos": 
 @pytest.fixture
 def cliente(banco_temporario, monkeypatch):
     monkeypatch.setattr(api, "API_KEY", CHAVE_TESTE)
-    return TestClient(api.app)
+    return TestClient(api.app, headers=headers_de_admin())
 
 
 @pytest.fixture

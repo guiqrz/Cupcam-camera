@@ -129,3 +129,22 @@ def banco_temporario(monkeypatch, tmp_path):
     monkeypatch.setattr(banco, "DB_PATH", str(caminho))
     banco.inicializar_banco()
     return caminho
+
+
+def headers_de_admin():
+    """{"X-Sessao": ...} de uma conta admin nova no banco do teste.
+
+    Desde os papeis (03/10/2026) toda rota de dados exige a sessao de quem chama.
+    Os testes de rota escritos antes disso falam como o dono do app -- e o admin
+    ve tudo, entao o comportamento que eles provam nao muda. Pedir DEPOIS do
+    banco_temporario: a conta nasce no banco do teste.
+    """
+    import uuid
+
+    from cupcam.gestao import usuarios
+
+    # Email unico: um teste pode pedir dois clientes no mesmo banco.
+    email = f"admin-{uuid.uuid4().hex[:8]}@cupcam.test"
+    uid = usuarios.criar_usuario(email, "senha-dos-testes", "admin")
+    sessao = usuarios.trocar_token_por_sessao(usuarios.gerar_token_de_login(uid))["sessao"]
+    return {"X-Sessao": sessao}

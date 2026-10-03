@@ -15,6 +15,8 @@ import cupcam.web.api as api
 from cupcam.ia import conversas
 from cupcam.questoes import listas, repositorio
 
+from conftest import headers_de_admin
+
 CHAVE_TESTE = "chave-de-teste"
 HEADERS = {"X-API-Key": CHAVE_TESTE}
 
@@ -22,7 +24,7 @@ HEADERS = {"X-API-Key": CHAVE_TESTE}
 @pytest.fixture
 def cliente(banco_temporario, monkeypatch):
     monkeypatch.setattr(api, "API_KEY", CHAVE_TESTE)
-    return TestClient(api.app)
+    return TestClient(api.app, headers=headers_de_admin())
 
 
 def _questao(numero, ano=2019, vestibular="enem"):
