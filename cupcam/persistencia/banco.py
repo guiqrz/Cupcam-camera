@@ -3011,7 +3011,7 @@ def editar_conteudo(sessao_id, topicos, resumo, ate_onde):
         return cursor.rowcount > 0
 
 
-def listar_conteudos_da_turma(turma_id, limite=20):
+def listar_conteudos_da_turma(turma_id, limite=20, professor_id=None):
     """Conteudos registrados de uma turma, do mais recente pro mais antigo.
 
     E' a consulta que as features D ("onde parei nesta turma?") e I (diario de
@@ -3024,7 +3024,14 @@ def listar_conteudos_da_turma(turma_id, limite=20):
     Traz tambem a `materia` (nome da materia), que vem de sessoes.aula_id ->
     aulas.materia_id -> materias.nome; a chave e' None se a sessao nao tem
     aula associada (camera ligada fora da grade).
+
+    `professor_id` (papeis, 03/10/2026): so' as sessoes de que ele e' dono
+    (quem ligou a camera; sem isso, o dono da aula).
     """
+    filtro, parametros = "", (turma_id, limite)
+    if professor_id is not None:
+        filtro = "AND COALESCE(s.professor_id, aulas.professor_id) = ? "
+        parametros = (turma_id, professor_id, limite)
     with get_connection() as conn:
         linhas = conn.execute(
             "SELECT c.id, c.sessao_id, c.topicos_json, c.resumo, c.ate_onde, "
@@ -3036,9 +3043,10 @@ def listar_conteudos_da_turma(turma_id, limite=20):
             "LEFT JOIN aulas ON aulas.id = s.aula_id "
             "LEFT JOIN materias ON materias.id = aulas.materia_id "
             "WHERE s.turma_id = ? "
-            "ORDER BY s.iniciada_em DESC, c.id DESC "
+            + filtro
+            + "ORDER BY s.iniciada_em DESC, c.id DESC "
             "LIMIT ?",
-            (turma_id, limite),
+            parametros,
         ).fetchall()
 
     resultado = []
@@ -3175,7 +3183,7 @@ def listar_sessoes_da_turma_com_conteudo(turma_id, limite=20):
     return [_linha_de_conteudo(linha) for linha in linhas]
 
 
-def listar_sessoes_da_turma_no_periodo(turma_id, inicio, fim):
+def listar_sessoes_da_turma_no_periodo(turma_id, inicio, fim, professor_id=None):
     """As sessoes de uma turma entre duas datas, com o conteudo quando existe.
 
     Irma de `listar_sessoes_da_turma_com_conteudo`, e pela MESMA razao dela:
@@ -3196,7 +3204,13 @@ def listar_sessoes_da_turma_no_periodo(turma_id, inicio, fim):
     Ordem CRESCENTE, ao contrario da irma: o rascunho do conselho conta o
     bimestre do comeco pro fim, e inverter aqui pouparia cada consumidor de
     lembrar.
+
+    `professor_id` (papeis, 03/10/2026): so' as sessoes de que ele e' dono.
     """
+    filtro, parametros = "", (turma_id, inicio, fim)
+    if professor_id is not None:
+        filtro = "  AND COALESCE(s.professor_id, aulas.professor_id) = ? "
+        parametros = (turma_id, inicio, fim, professor_id)
     with get_connection() as conn:
         linhas = conn.execute(
             "SELECT c.id, c.topicos_json, c.resumo, c.ate_onde, "
@@ -3211,8 +3225,9 @@ def listar_sessoes_da_turma_no_periodo(turma_id, inicio, fim):
             "WHERE s.turma_id = ? "
             "  AND s.iniciada_em >= ? "
             "  AND s.iniciada_em < date(?, '+1 day') "
-            "ORDER BY s.iniciada_em ASC, s.id ASC",
-            (turma_id, inicio, fim),
+            + filtro
+            + "ORDER BY s.iniciada_em ASC, s.id ASC",
+            parametros,
         ).fetchall()
 
     registros = []

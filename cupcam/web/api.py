@@ -1264,14 +1264,20 @@ def _uma_conexao_por_requisicao(rota):
 
 @app.get("/turmas")
 @_uma_conexao_por_requisicao
-def turmas():
-    """Todas as turmas — alimenta o dropdown 'Escolha uma turma' das telas."""
-    return consultas.listar_turmas()
+def turmas(todas: bool = False, escopo: Escopo = Depends(qualquer_papel)):
+    """Turmas do dropdown 'Escolha uma turma' das telas.
+
+    Professor: so' as turmas onde da' aula (papeis, 03/10/2026). `?todas=1`
+    devolve todas mesmo pra ele -- o formulario de criar aula na agenda precisa
+    de qualquer turma, e nome de turma e' dado compartilhado da escola.
+    """
+    professor_id = None if todas else escopo.professor_filtrado
+    return consultas.listar_turmas(professor_id=professor_id)
 
 
 @app.get("/visao-geral")
 @_uma_conexao_por_requisicao
-def visao_geral(semana: str | None = None):
+def visao_geral(semana: str | None = None, escopo: Escopo = Depends(lado_professor)):
     """Tela 'Minhas Aulas', estado 'Todas as turmas' — numeros + semana + lembretes.
 
     `semana` ("AAAA-MM-DD", default hoje) so' escolhe de qual ENCONTRO vem plano
@@ -1296,14 +1302,16 @@ def visao_geral(semana: str | None = None):
     # banco, e montar_visao_geral le' tabelas que a migracao pode acabar de criar.
     with banco.get_connection() as conn:
         lembretes = gestao_lembretes.listar(conn=conn)
-        dados = consultas.montar_visao_geral(conn=conn, semana=semana)
+        dados = consultas.montar_visao_geral(
+            conn=conn, semana=semana, professor_id=escopo.professor_filtrado
+        )
     dados["lembretes"] = lembretes
     return dados
 
 
 @app.get("/visao-geral/numeros")
 @_uma_conexao_por_requisicao
-def visao_geral_numeros():
+def visao_geral_numeros(escopo: Escopo = Depends(lado_professor)):
     """Os numeros do topo da tela 'Minhas Aulas', SEM a grade da semana.
 
     POR QUE HA' DUAS ROTAS (medido em 05/09/2026 contra o Turso real):
@@ -1324,14 +1332,16 @@ def visao_geral_numeros():
     # que a migracao pode acabar de criar.
     with banco.get_connection() as conn:
         lembretes = gestao_lembretes.listar(conn=conn)
-        dados = consultas.montar_numeros_gerais(conn=conn)
+        dados = consultas.montar_numeros_gerais(
+            conn=conn, professor_id=escopo.professor_filtrado
+        )
     dados["lembretes"] = lembretes
     return dados
 
 
 @app.get("/visao-geral/semana")
 @_uma_conexao_por_requisicao
-def visao_geral_semana(semana: str | None = None):
+def visao_geral_semana(semana: str | None = None, escopo: Escopo = Depends(lado_professor)):
     """A grade consolidada de TODAS as turmas — o par de /visao-geral/numeros.
 
     E' o unico pedaco da tela "Minhas Aulas" que muda quando o professor clica
@@ -1354,12 +1364,14 @@ def visao_geral_semana(semana: str | None = None):
     # deste codigo (a marca em `schema_versao`), e nao as 56 viagens de antes.
     banco.inicializar_banco()
     with banco.get_connection() as conn:
-        return consultas.montar_semana_do_professor(conn=conn, semana=semana)
+        return consultas.montar_semana_do_professor(
+            conn=conn, semana=semana, professor_id=escopo.professor_filtrado
+        )
 
 
 @app.get("/visao-geral/mes")
 @_uma_conexao_por_requisicao
-def visao_geral_mes(mes: str | None = None, turma_id: int | None = None):
+def visao_geral_mes(mes: str | None = None, turma_id: int | None = None, escopo: Escopo = Depends(lado_professor)):
     """As semanas do mes inteiro numa requisicao, pra seta nao ir a' rede.
 
     Mesma grade de /visao-geral/semana, so' que o mes todo — a tela guarda o
@@ -1379,13 +1391,13 @@ def visao_geral_mes(mes: str | None = None, turma_id: int | None = None):
     banco.inicializar_banco()
     with banco.get_connection() as conn:
         return consultas.montar_mes_do_professor(
-            turma_id, conn=conn, referencia=mes
+            turma_id, conn=conn, referencia=mes, professor_id=escopo.professor_filtrado
         )
 
 
 @app.get("/turmas/{turma_id}/semana")
 @_uma_conexao_por_requisicao
-def semana_da_turma(turma_id: int, semana: str | None = None):
+def semana_da_turma(turma_id: int, semana: str | None = None, escopo: Escopo = Depends(lado_professor)):
     """Grade da semana de UMA turma, pro mesmo bloco 'Sua semana' no estado turma.
 
     Turma sem grade devolve os 7 dias com listas vazias (nao e' 404): a turma
@@ -1400,15 +1412,21 @@ def semana_da_turma(turma_id: int, semana: str | None = None):
     banco.inicializar_banco() antes de ler pelo mesmo motivo de /visao-geral: a
     grade agora traz plano e anexo, que nao existem em banco antigo.
     """
+    exigir_turma_visivel(escopo, turma_id)
     banco.inicializar_banco()
-    return consultas.montar_semana_do_professor(turma_id, semana=semana)
+    return consultas.montar_semana_do_professor(
+        turma_id, semana=semana, professor_id=escopo.professor_filtrado
+    )
 
 
 @app.get("/turmas/{turma_id}/aulas")
 @_uma_conexao_por_requisicao
-def aulas_da_turma(turma_id: int):
+def aulas_da_turma(turma_id: int, escopo: Escopo = Depends(lado_professor)):
     """Tela 'Minhas Aulas': cards das sessoes da turma com engajamento e status."""
-    resultado = consultas.montar_aulas_da_turma(turma_id)
+    exigir_turma_visivel(escopo, turma_id)
+    resultado = consultas.montar_aulas_da_turma(
+        turma_id, professor_id=escopo.professor_filtrado
+    )
     if resultado is None:
         raise HTTPException(status_code=404, detail=f"turma {turma_id} nao encontrada")
     return resultado
@@ -1416,8 +1434,9 @@ def aulas_da_turma(turma_id: int):
 
 @app.get("/sessoes/{sessao_id}/relatorio")
 @_uma_conexao_por_requisicao
-def relatorio_da_sessao(sessao_id: int):
+def relatorio_da_sessao(sessao_id: int, escopo: Escopo = Depends(lado_professor)):
     """Tela 'Relatorios': visao geral completa de uma aula (rota gorda)."""
+    exigir_sessao_visivel(escopo, sessao_id)
     resultado = consultas.montar_relatorio_da_sessao(sessao_id)
     if resultado is None:
         raise HTTPException(status_code=404, detail=f"sessao {sessao_id} nao encontrada")
@@ -1426,7 +1445,7 @@ def relatorio_da_sessao(sessao_id: int):
 
 @app.get("/sessoes/{sessao_id}/chamada")
 @_uma_conexao_por_requisicao
-def chamada_da_sessao(sessao_id: int):
+def chamada_da_sessao(sessao_id: int, escopo: Escopo = Depends(lado_professor)):
     """Tela 'Fazer Chamada': resumo, comparativo e alunos (com frequencia).
 
     Carimba a abertura da chamada (feature F6) — e' este GET que a tela faz ao
@@ -1438,6 +1457,7 @@ def chamada_da_sessao(sessao_id: int):
     fazer. Se a coluna nao existir num banco antigo, a chamada continua
     funcionando.
     """
+    exigir_sessao_visivel(escopo, sessao_id)
     resultado = consultas.montar_chamada_da_sessao(sessao_id)
     if resultado is None:
         raise HTTPException(status_code=404, detail=f"sessao {sessao_id} nao encontrada")
@@ -1448,7 +1468,7 @@ def chamada_da_sessao(sessao_id: int):
 
 @app.get("/sessoes/{sessao_id}/chamada/tempo")
 @_uma_conexao_por_requisicao
-def tempo_da_chamada(sessao_id: int):
+def tempo_da_chamada(sessao_id: int, escopo: Escopo = Depends(lado_professor)):
     """Feature F6: quanto tempo a chamada desta sessao levou.
 
     Devolve `{"medido": false}` quando nao da' pra medir — chamada nunca aberta
@@ -1460,6 +1480,7 @@ def tempo_da_chamada(sessao_id: int):
     professores voltaram pro papel. Esta rota existe pra sabermos de que lado
     dessa linha estamos.
     """
+    exigir_sessao_visivel(escopo, sessao_id)
     # Checagem de existencia com UMA consulta. Antes montava a chamada inteira
     # (10 idas ao Turso, medido em 28/09/2026) so' pra jogar o resultado fora.
     if banco.ler_inicio_da_sessao(sessao_id) is None:
@@ -1472,9 +1493,12 @@ def tempo_da_chamada(sessao_id: int):
 
 @app.get("/turmas/{turma_id}/estatisticas")
 @_uma_conexao_por_requisicao
-def estatisticas_da_turma(turma_id: int):
+def estatisticas_da_turma(turma_id: int, escopo: Escopo = Depends(lado_professor)):
     """Tela 'I.A.' (painel 'Fontes de dados'): contagens agregadas da turma."""
-    resultado = consultas.montar_estatisticas_da_turma(turma_id)
+    exigir_turma_visivel(escopo, turma_id)
+    resultado = consultas.montar_estatisticas_da_turma(
+        turma_id, professor_id=escopo.professor_filtrado
+    )
     if resultado is None:
         raise HTTPException(status_code=404, detail=f"turma {turma_id} nao encontrada")
     return resultado
@@ -1482,7 +1506,7 @@ def estatisticas_da_turma(turma_id: int):
 
 @app.get("/sessoes/{sessao_id}/tempo")
 @_uma_conexao_por_requisicao
-def tempo_da_aula(sessao_id: int):
+def tempo_da_aula(sessao_id: int, escopo: Escopo = Depends(lado_professor)):
     """Feature F1: em que o tempo desta aula foi gasto.
 
     Devolve conteudo / ordem / burocracia em minutos e em percentual. Coletivo
@@ -1493,6 +1517,7 @@ def tempo_da_aula(sessao_id: int):
     (camera desligada, sala vazia). A tela precisa tratar esse caso: mostrar
     "100% conteudo" ali seria elogiar uma aula que o sistema nao viu.
     """
+    exigir_sessao_visivel(escopo, sessao_id)
     resultado = tempo_aula.repartir_tempo_da_sessao(sessao_id)
     if resultado is None:
         raise HTTPException(status_code=404, detail=f"sessao {sessao_id} nao encontrada")
@@ -1501,7 +1526,7 @@ def tempo_da_aula(sessao_id: int):
 
 @app.get("/turmas/{turma_id}/tempo")
 @_uma_conexao_por_requisicao
-def tempo_da_turma(turma_id: int, limite: int = 10):
+def tempo_da_turma(turma_id: int, limite: int = 10, escopo: Escopo = Depends(lado_professor)):
     """Feature F1: a tendencia das ultimas aulas da turma.
 
     O valor da F1 esta na SERIE, nao numa aula isolada: "voce recuperou 11
@@ -1509,14 +1534,17 @@ def tempo_da_turma(turma_id: int, limite: int = 10):
 
     `media: null` quando nenhuma das aulas teve leitura util.
     """
+    exigir_turma_visivel(escopo, turma_id)
     if banco.buscar_turma_por_id(turma_id) is None:
         raise HTTPException(status_code=404, detail=f"turma {turma_id} nao encontrada")
-    return tempo_aula.repartir_tempo_da_turma(turma_id, limite=limite)
+    return tempo_aula.repartir_tempo_da_turma(
+        turma_id, limite=limite, professor_id=escopo.professor_filtrado
+    )
 
 
 @app.get("/turmas/{turma_id}/continuidade")
 @_uma_conexao_por_requisicao
-def continuidade_da_turma(turma_id: int):
+def continuidade_da_turma(turma_id: int, escopo: Escopo = Depends(lado_professor)):
     """Tela "Onde parei nesta turma?" (feature D): historico + paragrafo da IA.
 
     A costura acontece AQUI, e nao no montador, porque consultas.py e'
@@ -1529,7 +1557,10 @@ def continuidade_da_turma(turma_id: int):
     (ou porque a turma nao tem historico suficiente, que e' caso ESPERADO)
     esconderia do professor exatamente o que ele foi ver.
     """
-    resultado = consultas.montar_continuidade_da_turma(turma_id)
+    exigir_turma_visivel(escopo, turma_id)
+    resultado = consultas.montar_continuidade_da_turma(
+        turma_id, professor_id=escopo.professor_filtrado
+    )
     if resultado is None:
         raise HTTPException(status_code=404, detail=f"turma {turma_id} nao encontrada")
 
@@ -1574,12 +1605,13 @@ def continuidade_da_turma(turma_id: int):
 
 
 @app.post("/sessoes/{sessao_id}/chamada/{ra}/confirmar")
-def confirmar_presenca(sessao_id: int, ra: str, corpo: ConfirmacaoPresenca):
+def confirmar_presenca(sessao_id: int, ra: str, corpo: ConfirmacaoPresenca, escopo: Escopo = Depends(lado_professor)):
     """Professor confirma/corrige a presenca de um aluno pelo site (unica escrita).
 
     Grava confirmado_professor=1 e presente conforme o corpo. sessao/aluno
     inexistentes viram 404 (a FK do banco estoura IntegrityError no INSERT).
     """
+    exigir_sessao_visivel(escopo, sessao_id)
     try:
         banco.confirmar_presenca_professor(sessao_id, ra, corpo.presente)
     except sqlite3.IntegrityError:
@@ -2484,7 +2516,7 @@ def capturar_lousa():
 
 @app.get("/sessoes/{sessao_id}/lousas")
 @_uma_conexao_por_requisicao
-def lousas_da_sessao(sessao_id: int, tarefas: BackgroundTasks):
+def lousas_da_sessao(sessao_id: int, tarefas: BackgroundTasks, escopo: Escopo = Depends(lado_professor)):
     """Lousas da aula, com o texto ja lido de cada quadro.
 
     Responde IMEDIATAMENTE com o estado atual e agenda a leitura do que estiver
@@ -2503,6 +2535,7 @@ def lousas_da_sessao(sessao_id: int, tarefas: BackgroundTasks):
     Nunca 404: aula sem lousa nenhuma devolve lista vazia, que e' a resposta
     correta pra "quais quadros foram guardados nesta aula?".
     """
+    exigir_sessao_visivel(escopo, sessao_id)
     lousas = banco.listar_lousas_da_sessao(sessao_id)
     if any(l["estado"] == banco.ESTADO_LOUSA_LENDO for l in lousas):
         tarefas.add_task(lousa_ia.ler_lousas_pendentes, sessao_id)
@@ -2510,13 +2543,14 @@ def lousas_da_sessao(sessao_id: int, tarefas: BackgroundTasks):
 
 
 @app.get("/sessoes/{sessao_id}/lousas/{lousa_id}/imagem")
-def imagem_da_lousa(sessao_id: int, lousa_id: int):
+def imagem_da_lousa(sessao_id: int, lousa_id: int, escopo: Escopo = Depends(lado_professor)):
     """Devolve o JPEG do quadro. 404 se a lousa nao existe ou nao e' dessa aula.
 
     A conferencia de `sessao_id` nao e' redundante: sem ela, a rota viraria um
     jeito de varrer TODAS as imagens do banco por id sequencial, sem passar
     pela aula. Com a checagem, so' quem sabe a aula chega na imagem dela.
     """
+    exigir_sessao_visivel(escopo, sessao_id)
     lousa = banco.buscar_lousa(lousa_id)
     if lousa is None or lousa["sessao_id"] != sessao_id:
         raise HTTPException(
@@ -2531,13 +2565,14 @@ def imagem_da_lousa(sessao_id: int, lousa_id: int):
 
 @app.get("/sessoes/{sessao_id}/transcricao")
 @_uma_conexao_por_requisicao
-def transcricao_da_sessao(sessao_id: int):
+def transcricao_da_sessao(sessao_id: int, escopo: Escopo = Depends(lado_professor)):
     """Transcricao da aula. 404 quando a aula nao teve audio gravado.
 
     E' do PROFESSOR: nenhuma tela de coordenacao consome esta rota. Transcricao
     de fala e' exatamente o dado que uma direcao usaria pra avaliar desempenho
     docente, o que o CLAUDE.md proibe.
     """
+    exigir_transcricao_visivel(escopo, sessao_id)
     resultado = consultas.montar_transcricao_da_sessao(sessao_id)
     if resultado is None:
         raise HTTPException(
@@ -2547,12 +2582,13 @@ def transcricao_da_sessao(sessao_id: int):
 
 
 @app.post("/sessoes/{sessao_id}/chat")
-def conversar_sobre_a_sessao(sessao_id: int, corpo: PerguntaDoChat):
+def conversar_sobre_a_sessao(sessao_id: int, corpo: PerguntaDoChat, escopo: Escopo = Depends(lado_professor)):
     """Responde a pergunta do professor sobre aquela aula.
 
     503 sem chave de API: nao e' bug do servidor, e' capacidade nao configurada —
     e o resto do app funciona sem ela.
     """
+    exigir_transcricao_visivel(escopo, sessao_id)
     aula = consultas.montar_transcricao_da_sessao(sessao_id)
     if aula is None:
         raise HTTPException(
@@ -2577,7 +2613,7 @@ def conversar_sobre_a_sessao(sessao_id: int, corpo: PerguntaDoChat):
 
 
 @app.post("/sessoes/{sessao_id}/transcricao/reprocessar")
-def reprocessar_transcricao(sessao_id: int):
+def reprocessar_transcricao(sessao_id: int, escopo: Escopo = Depends(lado_professor)):
     """Tenta transcrever de novo o audio de uma aula.
 
     Existe porque uma falha transitoria (modelo nao baixado, disco cheio) nao
@@ -2591,6 +2627,7 @@ def reprocessar_transcricao(sessao_id: int):
     # O ULTIMO trecho: uma aula pode ter varios periodos de gravacao (o professor
     # desligou e religou o microfone), e `buscar_transcricao_da_sessao` mostra a
     # transcricao mais recente — reprocessar precisa bater com o que a tela exibe.
+    exigir_transcricao_visivel(escopo, sessao_id)
     caminhos = listar_wavs_da_sessao(sessao_id, AUDIO_DIR)
     if not caminhos:
         raise HTTPException(
@@ -2615,7 +2652,7 @@ def reprocessar_transcricao(sessao_id: int):
 
 
 @app.get("/sessoes/{sessao_id}/audio")
-def audio_da_sessao(sessao_id: int):
+def audio_da_sessao(sessao_id: int, escopo: Escopo = Depends(lado_professor)):
     """Serve o WAV da aula, quando ele ainda existe.
 
     Existe pro professor escutar e conferir contra o texto. O audio so' fica no
@@ -2625,6 +2662,7 @@ def audio_da_sessao(sessao_id: int):
     O caminho e' montado de sessao_id, ja validado como int pelo FastAPI: nao ha
     string do cliente entrando aqui, entao nao ha como pedir outro arquivo.
     """
+    exigir_transcricao_visivel(escopo, sessao_id)
     caminhos = listar_wavs_da_sessao(sessao_id, AUDIO_DIR)
     if not caminhos:
         raise HTTPException(status_code=404, detail=f"sessao {sessao_id} nao tem audio")
@@ -2634,7 +2672,7 @@ def audio_da_sessao(sessao_id: int):
 
 
 @app.delete("/sessoes/{sessao_id}/audio")
-def excluir_audio_da_sessao(sessao_id: int):
+def excluir_audio_da_sessao(sessao_id: int, escopo: Escopo = Depends(lado_professor)):
     """Apaga o audio da aula a pedido do professor. Devolve quantos arquivos sairam.
 
     Existe porque a retencao temporaria (RETENCAO_AUDIO_DIAS) segura o WAV por
@@ -2649,6 +2687,7 @@ def excluir_audio_da_sessao(sessao_id: int):
     NAO toca na transcricao: o texto e' o registro da aula dele, o audio e' so'
     insumo de conferencia. Quem quiser o texto fora usa a expiracao dos 60 dias.
     """
+    exigir_transcricao_visivel(escopo, sessao_id)
     if not listar_wavs_da_sessao(sessao_id, AUDIO_DIR):
         raise HTTPException(status_code=404, detail=f"sessao {sessao_id} nao tem audio")
 
@@ -2896,13 +2935,14 @@ class ConteudoEditado(BaseModel):
 
 @app.get("/sessoes/{sessao_id}/conteudo")
 @_uma_conexao_por_requisicao
-def conteudo_da_aula(sessao_id: int):
+def conteudo_da_aula(sessao_id: int, escopo: Escopo = Depends(lado_professor)):
     """O que foi ensinado nesta aula: topicos, resumo e ate onde a aula foi.
 
     404 quando ainda nao ha registro — inclui a sessao que nao existe e a aula
     cujo pos-sessao ainda nao rodou. A tela trata os dois igual: nao ha o que
     mostrar.
     """
+    exigir_sessao_visivel(escopo, sessao_id)
     registro = banco.buscar_conteudo_da_sessao(sessao_id)
     if registro is None:
         raise HTTPException(
@@ -2913,7 +2953,7 @@ def conteudo_da_aula(sessao_id: int):
 
 @app.get("/sessoes/{sessao_id}/diario")
 @_uma_conexao_por_requisicao
-def diario_da_aula(sessao_id: int):
+def diario_da_aula(sessao_id: int, escopo: Escopo = Depends(lado_professor)):
     """Diario de classe da aula: conteudo + presenca, pronto pra copiar.
 
     404 so' quando a sessao nao existe. Aula SEM conteudo registrado devolve 200
@@ -2923,6 +2963,7 @@ def diario_da_aula(sessao_id: int):
     Nao chama a IA: o conteudo ja foi gerado no encerramento da aula, e este
     texto e' formatacao pura do que esta no banco.
     """
+    exigir_sessao_visivel(escopo, sessao_id)
     resultado = consultas.montar_diario_da_sessao(sessao_id)
     if resultado is None:
         raise HTTPException(status_code=404, detail=f"sessao {sessao_id} nao encontrada")
@@ -2931,7 +2972,7 @@ def diario_da_aula(sessao_id: int):
 
 @app.get("/semana")
 @_uma_conexao_por_requisicao
-def preparacao_da_semana(turma_id: int | None = None, data: str | None = None):
+def preparacao_da_semana(turma_id: int | None = None, data: str | None = None, escopo: Escopo = Depends(lado_professor)):
     """Feature F12: o que me espera nesta semana.
 
     Junta grade, plano, anexos, lembretes e os eventos da agenda numa tela so'.
@@ -2949,7 +2990,9 @@ def preparacao_da_semana(turma_id: int | None = None, data: str | None = None):
             raise HTTPException(
                 status_code=422, detail="data precisa estar no formato AAAA-MM-DD"
             ) from None
-    return gestao_semana.montar_semana(turma_id=turma_id, referencia=referencia)
+    return gestao_semana.montar_semana(
+        turma_id=turma_id, referencia=referencia, escopo=escopo
+    )
 
 
 # --- Agenda: eventos com DATA ------------------------------------------------
@@ -3158,7 +3201,7 @@ def formatos_do_resumo():
 
 
 @app.post("/sessoes/{sessao_id}/resumo-aluno")
-def resumo_da_aula_pro_aluno(sessao_id: int, corpo: FormatoDoResumo):
+def resumo_da_aula_pro_aluno(sessao_id: int, corpo: FormatoDoResumo, escopo: Escopo = Depends(lado_professor)):
     """Feature F7: resumo da aula escrito pro aluno estudar.
 
     POST e nao GET porque GASTA chamada de IA — um GET seria cacheado e
@@ -3171,6 +3214,7 @@ def resumo_da_aula_pro_aluno(sessao_id: int, corpo: FormatoDoResumo):
     502 quando a aula nao tem conteudo registrado: sem material, qualquer
     resumo seria invencao, e o aluno estudaria por ele.
     """
+    exigir_sessao_visivel(escopo, sessao_id)
     if consultas.montar_chamada_da_sessao(sessao_id) is None:
         raise HTTPException(status_code=404, detail=f"sessao {sessao_id} nao encontrada")
     try:
@@ -3180,7 +3224,7 @@ def resumo_da_aula_pro_aluno(sessao_id: int, corpo: FormatoDoResumo):
 
 
 @app.post("/turmas/{turma_id}/conselho")
-def rascunho_do_conselho(turma_id: int, corpo: PeriodoDoRelatorio):
+def rascunho_do_conselho(turma_id: int, corpo: PeriodoDoRelatorio, escopo: Escopo = Depends(lado_professor)):
     """Feature F2: rascunho do relatorio de conselho de classe.
 
     POST e nao GET porque a rota GASTA uma chamada de IA. Um GET seria
@@ -3194,23 +3238,29 @@ def rascunho_do_conselho(turma_id: int, corpo: PeriodoDoRelatorio):
     Vem junto o resumo do material (quantas aulas houve, quantas tinham
     conteudo) pra tela poder dizer sobre QUANTO material o texto foi escrito.
     """
+    exigir_turma_visivel(escopo, turma_id)
     if banco.buscar_turma_por_id(turma_id) is None:
         raise HTTPException(status_code=404, detail=f"turma {turma_id} nao encontrada")
     try:
         return relatorios_periodo.gerar_rascunho_do_conselho(
-            turma_id, corpo.inicio, corpo.fim, periodo=corpo.periodo
+            turma_id,
+            corpo.inicio,
+            corpo.fim,
+            periodo=corpo.periodo,
+            professor_id=escopo.professor_filtrado,
         )
     except relatorios_periodo.ErroDeRelatorio as erro:
         raise HTTPException(status_code=502, detail=str(erro)) from erro
 
 
 @app.put("/sessoes/{sessao_id}/conteudo")
-def editar_conteudo_da_aula(sessao_id: int, corpo: ConteudoEditado):
+def editar_conteudo_da_aula(sessao_id: int, corpo: ConteudoEditado, escopo: Escopo = Depends(lado_professor)):
     """Grava a correcao do professor.
 
     Carimba `editado_em`, que impede a geracao automatica de sobrescrever esta
     versao depois (ver banco.registrar_conteudo).
     """
+    exigir_sessao_visivel(escopo, sessao_id)
     editou = banco.editar_conteudo(
         sessao_id,
         topicos=corpo.topicos,
@@ -3225,7 +3275,7 @@ def editar_conteudo_da_aula(sessao_id: int, corpo: ConteudoEditado):
 
 
 @app.post("/sessoes/{sessao_id}/conteudo/gerar")
-def gerar_conteudo_da_aula(sessao_id: int):
+def gerar_conteudo_da_aula(sessao_id: int, escopo: Escopo = Depends(lado_professor)):
     """Gera (de novo) o resumo da aula quando o automatico nao saiu.
 
     POR QUE EXISTE (29/09/2026): o resumo nasce sozinho no fim da transcricao,
@@ -3240,6 +3290,7 @@ def gerar_conteudo_da_aula(sessao_id: int):
       nao tem transcricao nem quadro pra resumir
     - 503 a IA segue indisponivel: tente de novo em instantes
     """
+    exigir_sessao_visivel(escopo, sessao_id)
     if banco.ler_inicio_da_sessao(sessao_id) is None:
         raise HTTPException(status_code=404, detail=f"sessao {sessao_id} nao encontrada")
 
