@@ -82,6 +82,7 @@ from cupcam.gestao import lembretes as gestao_lembretes
 from cupcam.gestao import materias as gestao_materias
 from cupcam.gestao import planos as gestao_planos
 from cupcam.gestao import turmas as gestao_turmas
+from cupcam.gestao import convites as gestao_convites
 from cupcam.gestao import usuarios as gestao_usuarios
 from cupcam.gestao.alunos import (
     HistoricoExistente,
@@ -425,9 +426,10 @@ def _origens_permitidas():
 def _configurar_cors(aplicacao, origens):
     """Liga o CORS com a configuracao do projeto numa aplicacao FastAPI.
 
-    `X-Sessao` na lista de headers: o POST /auth/criar-usuario sai do
-    navegador com a sessao do admin nesse header. Header customizado fora da
-    lista faz o PREFLIGHT falhar, e o navegador nem chega a mandar a
+    `X-Sessao` fica na lista por compatibilidade: nenhuma rota de /auth a usa
+    desde que /auth/criar-usuario saiu (subprojeto A), mas tirar exigiria
+    mexer no teste de preflight sem ganho de seguranca. Header customizado
+    fora da lista faz o PREFLIGHT falhar, e o navegador nem chega a mandar a
     requisicao.
     """
     aplicacao.add_middleware(
@@ -460,7 +462,7 @@ app.add_middleware(LimitadorDeCorpo, limite=LIMITE_CORPO_REQUISICAO_BYTES)
 # `dependencies=[Depends(exigir_chave)]` no FastAPI(...) acima e' GLOBAL: um
 # APIRouter comum incluido via app.include_router() ainda herda essa lista
 # (dependencia de app nao e' por-rota, e' por-aplicacao). A unica forma limpa
-# de excluir estas 3 rotas sem tocar exigir_chave nem o FastAPI(...) principal
+# de excluir estas rotas sem tocar exigir_chave nem o FastAPI(...) principal
 # e' uma sub-aplicacao ASGI PROPRIA, sem essa dependencia, montada com
 # app.mount() -- um mount e' isolado da lista de dependencies do app pai.
 router_auth = APIRouter(tags=["auth"])
@@ -477,14 +479,6 @@ class TrocaDeToken(BaseModel):
     """Corpo do POST /auth/trocar-token."""
 
     token: str
-
-
-class NovoUsuario(BaseModel):
-    """Corpo do POST /auth/criar-usuario."""
-
-    email: str
-    senha: str = Field(min_length=6)
-    papel: str
 
 
 def _ip_do_cliente(request: Request) -> str:
@@ -564,26 +558,6 @@ def trocar_token(corpo: TrocaDeToken):
     return resultado
 
 
-@router_auth.post("/criar-usuario", status_code=201)
-def criar_usuario(corpo: NovoUsuario, x_sessao: str = Header(default="")):
-    """Cria conta de coordenacao/professor/aluno. Exige sessao de admin.
-
-    O FastAPI mapeia o parametro x_sessao pro header X-Sessao sozinho,
-    mesmo padrao de x_api_key em exigir_chave.
-    """
-    usuario_da_sessao = gestao_usuarios.usuario_da_sessao(x_sessao)
-    if usuario_da_sessao is None or usuario_da_sessao["papel"] != "admin":
-        raise HTTPException(status_code=401, detail="requer sessao de administrador.")
-
-    try:
-        usuario_id = gestao_usuarios.criar_usuario(corpo.email, corpo.senha, corpo.papel)
-    except gestao_usuarios.EmailDuplicadoError as erro:
-        raise HTTPException(status_code=409, detail=str(erro))
-    except (gestao_usuarios.PapelInvalidoError, gestao_usuarios.SenhaInvalidaError) as erro:
-        raise HTTPException(status_code=422, detail=str(erro))
-    return {"id": usuario_id}
-
-
 # Sub-aplicacao ASGI sem dependencies -- montada, nao incluida, exatamente pra
 # NAO herdar o dependencies=[Depends(exigir_chave)] do app principal (ver
 # comentario acima de router_auth). app.mount("/auth", ...) preserva o CORS
@@ -635,6 +609,20 @@ def sessao_atual(x_sessao: str = Header(default="")):
     }
 
 
+def _ip_informado_pelo_app(ip: str) -> str:
+    """IP do navegador como o servidor do app o viu, normalizado pra chave do limite.
+
+    So' as rotas que exigem a X-API-Key podem confiar neste campo: a chave
+    prova que quem informa o IP e' o servidor do app, e nao o proprio navegador.
+    Sem IP legivel, todas as chamadas sem IP dividem um balde so' -- o
+    comportamento seguro (restritivo), e nao um balde novo por chamada.
+    """
+    try:
+        return str(ipaddress.ip_address(ip.strip()))
+    except ValueError:
+        return "app-sem-ip"
+
+
 class LoginPeloApp(BaseModel):
     """Corpo do POST /conta/entrar."""
 
@@ -658,14 +646,113 @@ def entrar_pelo_app(corpo: LoginPeloApp):
 
     Mesmos codigos de /auth/login: 401 senha errada, 429 limite.
     """
-    ip = corpo.ip.strip()
+    return _login_com_limite(corpo.email, corpo.senha, _ip_informado_pelo_app(corpo.ip))
+
+
+# --- Links de convite e de nova senha (subprojeto A) --------------------------
+#
+# Chamadas pelo SERVIDOR do app (paginas /convite/<token> e /nova-senha/<token>),
+# nunca pelo navegador: por isso herdam exigir_chave e podem receber o IP real.
+# Nao pedem X-Sessao -- quem abre o link ainda nao tem conta. O token vem no
+# CORPO: o caminho da URL vai pro log de acesso do Render, o corpo nao.
+
+
+class LeituraDeLink(BaseModel):
+    """Corpo do POST /conta/link."""
+
+    token: str = Field(max_length=200)
+    ip: str = Field(default="", max_length=64)
+
+
+class AceiteDeConvite(BaseModel):
+    """Corpo do POST /conta/aceitar-convite."""
+
+    token: str = Field(max_length=200)
+    nome: str
+    senha: str
+    ip: str = Field(default="", max_length=64)
+
+
+class DefinicaoDeNovaSenha(BaseModel):
+    """Corpo do POST /conta/definir-nova-senha."""
+
+    token: str = Field(max_length=200)
+    senha: str
+    ip: str = Field(default="", max_length=64)
+
+
+def _reservar_tentativa_de_link(ip: str) -> int:
+    """Limite por IP pras rotas de link: sem ele, dava pra varrer tokens.
+
+    email=None: aqui nao ha' conta alvo antes de ler o token (ver
+    reservar_tentativa_de_login). Link valido libera a reserva; link invalido
+    a mantem, e ela vira o registro da falha -- mesmo contrato do login.
+    """
     try:
-        ip = str(ipaddress.ip_address(ip))
-    except ValueError:
-        # Sem IP legivel, todas as chamadas sem IP dividem um balde so' -- o
-        # comportamento seguro (restritivo), e nao um balde novo por chamada.
-        ip = "app-sem-ip"
-    return _login_com_limite(corpo.email, corpo.senha, ip)
+        return gestao_usuarios.reservar_tentativa_de_login(_ip_informado_pelo_app(ip), None)
+    except gestao_usuarios.LimiteDeTentativasError as erro:
+        raise HTTPException(status_code=429, detail=str(erro))
+
+
+_ERROS_DE_VALIDACAO_DA_CONTA = (
+    gestao_usuarios.SenhaInvalidaError,
+    gestao_usuarios.NomeInvalidoError,
+)
+
+
+@app.post("/conta/link")
+def ler_link(corpo: LeituraDeLink):
+    """{tipo, email} de um convite ou link de nova senha ainda valido.
+
+    404 com a MESMA mensagem pra vencido, usado, cancelado ou inexistente:
+    quem tem o link na mao nao precisa saber qual foi o motivo.
+    """
+    tentativa_id = _reservar_tentativa_de_link(corpo.ip)
+    try:
+        dados = gestao_convites.ler_link(corpo.token)
+    except gestao_convites.LinkInvalidoError:
+        raise HTTPException(status_code=404, detail="link invalido.")
+    gestao_usuarios.liberar_tentativa_de_login(tentativa_id)
+    return dados
+
+
+@app.post("/conta/aceitar-convite", status_code=201)
+def aceitar_convite(corpo: AceiteDeConvite):
+    """Cria a conta do convite e devolve um token de login (o mesmo do /conta/entrar).
+
+    Devolver token de login, e nao sessao, deixa o app trocar com o mesmo
+    trocarTokenDeLogin do login: um caminho so' pra gravar o cookie.
+    """
+    tentativa_id = _reservar_tentativa_de_link(corpo.ip)
+    try:
+        usuario_id = gestao_convites.aceitar_convite(corpo.token, corpo.nome, corpo.senha)
+    except gestao_convites.LinkInvalidoError:
+        raise HTTPException(status_code=404, detail="link invalido.")
+    except gestao_usuarios.EmailDuplicadoError as erro:
+        gestao_usuarios.liberar_tentativa_de_login(tentativa_id)
+        raise HTTPException(status_code=409, detail=str(erro))
+    except _ERROS_DE_VALIDACAO_DA_CONTA as erro:
+        gestao_usuarios.liberar_tentativa_de_login(tentativa_id)
+        raise HTTPException(status_code=422, detail=str(erro))
+    gestao_usuarios.liberar_tentativa_de_login(tentativa_id)
+    logger.info("[equipe] convite aceito, conta %s criada", usuario_id)
+    return {"token": gestao_usuarios.gerar_token_de_login(usuario_id)}
+
+
+@app.post("/conta/definir-nova-senha")
+def definir_nova_senha(corpo: DefinicaoDeNovaSenha):
+    """Define a senha pelo link de 24h, derruba as sessoes antigas e ja' loga."""
+    tentativa_id = _reservar_tentativa_de_link(corpo.ip)
+    try:
+        usuario_id = gestao_convites.definir_nova_senha(corpo.token, corpo.senha)
+    except gestao_convites.LinkInvalidoError:
+        raise HTTPException(status_code=404, detail="link invalido.")
+    except _ERROS_DE_VALIDACAO_DA_CONTA as erro:
+        gestao_usuarios.liberar_tentativa_de_login(tentativa_id)
+        raise HTTPException(status_code=422, detail=str(erro))
+    gestao_usuarios.liberar_tentativa_de_login(tentativa_id)
+    logger.info("[equipe] nova senha definida pela conta %s", usuario_id)
+    return {"token": gestao_usuarios.gerar_token_de_login(usuario_id)}
 
 
 @app.post("/conta/sair", status_code=204)

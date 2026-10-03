@@ -69,40 +69,6 @@ def test_trocar_token_invalido_401(cliente):
     assert resposta.status_code == 401
 
 
-def test_criar_usuario_sem_sessao_401(cliente):
-    resposta = cliente.post(
-        "/auth/criar-usuario",
-        json={"email": "novo@escola.com", "senha": "senha1", "papel": "professor"},
-    )
-    assert resposta.status_code == 401
-
-
-def test_criar_usuario_com_sessao_admin_funciona(cliente):
-    admin_id = gestao_usuarios.criar_usuario("admin@escola.com", "senha-admin", "admin")
-    token = gestao_usuarios.gerar_token_de_login(admin_id)
-    sessao = gestao_usuarios.trocar_token_por_sessao(token)["sessao"]
-
-    resposta = cliente.post(
-        "/auth/criar-usuario",
-        json={"email": "prof@escola.com", "senha": "senha1", "papel": "professor"},
-        headers={"X-Sessao": sessao},
-    )
-    assert resposta.status_code == 201
-
-
-def test_criar_usuario_com_sessao_professor_401(cliente):
-    prof_id = gestao_usuarios.criar_usuario("prof@escola.com", "senha1", "professor")
-    token = gestao_usuarios.gerar_token_de_login(prof_id)
-    sessao = gestao_usuarios.trocar_token_por_sessao(token)["sessao"]
-
-    resposta = cliente.post(
-        "/auth/criar-usuario",
-        json={"email": "outro@escola.com", "senha": "senha1", "papel": "professor"},
-        headers={"X-Sessao": sessao},
-    )
-    assert resposta.status_code == 401
-
-
 def test_outras_rotas_continuam_exigindo_x_api_key(cliente):
     resposta = cliente.get("/turmas")
     assert resposta.status_code == 401
@@ -177,19 +143,6 @@ def test_log_de_falha_mascara_o_email(cliente, caplog):
 )
 def test_mascarar_email(email, esperado):
     assert api._mascarar_email(email) == esperado
-
-
-def test_criar_usuario_com_senha_acima_de_72_bytes_e_422(cliente):
-    admin_id = gestao_usuarios.criar_usuario("admin@escola.com", "senha-admin", "admin")
-    token = gestao_usuarios.gerar_token_de_login(admin_id)
-    sessao = gestao_usuarios.trocar_token_por_sessao(token)["sessao"]
-
-    resposta = cliente.post(
-        "/auth/criar-usuario",
-        json={"email": "prof@escola.com", "senha": "a" * 73, "papel": "professor"},
-        headers={"X-Sessao": sessao},
-    )
-    assert resposta.status_code == 422
 
 
 # --- GET /conta/sessao e POST /conta/sair (exigem X-API-Key) --------------------
@@ -416,3 +369,132 @@ def test_entrar_pelo_app_sem_ip_valido_divide_um_balde_so(cliente):
         )
 
     assert _entrar(cliente, "senha-certa", "tambem-lixo").status_code == 429
+
+
+# --- subprojeto A: links de convite e nova senha (/conta, sem sessao) --------
+
+from cupcam.gestao import convites  # noqa: E402
+
+CHAVE_DO_APP = {"X-API-Key": "chave-de-teste"}
+IP = "203.0.113.7"
+
+
+def _admin():
+    return gestao_usuarios.criar_usuario("admin@escola.com", "senha1", "admin")
+
+
+def test_criar_usuario_foi_removida(cliente):
+    resposta = cliente.post(
+        "/auth/criar-usuario", json={"email": "x@escola.com", "senha": "senha1", "papel": "professor"}
+    )
+    assert resposta.status_code in (404, 405)
+
+
+def test_rotas_de_link_exigem_a_chave(cliente):
+    gerado = convites.gerar_convite("ana@escola.com", "professor", _admin())
+    corpo = {"token": gerado["token"], "ip": IP}
+    assert cliente.post("/conta/link", json=corpo).status_code == 401
+    assert cliente.post(
+        "/conta/aceitar-convite", json={**corpo, "nome": "Ana", "senha": "senha-nova"}
+    ).status_code == 401
+    assert cliente.post(
+        "/conta/definir-nova-senha", json={**corpo, "senha": "senha-nova"}
+    ).status_code == 401
+    # Nada foi gasto: o convite continua valendo.
+    assert convites.ler_link(gerado["token"])["tipo"] == "convite"
+
+
+def test_ler_link_com_chave_e_sem_sessao(cliente):
+    gerado = convites.gerar_convite("ana@escola.com", "professor", _admin())
+    resposta = cliente.post(
+        "/conta/link", json={"token": gerado["token"], "ip": IP}, headers=CHAVE_DO_APP
+    )
+    assert resposta.status_code == 200
+    assert resposta.json() == {"tipo": "convite", "email": "ana@escola.com"}
+
+
+def test_link_invalido_e_404_com_mensagem_unica(cliente):
+    _admin()
+    resposta = cliente.post(
+        "/conta/link", json={"token": "nao-existe", "ip": IP}, headers=CHAVE_DO_APP
+    )
+    assert resposta.status_code == 404
+    assert resposta.json() == {"detail": "link invalido."}
+
+
+def test_aceitar_convite_devolve_token_de_login_que_troca_por_sessao(cliente):
+    gerado = convites.gerar_convite("ana@escola.com", "professor", _admin())
+    resposta = cliente.post(
+        "/conta/aceitar-convite",
+        json={"token": gerado["token"], "nome": "Ana Prado", "senha": "senha-nova", "ip": IP},
+        headers=CHAVE_DO_APP,
+    )
+    assert resposta.status_code == 201
+    troca = cliente.post("/auth/trocar-token", json={"token": resposta.json()["token"]})
+    assert troca.status_code == 200
+    assert troca.json()["usuario"]["nome"] == "Ana Prado"
+
+
+def test_aceitar_convite_valida_e_trata_link_invalido(cliente):
+    gerado = convites.gerar_convite("ana@escola.com", "professor", _admin())
+    curta = cliente.post(
+        "/conta/aceitar-convite",
+        json={"token": gerado["token"], "nome": "Ana", "senha": "123", "ip": IP},
+        headers=CHAVE_DO_APP,
+    )
+    assert curta.status_code == 422
+    invalido = cliente.post(
+        "/conta/aceitar-convite",
+        json={"token": "x", "nome": "Ana", "senha": "senha-nova", "ip": IP},
+        headers=CHAVE_DO_APP,
+    )
+    assert invalido.status_code == 404
+
+
+def test_aceitar_convite_de_email_que_ganhou_conta_e_409(cliente):
+    admin = _admin()
+    gerado = convites.gerar_convite("ana@escola.com", "professor", admin)
+    gestao_usuarios.criar_usuario("ana@escola.com", "outra1", "professor")
+    resposta = cliente.post(
+        "/conta/aceitar-convite",
+        json={"token": gerado["token"], "nome": "Ana", "senha": "senha-nova", "ip": IP},
+        headers=CHAVE_DO_APP,
+    )
+    assert resposta.status_code == 409
+
+
+def test_definir_nova_senha_pela_rota(cliente):
+    admin = _admin()
+    prof = gestao_usuarios.criar_usuario("prof@escola.com", "senha-velha", "professor")
+    link = convites.gerar_link_nova_senha(prof, admin)
+    resposta = cliente.post(
+        "/conta/definir-nova-senha",
+        json={"token": link["token"], "senha": "senha-nova", "ip": IP},
+        headers=CHAVE_DO_APP,
+    )
+    assert resposta.status_code == 200
+    assert "token" in resposta.json()
+    assert gestao_usuarios.autenticar("prof@escola.com", "senha-nova")["id"] == prof
+
+
+def test_varrer_links_e_barrado_pelo_limite_do_ip_informado(cliente):
+    _admin()
+    corpo = {"token": "chute", "ip": IP}
+    for _ in range(gestao_usuarios.LIMITE_DE_TENTATIVAS):
+        assert cliente.post("/conta/link", json=corpo, headers=CHAVE_DO_APP).status_code == 404
+    assert cliente.post("/conta/link", json=corpo, headers=CHAVE_DO_APP).status_code == 429
+    # Outro navegador (outro IP) nao paga pelo primeiro: o balde e' por IP real,
+    # nao pelo IP da Vercel que todas as chamadas do app compartilham.
+    outro = {"token": "chute", "ip": "198.51.100.9"}
+    assert cliente.post("/conta/link", json=outro, headers=CHAVE_DO_APP).status_code == 404
+
+
+def test_ip_ilegivel_cai_no_balde_comum(cliente):
+    _admin()
+    for ip in ["", "nao-e-ip", "999.1.1.1", "", "lixo"]:
+        assert cliente.post(
+            "/conta/link", json={"token": "chute", "ip": ip}, headers=CHAVE_DO_APP
+        ).status_code == 404
+    assert cliente.post(
+        "/conta/link", json={"token": "chute", "ip": "tambem-lixo"}, headers=CHAVE_DO_APP
+    ).status_code == 429
