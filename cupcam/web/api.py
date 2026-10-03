@@ -94,7 +94,8 @@ from cupcam.gestao.alunos import (
     gerar_thumbnail_de_bytes,
     mudar_turma_por_id,
 )
-from cupcam.gestao.aulas import ConflitoDeHorario
+from cupcam.gestao import agenda_coordenacao
+from cupcam.gestao.aulas import ConflitoDeHorario, ProfessorInvalido
 from cupcam.gestao.materias import MateriaEmUso
 from cupcam.gestao.turmas import TurmaComAlunos, TurmaComHistorico
 from cupcam.analytics import tempo_aula
@@ -1021,6 +1022,11 @@ class NovaAula(BaseModel):
     hora_inicio: str
     hora_fim: str
     materia_id: int | None = None
+    # Dono da aula (papeis, 03/10/2026). So' coordenacao/admin escolhem; o
+    # professor que manda este campo e' ignorado (vira dono quem cria). No PUT,
+    # campo AUSENTE mantem o dono e `null` explicito tira -- por isso a rota olha
+    # `model_fields_set`, e nao so' o valor.
+    professor_id: int | None = None
 
 
 class MudancaTurma(BaseModel):
@@ -1623,14 +1629,14 @@ def confirmar_presenca(sessao_id: int, ra: str, corpo: ConfirmacaoPresenca, esco
 
 @app.get("/admin/visao")
 @_uma_conexao_por_requisicao
-def visao_admin():
+def visao_admin(escopo: Escopo = Depends(lado_coordenacao)):
     """Tela 'Administracao': todas as turmas + todos os alunos numa requisicao so'."""
     return consultas.montar_visao_admin()
 
 
 @app.get("/admin/panorama")
 @_uma_conexao_por_requisicao
-def panorama_coordenacao():
+def panorama_coordenacao(escopo: Escopo = Depends(lado_coordenacao)):
     """Tela 'Coordenacao': estado de cadastro da escola numa requisicao so'.
 
     Complementa /admin/visao (que traz o cadastro editavel) com os numeros
@@ -1647,7 +1653,7 @@ def panorama_coordenacao():
 
 
 @app.post("/admin/turmas", status_code=201)
-def criar_turma(corpo: NovaTurma):
+def criar_turma(corpo: NovaTurma, escopo: Escopo = Depends(lado_coordenacao)):
     """Cadastra uma turma nova pela tela Administracao (so' nome + sala).
 
     A turma nao tem mais horario: a agenda mora nas aulas (POST
@@ -1745,6 +1751,7 @@ async def cadastrar_aluno(
     foto: UploadFile | None = File(default=None),
     embedding: str | None = Form(default=None),
     thumb: str | None = Form(default=None),
+    escopo: Escopo = Depends(lado_coordenacao),
 ):
     """Cadastra um aluno pela tela Administracao (rota mais sensivel do projeto em
     termos de privacidade).
@@ -1766,7 +1773,7 @@ async def cadastrar_aluno(
 
 
 @app.post("/admin/alunos/{ra}/turma")
-def mudar_turma_do_aluno(ra: str, corpo: MudancaTurma):
+def mudar_turma_do_aluno(ra: str, corpo: MudancaTurma, escopo: Escopo = Depends(lado_coordenacao)):
     """Move um aluno ja cadastrado pra outra turma pela tela Administracao.
 
     ValueError (RA ou turma inexistente) vira 404 com o motivo no detail.
@@ -1785,7 +1792,7 @@ def mudar_turma_do_aluno(ra: str, corpo: MudancaTurma):
 
 
 @app.delete("/admin/alunos/{ra}")
-def excluir_aluno(ra: str, confirmar_historico: bool = False):
+def excluir_aluno(ra: str, confirmar_historico: bool = False, escopo: Escopo = Depends(lado_coordenacao)):
     """Exclui um aluno cadastrado pela tela Administracao.
 
     Se houver historico de presenca associado e confirmar_historico nao for
@@ -1819,6 +1826,7 @@ async def editar_aluno_rota(
     remover_foto: bool = Form(default=False),
     embedding: str | None = Form(default=None),
     thumb: str | None = Form(default=None),
+    escopo: Escopo = Depends(lado_coordenacao),
 ):
     """Edita nome/turma de um aluno pela tela Administracao (RA e' imutavel) e,
     opcionalmente, a foto.
@@ -1849,13 +1857,14 @@ async def editar_aluno_rota(
 
 
 @app.get("/admin/alunos/{ra}/foto")
-def foto_do_aluno(ra: str):
+def foto_do_aluno(ra: str, escopo: Escopo = Depends(qualquer_papel)):
     """Devolve a miniatura JPEG do aluno, ou 404 se ele nao tem foto cadastrada.
 
     O <img> da tela Administracao aponta pra ca (via a ponte do site) pra mostrar
     o rosto do aluno na lista. So' a miniatura reduzida existe — a foto original
     em tamanho cheio nunca foi guardada (ver CLAUDE.md, Privacidade).
     """
+    exigir_aluno_visivel(escopo, ra)
     thumb = consultas.buscar_thumb_do_aluno(ra)
     if thumb is None:
         raise HTTPException(status_code=404, detail="aluno sem foto cadastrada.")
@@ -1879,7 +1888,7 @@ def foto_do_aluno(ra: str):
 
 @app.get("/admin/alunos/{ra}/ficha")
 @_uma_conexao_por_requisicao
-def ficha_do_aluno(ra: str, resposta: Response):
+def ficha_do_aluno(ra: str, resposta: Response, escopo: Escopo = Depends(qualquer_papel)):
     """Ficha de apoio de um aluno.
 
     404 quando o ALUNO nao existe. Aluno sem ficha devolve 200 com
@@ -1890,6 +1899,7 @@ def ficha_do_aluno(ra: str, resposta: Response):
     "sem ficha cadastrada". Afirmar o contrario seria inventar um diagnostico
     por omissao.
     """
+    exigir_aluno_visivel(escopo, ra)
     if not consultas.aluno_existe(ra):
         raise HTTPException(status_code=404, detail=f"aluno {ra} nao encontrado")
     resposta.headers["Cache-Control"] = "no-store"
@@ -1900,7 +1910,7 @@ def ficha_do_aluno(ra: str, resposta: Response):
 
 
 @app.put("/admin/alunos/{ra}/ficha")
-def definir_ficha_do_aluno(ra: str, corpo: FichaDoAluno, resposta: Response):
+def definir_ficha_do_aluno(ra: str, corpo: FichaDoAluno, resposta: Response, escopo: Escopo = Depends(lado_coordenacao)):
     """Cria ou atualiza a ficha de apoio.
 
     Enviar os TRES campos vazios APAGA a ficha: o professor que limpa tudo esta
@@ -1928,7 +1938,7 @@ def definir_ficha_do_aluno(ra: str, corpo: FichaDoAluno, resposta: Response):
 
 
 @app.delete("/admin/alunos/{ra}/ficha", status_code=204)
-def remover_ficha_do_aluno(ra: str):
+def remover_ficha_do_aluno(ra: str, escopo: Escopo = Depends(lado_coordenacao)):
     """Apaga a ficha de apoio.
 
     Rota propria, separada do PUT com campos vazios, porque a intencao e' outra
@@ -1944,13 +1954,14 @@ def remover_ficha_do_aluno(ra: str):
 
 @app.get("/admin/turmas/{turma_id}/fichas")
 @_uma_conexao_por_requisicao
-def fichas_da_turma(turma_id: int, resposta: Response):
+def fichas_da_turma(turma_id: int, resposta: Response, escopo: Escopo = Depends(qualquer_papel)):
     """Fichas dos alunos de uma turma, pro professor ver antes da aula.
 
     Traz SO' quem tem ficha. A lista completa da turma ja' existe em outra rota;
     misturar as duas mostraria, lado a lado, quem tem e quem nao tem laudo — um
     mapa de diagnostico da sala, que e' o oposto do que esta feature quer ser.
     """
+    exigir_turma_visivel(escopo, turma_id)
     if banco.buscar_turma_por_id(turma_id) is None:
         raise HTTPException(status_code=404, detail=f"turma {turma_id} nao encontrada")
     resposta.headers["Cache-Control"] = "no-store"
@@ -1958,7 +1969,7 @@ def fichas_da_turma(turma_id: int, resposta: Response):
 
 
 @app.put("/admin/turmas/{id_turma}")
-def editar_turma_rota(id_turma: int, corpo: NovaTurma):
+def editar_turma_rota(id_turma: int, corpo: NovaTurma, escopo: Escopo = Depends(lado_coordenacao)):
     """Edita nome e sala de uma turma pela tela Administracao.
 
     Turma inexistente -> 404; nome/sala vazios -> 422. Horario nao passa mais
@@ -1977,7 +1988,7 @@ def editar_turma_rota(id_turma: int, corpo: NovaTurma):
 
 
 @app.delete("/admin/turmas/{id_turma}")
-def excluir_turma_rota(id_turma: int):
+def excluir_turma_rota(id_turma: int, escopo: Escopo = Depends(lado_coordenacao)):
     """Exclui uma turma vazia pela tela Administracao.
 
     Turma com alunos -> 409 (a tela avisa pra mover/excluir os alunos primeiro);
@@ -2007,7 +2018,7 @@ def excluir_turma_rota(id_turma: int):
 
 @app.get("/admin/materias")
 @_uma_conexao_por_requisicao
-def listar_materias_rota():
+def listar_materias_rota(escopo: Escopo = Depends(qualquer_papel)):
     """Todas as materias pra tela Coordenacao (secao Materias).
 
     Leitura vem de consultas.py (SELECT mora la'), nao do gestao/ — a escrita
@@ -2017,7 +2028,7 @@ def listar_materias_rota():
 
 
 @app.post("/admin/materias", status_code=201)
-def criar_materia(corpo: NovaMateria):
+def criar_materia(corpo: NovaMateria, escopo: Escopo = Depends(lado_coordenacao)):
     """Cadastra uma materia nova. Nome vazio/duplicado ou cor invalida -> 422."""
     try:
         id_materia = gestao_materias.cadastrar_materia(corpo.nome, corpo.cor)
@@ -2027,7 +2038,7 @@ def criar_materia(corpo: NovaMateria):
 
 
 @app.put("/admin/materias/{id_materia}")
-def editar_materia_rota(id_materia: int, corpo: NovaMateria):
+def editar_materia_rota(id_materia: int, corpo: NovaMateria, escopo: Escopo = Depends(lado_coordenacao)):
     """Renomeia uma materia e define a cor dela.
 
     Materia inexistente -> 404; nome vazio/duplicado ou cor invalida -> 422.
@@ -2046,7 +2057,7 @@ def editar_materia_rota(id_materia: int, corpo: NovaMateria):
 
 
 @app.delete("/admin/materias/{id_materia}")
-def excluir_materia(id_materia: int):
+def excluir_materia(id_materia: int, escopo: Escopo = Depends(lado_coordenacao)):
     """Exclui uma materia. 409 se ela estiver em uso por alguma aula.
 
     Ordem dos excepts e' critica: MateriaEmUso e' subclasse de ValueError —
@@ -2068,7 +2079,7 @@ def excluir_materia(id_materia: int):
 
 @app.get("/admin/turmas/{id_turma}/aulas")
 @_uma_conexao_por_requisicao
-def listar_aulas_rota(id_turma: int, semana: str | None = None):
+def listar_aulas_rota(id_turma: int, semana: str | None = None, escopo: Escopo = Depends(qualquer_papel)):
     """Aulas (grade) de uma turma pra tela Coordenacao.
 
     Turma sem aula devolve lista vazia (nao e' 404): a turma pode existir sem
@@ -2080,31 +2091,47 @@ def listar_aulas_rota(id_turma: int, semana: str | None = None):
     inicializar_banco() antes de ler: desde 13/08/2026 esta consulta traz plano e
     anexo, que nao existem em banco criado antes disso. A API nao migra ao subir.
     """
+    exigir_turma_visivel(escopo, id_turma)
     banco.inicializar_banco()
-    return consultas.listar_aulas_da_turma(id_turma, semana=semana)
+    aulas = consultas.listar_aulas_da_turma(
+        id_turma, semana=semana, professor_id=escopo.professor_filtrado
+    )
+    if escopo.e_professor:
+        return aulas
+    # Coordenacao e admin escolhem o dono na grade: a resposta traz quem e'.
+    return agenda_coordenacao.com_professor(aulas)
 
 
 @app.post("/admin/turmas/{id_turma}/aulas", status_code=201)
-def criar_aula(id_turma: int, corpo: NovaAula):
+def criar_aula(id_turma: int, corpo: NovaAula, escopo: Escopo = Depends(qualquer_papel)):
     """Cria uma aula na turma. Conflito de sala/dia -> 409; validacao -> 422;
     turma/materia inexistente -> 422 (mensagem no detail).
 
     Ordem dos excepts e' critica: ConflitoDeHorario e' subclasse de ValueError —
     precisa vir ANTES do except generico pra virar 409, nao 422.
     """
+    # Professor vira dono do que cria; coordenacao/admin escolhem (ou deixam sem).
+    dono = escopo.usuario_id if escopo.e_professor else corpo.professor_id
     try:
         aula_id = gestao_aulas.cadastrar_aula(
-            id_turma, corpo.dia_semana, corpo.hora_inicio, corpo.hora_fim, corpo.materia_id
+            id_turma,
+            corpo.dia_semana,
+            corpo.hora_inicio,
+            corpo.hora_fim,
+            corpo.materia_id,
+            professor_id=dono,
         )
     except ConflitoDeHorario as erro:
         raise HTTPException(status_code=409, detail={"nome": erro.nome_conflitante})
+    except ProfessorInvalido as erro:
+        raise HTTPException(status_code=422, detail=str(erro))
     except ValueError as erro:
         raise HTTPException(status_code=422, detail=str(erro))
     return {"id": aula_id}
 
 
 @app.put("/admin/aulas/{id_aula}")
-def editar_aula_rota(id_aula: int, corpo: NovaAula):
+def editar_aula_rota(id_aula: int, corpo: NovaAula, escopo: Escopo = Depends(qualquer_papel)):
     """Substitui dia/horario/materia de uma aula. Conflito -> 409; aula
     inexistente -> 404; validacao (dia, hora, materia inexistente) -> 422.
 
@@ -2116,12 +2143,24 @@ def editar_aula_rota(id_aula: int, corpo: NovaAula):
     (test_editar_aula_sem_materia_id_limpa_a_materia) — se um dia virar merge
     parcial, e' mudanca de contrato com o front, nao correcao de bug.
     """
+    exigir_aula_editavel(escopo, id_aula)
+    # So' coordenacao/admin trocam o dono, e so' quando o campo veio no corpo.
+    dono = gestao_aulas.NAO_INFORMADO
+    if not escopo.e_professor and "professor_id" in corpo.model_fields_set:
+        dono = corpo.professor_id
     try:
         gestao_aulas.editar_aula(
-            id_aula, corpo.dia_semana, corpo.hora_inicio, corpo.hora_fim, corpo.materia_id
+            id_aula,
+            corpo.dia_semana,
+            corpo.hora_inicio,
+            corpo.hora_fim,
+            corpo.materia_id,
+            professor_id=dono,
         )
     except ConflitoDeHorario as erro:
         raise HTTPException(status_code=409, detail={"nome": erro.nome_conflitante})
+    except ProfessorInvalido as erro:
+        raise HTTPException(status_code=422, detail=str(erro))
     except ValueError as erro:
         if "aula id" in str(erro) and "nao cadastrada" in str(erro):
             raise HTTPException(status_code=404, detail=str(erro))
@@ -2130,17 +2169,44 @@ def editar_aula_rota(id_aula: int, corpo: NovaAula):
 
 
 @app.delete("/admin/aulas/{id_aula}")
-def excluir_aula(id_aula: int):
+def excluir_aula(id_aula: int, escopo: Escopo = Depends(qualquer_papel)):
     """Exclui uma aula da grade. Aula inexistente -> 404.
 
     Sessoes que rodaram nessa aula NAO sao apagadas — so' perdem o vinculo
     (aula_id vira NULL, ver gestao/aulas.py). Chamada e engajamento continuam.
     """
+    exigir_aula_editavel(escopo, id_aula)
     try:
         gestao_aulas.deletar_aula(id_aula)
     except ValueError as erro:
         raise HTTPException(status_code=404, detail=str(erro))
     return {"id": id_aula}
+
+
+# --- Agenda da coordenacao (papeis, 03/10/2026) -------------------------------
+
+
+@app.get("/coordenacao/agenda")
+@_uma_conexao_por_requisicao
+def agenda_da_coordenacao(
+    professor_id: int | None = None,
+    turma_id: int | None = None,
+    escopo: Escopo = Depends(lado_coordenacao),
+):
+    """A grade da escola em formato de semana, com filtro por professor e turma.
+
+    So' horario, turma, materia e professor: a coordenacao nao ve plano, anexo,
+    conteudo nem sessao (ver gestao/agenda_coordenacao.py).
+    """
+    return agenda_coordenacao.montar_agenda_da_coordenacao(
+        professor_id=professor_id, turma_id=turma_id
+    )
+
+
+@app.get("/coordenacao/professores")
+def professores_da_escola(escopo: Escopo = Depends(lado_coordenacao)):
+    """Quem pode ser dono de aula (select "Professor" da grade e filtro da agenda)."""
+    return agenda_coordenacao.listar_professores()
 
 
 # --- Plano e anexo da aula (preparacao, na agenda da tela Minhas Aulas) --------
@@ -2151,13 +2217,14 @@ def excluir_aula(id_aula: int):
 
 
 @app.put("/admin/aulas/{id_aula}/plano")
-def definir_plano_da_aula(id_aula: int, corpo: PlanoDaAula, data: str | None = None):
+def definir_plano_da_aula(id_aula: int, corpo: PlanoDaAula, data: str | None = None, escopo: Escopo = Depends(lado_professor)):
     """Grava o plano de UM ENCONTRO. Texto vazio LIMPA o plano.
 
     Aula inexistente -> 404; `data` fora de AAAA-MM-DD -> 422. Sem `data`, o
     encontro da semana corrente — e' o que mantem um cliente antigo funcionando
     (ver o cabecalho de gestao/planos.py).
     """
+    exigir_aula_visivel(escopo, id_aula)
     try:
         gestao_planos.definir_plano(id_aula, corpo.texto, data=data)
     except gestao_planos.DataInvalidaError as erro:
@@ -2169,7 +2236,8 @@ def definir_plano_da_aula(id_aula: int, corpo: PlanoDaAula, data: str | None = N
 
 @app.put("/admin/aulas/{id_aula}/anexo")
 async def salvar_anexo_da_aula(
-    id_aula: int, arquivo: UploadFile = File(...), data: str | None = None
+    id_aula: int, arquivo: UploadFile = File(...), data: str | None = None,
+    escopo: Escopo = Depends(lado_professor),
 ):
     """Guarda (ou SUBSTITUI) o anexo de UM ENCONTRO. Aula inexistente -> 404;
     arquivo grande demais -> 422.
@@ -2184,6 +2252,7 @@ async def salvar_anexo_da_aula(
     barraria o formato legitimo do dia. O que protege aqui e' o TAMANHO. Nada
     executa este arquivo: ele entra como BLOB e sai como download.
     """
+    exigir_aula_visivel(escopo, id_aula)
     dados = await arquivo.read()
     if len(dados) > TAMANHO_MAXIMO_ANEXO_AULA_BYTES:
         raise HTTPException(
@@ -2204,13 +2273,14 @@ async def salvar_anexo_da_aula(
 
 
 @app.put("/admin/aulas/{id_aula}/link")
-def salvar_link_da_aula(id_aula: int, corpo: LinkDoMaterial, data: str | None = None):
+def salvar_link_da_aula(id_aula: int, corpo: LinkDoMaterial, data: str | None = None, escopo: Escopo = Depends(lado_professor)):
     """Guarda (ou SUBSTITUI) o material de UM ENCONTRO como LINK.
 
     Aula inexistente -> 404; link invalido ou data fora de AAAA-MM-DD -> 422.
     Substitui o que estava naquele dia, arquivo ou link, pelo mesmo motivo do
     PUT do anexo: e' UM material por encontro.
     """
+    exigir_aula_visivel(escopo, id_aula)
     try:
         gestao_planos.salvar_link(id_aula, corpo.url, corpo.nome, data=data)
     except (gestao_planos.LinkInvalidoError, gestao_planos.DataInvalidaError) as erro:
@@ -2238,7 +2308,8 @@ _TIPOS_QUE_ABREM_INLINE = frozenset(
 
 @app.get("/admin/aulas/{id_aula}/anexo")
 def baixar_anexo_da_aula(
-    id_aula: int, inline: bool = False, data: str | None = None
+    id_aula: int, inline: bool = False, data: str | None = None,
+    escopo: Escopo = Depends(lado_professor),
 ):
     """Devolve o arquivo anexado a um ENCONTRO. Sem anexo -> 404; material LINK -> 409.
 
@@ -2261,6 +2332,7 @@ def baixar_anexo_da_aula(
     renderizado como pagina. Com ele, o navegador respeita o media_type e nada
     mais.
     """
+    exigir_aula_visivel(escopo, id_aula)
     try:
         anexo = gestao_planos.buscar_anexo(id_aula, data=data)
     except gestao_planos.DataInvalidaError as erro:
@@ -2292,12 +2364,13 @@ def baixar_anexo_da_aula(
 
 
 @app.delete("/admin/aulas/{id_aula}/anexo")
-def remover_anexo_da_aula(id_aula: int, data: str | None = None):
+def remover_anexo_da_aula(id_aula: int, data: str | None = None, escopo: Escopo = Depends(lado_professor)):
     """Apaga o anexo de UM ENCONTRO. Encontro sem anexo -> 404.
 
     Sem `data`, so' o da semana corrente — nunca os outros encontros. Um DELETE
     sem data apagaria o semestre inteiro de material por causa de um clique.
     """
+    exigir_aula_visivel(escopo, id_aula)
     try:
         apagou = gestao_planos.remover_anexo(id_aula, data=data)
     except gestao_planos.DataInvalidaError as erro:

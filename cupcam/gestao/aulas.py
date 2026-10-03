@@ -24,6 +24,38 @@ class ConflitoDeHorario(ValueError):
         )
 
 
+class ProfessorInvalido(ValueError):
+    """Dono de aula que nao e' conta ATIVA de professor ou admin. Vira 422.
+
+    Subclasse de ValueError pelo mesmo motivo de ConflitoDeHorario: as rotas ja'
+    traduzem ValueError; esta precisa vir antes no except pra ter detail proprio.
+    """
+
+    def __init__(self):
+        super().__init__("professor invalido.")
+
+
+# Sentinela de "campo nao enviado" no editar_aula: None ja' significa "tirar o
+# dono", entao a ausencia precisa de outro valor.
+NAO_INFORMADO = object()
+
+
+def _validar_professor(conn, professor_id):
+    """Dono de aula: conta ativa de professor ou admin (papeis, 03/10/2026).
+
+    Admin entra porque o dono do app tambem da' aula (e todas as aulas de antes
+    dos papeis sao dele). Coordenacao nao: ela nao entra nas telas de professor.
+    """
+    if professor_id is None:
+        return
+    linha = conn.execute(
+        "SELECT 1 FROM usuarios WHERE id = ? AND ativo = 1 AND papel IN ('professor','admin')",
+        (professor_id,),
+    ).fetchone()
+    if linha is None:
+        raise ProfessorInvalido()
+
+
 def _validar_hora(valor, campo):
     """Valida e NORMALIZA o horario pra HH:MM com zero a esquerda.
 
@@ -109,12 +141,14 @@ def _validar_materia(conn, materia_id):
         raise ValueError(f"materia id {materia_id} nao cadastrada.")
 
 
-def cadastrar_aula(turma_id, dia_semana, hora_inicio, hora_fim, materia_id=None):
+def cadastrar_aula(turma_id, dia_semana, hora_inicio, hora_fim, materia_id=None, professor_id=None):
     """Cria uma aula (uma faixa da grade da turma). Devolve o id.
 
     Levanta ValueError se a turma nao existir, dia/horario invalidos, ou fim <=
     inicio; ConflitoDeHorario se a sala/dia ja tiver aula de outra turma no
     intervalo. materia_id opcional (None = aula sem materia atribuida).
+    professor_id opcional (None = sem dono, da administracao); ProfessorInvalido
+    se nao for conta ativa de professor/admin.
     """
     hora_inicio, hora_fim = _validar_campos_aula(dia_semana, hora_inicio, hora_fim)
     inicializar_banco()
@@ -125,23 +159,29 @@ def cadastrar_aula(turma_id, dia_semana, hora_inicio, hora_fim, materia_id=None)
         if turma is None:
             raise ValueError(f"turma id {turma_id} nao cadastrada.")
         _validar_materia(conn, materia_id)
+        _validar_professor(conn, professor_id)
         conflito = _conflito_de_horario(conn, turma["sala_id"], dia_semana, hora_inicio, hora_fim)
         if conflito is not None:
             raise ConflitoDeHorario(conflito)
         cursor = conn.execute(
-            "INSERT INTO aulas (turma_id, dia_semana, hora_inicio, hora_fim, materia_id) "
-            "VALUES (?, ?, ?, ?, ?)",
-            (turma_id, dia_semana, hora_inicio, hora_fim, materia_id),
+            "INSERT INTO aulas (turma_id, dia_semana, hora_inicio, hora_fim, materia_id, professor_id) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            (turma_id, dia_semana, hora_inicio, hora_fim, materia_id, professor_id),
         )
         return cursor.lastrowid
 
 
-def editar_aula(id_aula, dia_semana, hora_inicio, hora_fim, materia_id=None):
+def editar_aula(id_aula, dia_semana, hora_inicio, hora_fim, materia_id=None,
+                professor_id=NAO_INFORMADO):
     """Edita dia/horario/materia de uma aula existente. Devolve o id.
 
     Mesma validacao do cadastro + conflito ignorando a propria aula. A turma da
     aula (e portanto a sala) nao muda aqui — mover aula de turma nao e' um caso
     do produto. Levanta ValueError se a aula/materia nao existir.
+
+    professor_id: NAO_INFORMADO (padrao) mantem o dono; None tira o dono; um id
+    troca (validado como no cadastro). Quem decide se a pessoa PODE trocar o dono
+    e' a rota -- professor nunca chega aqui com professor_id.
     """
     hora_inicio, hora_fim = _validar_campos_aula(dia_semana, hora_inicio, hora_fim)
     inicializar_banco()
@@ -153,6 +193,8 @@ def editar_aula(id_aula, dia_semana, hora_inicio, hora_fim, materia_id=None):
         if aula is None:
             raise ValueError(f"aula id {id_aula} nao cadastrada.")
         _validar_materia(conn, materia_id)
+        if professor_id is not NAO_INFORMADO:
+            _validar_professor(conn, professor_id)
         conflito = _conflito_de_horario(
             conn, aula["sala_id"], dia_semana, hora_inicio, hora_fim, ignorar_id=id_aula
         )
@@ -162,6 +204,10 @@ def editar_aula(id_aula, dia_semana, hora_inicio, hora_fim, materia_id=None):
             "UPDATE aulas SET dia_semana = ?, hora_inicio = ?, hora_fim = ?, materia_id = ? WHERE id = ?",
             (dia_semana, hora_inicio, hora_fim, materia_id, id_aula),
         )
+        if professor_id is not NAO_INFORMADO:
+            conn.execute(
+                "UPDATE aulas SET professor_id = ? WHERE id = ?", (professor_id, id_aula)
+            )
     return id_aula
 
 
