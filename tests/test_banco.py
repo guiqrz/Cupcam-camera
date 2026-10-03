@@ -1714,4 +1714,48 @@ def test_banco_na_versao_22_ganha_o_indice_da_chamada_mesmo_com_duplicata(banco_
 def test_migracao_do_indice_da_chamada_e_a_23a(banco_temporario):
     """Migracao nova vai no FIM: as anteriores ja' rodaram em bancos reais."""
     assert banco._MIGRACOES[22] is banco._migrar_indice_da_chamada
-    assert len(banco._MIGRACOES) == 26
+
+
+# --- migracao 27: convites (subprojeto A) ------------------------------------
+
+
+def _colunas_de(conn, tabela):
+    return {linha["name"] for linha in conn.execute(f"PRAGMA table_info({tabela})").fetchall()}
+
+
+def test_banco_novo_ja_nasce_com_a_tabela_convites(banco_temporario):
+    with banco.get_connection() as conn:
+        colunas = _colunas_de(conn, "convites")
+        indices = {
+            linha["name"] for linha in conn.execute("PRAGMA index_list(convites)").fetchall()
+        }
+    assert {
+        "id", "token", "tipo", "email", "papel", "usuario_id",
+        "criado_por", "criado_em", "expira_em", "usado_em", "cancelado_em",
+    } <= colunas
+    assert "idx_convites_token" in indices
+
+
+def test_banco_na_versao_26_ganha_a_tabela_convites(banco_temporario):
+    with banco.get_connection() as conn:
+        conn.execute("DROP TABLE convites")
+        banco._marcar_versao_do_schema(conn, banco._CHAVE_SCHEMA_COMPLETO, 26)
+
+    banco.esquecer_migracao_aplicada()
+    banco.inicializar_banco()
+
+    with banco.get_connection() as conn:
+        assert "token" in _colunas_de(conn, "convites")
+
+
+def test_migracao_dos_convites_e_idempotente(banco_temporario):
+    with banco.get_connection() as conn:
+        banco._migrar_tabela_convites(conn)
+        banco._migrar_tabela_convites(conn)
+        assert "token" in _colunas_de(conn, "convites")
+
+
+def test_migracao_dos_convites_e_a_27a(banco_temporario):
+    """Migracao nova vai no FIM: as anteriores ja' rodaram em bancos reais."""
+    assert banco._MIGRACOES[26] is banco._migrar_tabela_convites
+    assert len(banco._MIGRACOES) == 27

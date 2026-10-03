@@ -65,6 +65,7 @@ TABELAS_DA_AULA = (
 #
 # Desde 29/09/2026 tambem os planos de aula, gravados pelo Cup AI na nuvem.
 # Desde 01/10/2026 tambem os roteiros de aula.
+# Desde a migracao 27 tambem os convites e links de nova senha (subprojeto A).
 TABELAS_SO_DA_NUVEM = frozenset(
     {
         "usuarios",
@@ -77,6 +78,7 @@ TABELAS_SO_DA_NUVEM = frozenset(
         "listas_exercicios",
         "planos_de_aula",
         "roteiros_de_aula",
+        "convites",
     }
 )
 

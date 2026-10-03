@@ -54,3 +54,9 @@ def test_tabelas_com_arquivo_tem_id_e_conteudo():
 def test_tabela_do_login_e_recusada(tabela):
     with pytest.raises(ErroDeSincronizacao):
         recusar_tabela_so_da_nuvem(tabela)
+
+
+def test_convites_sao_so_da_nuvem():
+    """Convite e' criado e lido so' pela API na nuvem; nunca desce pro notebook."""
+    assert "convites" in TABELAS_SO_DA_NUVEM
+    assert "convites" not in ORDEM_PAI_FILHO

@@ -509,6 +509,27 @@ CREATE TABLE IF NOT EXISTS usuarios (
 CREATE UNIQUE INDEX IF NOT EXISTS idx_usuarios_email_unico
     ON usuarios (email COLLATE NOCASE);
 
+-- Convites e links de nova senha (subprojeto A). Uma tabela so' pros dois
+-- porque o ciclo de vida e' o mesmo: nasce com prazo, vale uma vez, pode ser
+-- cancelado. `token` guarda o SHA-256 do link, nunca o valor cru -- mesmo
+-- motivo de tokens_login (ver _impressao_digital em gestao/usuarios.py).
+-- `expira_em` e' coluna, e nao regra escondida no codigo: 7 dias pra convite,
+-- 24 horas pra nova senha. So' da NUVEM: ver TABELAS_SO_DA_NUVEM.
+CREATE TABLE IF NOT EXISTS convites (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    token        TEXT NOT NULL,
+    tipo         TEXT NOT NULL CHECK (tipo IN ('convite','nova_senha')),
+    email        TEXT NOT NULL,
+    papel        TEXT CHECK (papel IN ('admin','coordenacao','professor')),
+    usuario_id   INTEGER REFERENCES usuarios(id),
+    criado_por   INTEGER NOT NULL REFERENCES usuarios(id),
+    criado_em    TEXT NOT NULL,
+    expira_em    TEXT NOT NULL,
+    usado_em     TEXT,
+    cancelado_em TEXT
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_convites_token ON convites (token);
+
 -- Token de troca de uso unico (fluxo login.html -> app-cupcam). Vive so'
 -- ~60s: o app troca por uma sessao real antes de qualquer reaproveitamento
 -- ser possivel. Tabela separada de `usuarios`, mesmo principio de
@@ -1897,6 +1918,32 @@ def _migrar_roteiros_de_aula(conn):
     conn.execute(_BLOCO_DOS_ROTEIROS_DE_AULA)
 
 
+
+def _migrar_tabela_convites(conn):
+    """Cria `convites` em banco que ja' existia (subprojeto A). Idempotente.
+
+    Mesmo SQL do SCHEMA: o SCHEMA so' cria a tabela em banco NOVO; banco que
+    ja' estava na versao 26 (o Turso de producao) so' a ganha por aqui.
+    """
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS convites (
+            id           INTEGER PRIMARY KEY AUTOINCREMENT,
+            token        TEXT NOT NULL,
+            tipo         TEXT NOT NULL CHECK (tipo IN ('convite','nova_senha')),
+            email        TEXT NOT NULL,
+            papel        TEXT CHECK (papel IN ('admin','coordenacao','professor')),
+            usuario_id   INTEGER REFERENCES usuarios(id),
+            criado_por   INTEGER NOT NULL REFERENCES usuarios(id),
+            criado_em    TEXT NOT NULL,
+            expira_em    TEXT NOT NULL,
+            usado_em     TEXT,
+            cancelado_em TEXT
+        )
+        """
+    )
+    conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_convites_token ON convites (token)")
+
 # AS MIGRACOES, NA ORDEM EM QUE RODAM.
 #
 # E' uma lista, e nao uma sequencia de chamadas soltas, por um motivo pratico: o
@@ -1947,6 +1994,8 @@ _MIGRACOES = (
     _migrar_banco_de_questoes,
     _migrar_planos_de_aula,
     _migrar_roteiros_de_aula,
+    # Depois de _migrar_tabelas_login: convites referencia usuarios(id).
+    _migrar_tabela_convites,
 )
 
 # A versao do schema que ESTE codigo sabe montar: uma por migracao registrada.

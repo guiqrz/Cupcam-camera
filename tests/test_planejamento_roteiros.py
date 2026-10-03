@@ -46,7 +46,7 @@ def test_tabela_so_da_nuvem():
 
 
 def test_migracao_e_a_ultima_e_idempotente(banco_temporario):
-    assert banco._MIGRACOES[-1] is banco._migrar_roteiros_de_aula
+    assert banco._MIGRACOES[25] is banco._migrar_roteiros_de_aula
     with banco.get_connection() as conn:
         conn.execute("DROP TABLE roteiros_de_aula")
         banco._migrar_roteiros_de_aula(conn)
