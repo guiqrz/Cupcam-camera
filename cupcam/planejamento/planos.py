@@ -68,7 +68,7 @@ def _aula_e_data_validas(conn, turma_id, aula_id, data):
     return aula_id, dia.isoformat(), None
 
 
-def criar_plano(turma_id, tema, campos_brutos, aula_id=None, data=None):
+def criar_plano(turma_id, tema, campos_brutos, aula_id=None, data=None, professor_id=None):
     """Valida e grava um plano NOVO. Levanta TurmaInexistenteError / CamposInvalidosError."""
     campos, descartadas = validar_campos(campos_brutos)
     inicializar_banco()
@@ -80,9 +80,10 @@ def criar_plano(turma_id, tema, campos_brutos, aula_id=None, data=None):
         tema_final = _tema_valido(tema)
         cursor = conn.execute(
             "INSERT INTO planos_de_aula (conversa_id, turma_id, aula_id, data, tema, "
-            "campos_json, criado_em, atualizado_em) VALUES (NULL, ?, ?, ?, ?, ?, ?, ?)",
+            "campos_json, criado_em, atualizado_em, professor_id) "
+            "VALUES (NULL, ?, ?, ?, ?, ?, ?, ?, ?)",
             (turma_id, aula_final, data_final, tema_final,
-             json.dumps(campos, ensure_ascii=False), agora, agora),
+             json.dumps(campos, ensure_ascii=False), agora, agora, professor_id),
         )
         plano_id = cursor.lastrowid
     avisos = [aviso] if aviso else []

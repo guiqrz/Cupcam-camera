@@ -152,3 +152,117 @@ def test_coordenacao_nao_ve_inicio_nem_turma_de_professor(mundo):
     ]
     for rota in rotas:
         assert m["c"].get(rota, headers=m["h_coord"]).status_code == 403, rota
+
+
+# --- Dono-criador: lembretes, agenda, conversas, listas, planos --------------
+
+
+def _textos_dos_lembretes(m, headers):
+    return sorted(l["texto"] for l in m["c"].get("/lembretes", headers=headers).json())
+
+
+def test_lembrete_so_do_criador(mundo):
+    m = mundo
+    assert m["c"].post("/lembretes", headers=m["h_a"], json={"texto": "do A"}).status_code == 201
+    m["c"].post("/lembretes", headers=m["h_coord"], json={"texto": "da coord"})
+    assert _textos_dos_lembretes(m, m["h_a"]) == ["do A"]
+    assert _textos_dos_lembretes(m, m["h_coord"]) == ["da coord"]
+    assert _textos_dos_lembretes(m, m["h_b"]) == []
+
+
+def test_admin_continua_vendo_lembrete_sem_dono(mundo):
+    from cupcam.gestao import lembretes
+
+    m = mundo
+    lembretes.criar("antigo")  # sem dono, como os de antes da migracao 28
+    assert "antigo" in _textos_dos_lembretes(m, m["h_admin"])
+    assert "antigo" not in _textos_dos_lembretes(m, m["h_a"])
+
+
+def test_lembrete_de_outro_nao_edita_nem_apaga(mundo):
+    m = mundo
+    lid = m["c"].post("/lembretes", headers=m["h_a"], json={"texto": "do A"}).json()["id"]
+    assert m["c"].patch(f"/lembretes/{lid}", headers=m["h_b"], json={"feito": True}).status_code == 404
+    assert m["c"].delete(f"/lembretes/{lid}", headers=m["h_b"]).status_code == 404
+    assert m["c"].patch(f"/lembretes/{lid}", headers=m["h_a"], json={"feito": True}).status_code == 200
+
+
+def test_lembretes_da_visao_geral_so_do_professor(mundo):
+    m = mundo
+    m["c"].post("/lembretes", headers=m["h_b"], json={"texto": "do B"})
+    corpo = m["c"].get("/visao-geral/numeros", headers=m["h_a"]).json()
+    assert [l["texto"] for l in corpo["lembretes"]] == []
+
+
+EVENTO = {"data": "2026-10-05", "tipo": "nota", "titulo": "dentista"}
+PERIODO = "/agenda?inicio=2026-10-01&fim=2026-10-31"
+
+
+def test_evento_so_do_criador(mundo):
+    m = mundo
+    eid = m["c"].post("/agenda/eventos", headers=m["h_a"], json=EVENTO).json()["id"]
+    assert [e["id"] for e in m["c"].get(PERIODO, headers=m["h_a"]).json()] == [eid]
+    assert m["c"].get(PERIODO, headers=m["h_b"]).json() == []
+    assert m["c"].get(PERIODO, headers=m["h_coord"]).json() == []
+
+
+def test_evento_de_outro_e_404_em_tudo(mundo):
+    m = mundo
+    c, h = m["c"], m["h_b"]
+    eid = c.post("/agenda/eventos", headers=m["h_a"], json=EVENTO).json()["id"]
+    assert c.put(f"/agenda/eventos/{eid}", headers=h, json=EVENTO).status_code == 404
+    assert c.delete(f"/agenda/eventos/{eid}", headers=h).status_code == 404
+    assert c.get(f"/agenda/eventos/{eid}/anexos", headers=h).status_code == 404
+    link = {"url": "https://exemplo.com", "nome": "x"}
+    assert c.post(f"/agenda/eventos/{eid}/links", headers=h, json=link).status_code == 404
+    anexo = c.post(f"/agenda/eventos/{eid}/links", headers=m["h_a"], json=link).json()["id"]
+    assert c.delete(f"/agenda/anexos/{anexo}", headers=h).status_code == 404
+    assert c.get(f"/agenda/anexos/{anexo}", headers=h).status_code == 404
+
+
+def test_conversa_e_individual_ate_pro_admin(mundo):
+    m = mundo
+    cid = m["c"].post("/ia/conversas", headers=m["h_a"], json={"primeira_pergunta": "oi"}).json()["id"]
+    assert m["c"].get(f"/ia/conversas/{cid}", headers=m["h_a"]).status_code == 200
+    assert m["c"].get(f"/ia/conversas/{cid}", headers=m["h_admin"]).status_code == 404
+    assert m["c"].delete(f"/ia/conversas/{cid}", headers=m["h_b"]).status_code == 404
+    assert cid not in [c["id"] for c in m["c"].get("/ia/conversas", headers=m["h_b"]).json()]
+    assert cid not in [c["id"] for c in m["c"].get("/ia/conversas", headers=m["h_admin"]).json()]
+
+
+def test_admin_ve_conversa_sem_dono(mundo):
+    from cupcam.ia import conversas
+
+    m = mundo
+    cid = conversas.criar_conversa("antiga")
+    assert cid in [c["id"] for c in m["c"].get("/ia/conversas", headers=m["h_admin"]).json()]
+    assert m["c"].get(f"/ia/conversas/{cid}", headers=m["h_a"]).status_code == 404
+
+
+def test_lista_e_plano_so_do_criador(mundo):
+    from cupcam.planejamento import planos
+    from cupcam.questoes import listas, repositorio
+
+    m = mundo
+    ids = [
+        repositorio.gravar_questao({
+            "vestibular": "enem", "ano": 2019, "numero": n, "area": "matematica",
+            "materia": "Matemática", "enunciado": f"Questão {n}",
+            "alternativas": [{"letra": l, "texto": l, "imagem_id": None} for l in "ABCD"],
+            "gabarito": "C", "fonte_dataset": "enem.dev", "imagem_ids": [],
+        })
+        for n in (1, 2, 3)
+    ]
+    lista_id = listas.criar_lista("Lista do A", ids, professor_id=m["a"])
+    campos = {
+        "objetivos": ["Explicar"],
+        "metodologia": [{"etapa": "A", "minutos": 10, "descricao": "d"}],
+        "recomendacoes": [{"texto": "Retome", "base": "onde_parou"}],
+    }
+    plano_id = planos.criar_plano(m["t1"], "Tema do A", campos, professor_id=m["a"])["id"]
+    assert m["c"].get(f"/listas/{lista_id}", headers=m["h_a"]).status_code == 200
+    assert m["c"].get(f"/listas/{lista_id}", headers=m["h_b"]).status_code == 404
+    assert m["c"].get(f"/planos-de-aula/{plano_id}", headers=m["h_a"]).status_code == 200
+    assert m["c"].get(f"/planos-de-aula/{plano_id}", headers=m["h_b"]).status_code == 404
+    assert m["c"].get(f"/planos-de-aula/{plano_id}/roteiro", headers=m["h_b"]).status_code == 404
+    assert m["c"].get(f"/listas/{lista_id}", headers=m["h_coord"]).status_code == 403

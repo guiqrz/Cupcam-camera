@@ -132,3 +132,8 @@ ROTAS_SEM_PAPEL = frozenset(
         ("GET", "/resumo-aluno/formatos"),
     }
 )
+
+
+def exigir_do_criador(escopo, tabela, linha_id, detalhe):
+    """Lembrete, evento, conversa, lista ou plano de outra conta = 404 `detalhe`."""
+    _negar_se(not esc.pode_ver_do_criador(escopo, tabela, linha_id), detalhe)

@@ -106,6 +106,7 @@ from cupcam.web.camera_control import CameraJaRodando
 from cupcam.gestao.escopo import Escopo
 from cupcam.web.permissoes import (
     exigir_aluno_visivel,
+    exigir_do_criador,
     exigir_aula_editavel,
     exigir_aula_visivel,
     exigir_sessao_visivel,
@@ -1305,7 +1306,7 @@ def visao_geral(semana: str | None = None, escopo: Escopo = Depends(lado_profess
     # A ordem continua importando pelo mesmo motivo de antes: listar() migra o
     # banco, e montar_visao_geral le' tabelas que a migracao pode acabar de criar.
     with banco.get_connection() as conn:
-        lembretes = gestao_lembretes.listar(conn=conn)
+        lembretes = gestao_lembretes.listar(conn=conn, escopo=escopo)
         dados = consultas.montar_visao_geral(
             conn=conn, semana=semana, professor_id=escopo.professor_filtrado
         )
@@ -1335,7 +1336,7 @@ def visao_geral_numeros(escopo: Escopo = Depends(lado_professor)):
     # listar() migra o banco antes de ler, e montar_numeros_gerais le' tabelas
     # que a migracao pode acabar de criar.
     with banco.get_connection() as conn:
-        lembretes = gestao_lembretes.listar(conn=conn)
+        lembretes = gestao_lembretes.listar(conn=conn, escopo=escopo)
         dados = consultas.montar_numeros_gerais(
             conn=conn, professor_id=escopo.professor_filtrado
         )
@@ -2398,23 +2399,25 @@ def remover_anexo_da_aula(id_aula: int, data: str | None = None, escopo: Escopo 
 
 @app.get("/lembretes")
 @_uma_conexao_por_requisicao
-def listar_lembretes():
+def listar_lembretes(escopo: Escopo = Depends(qualquer_papel)):
     """Todos os lembretes: abertos primeiro, mais recentes no topo."""
-    return gestao_lembretes.listar()
+    return gestao_lembretes.listar(escopo=escopo)
 
 
 @app.post("/lembretes", status_code=201)
-def criar_lembrete(corpo: NovoLembrete):
+def criar_lembrete(corpo: NovoLembrete, escopo: Escopo = Depends(qualquer_papel)):
     """Cria um lembrete. Texto em branco -> 422 (o model ja barra antes daqui)."""
     try:
-        lembrete_id = gestao_lembretes.criar(corpo.texto, corpo.data)
+        lembrete_id = gestao_lembretes.criar(
+            corpo.texto, corpo.data, professor_id=escopo.usuario_id
+        )
     except gestao_lembretes.TextoVazioError as erro:
         raise HTTPException(status_code=422, detail=str(erro))
     return {"id": lembrete_id}
 
 
 @app.patch("/lembretes/{lembrete_id}")
-def editar_lembrete(lembrete_id: int, corpo: LembreteEditado):
+def editar_lembrete(lembrete_id: int, corpo: LembreteEditado, escopo: Escopo = Depends(qualquer_papel)):
     """Altera SO' os campos enviados. Lembrete inexistente -> 404; texto em
     branco -> 422.
 
@@ -2424,6 +2427,7 @@ def editar_lembrete(lembrete_id: int, corpo: LembreteEditado):
     Sem essa distincao, marcar como feito limparia o prazo do lembrete — o
     Pydantic entrega None nos dois casos.
     """
+    exigir_do_criador(escopo, "lembretes", lembrete_id, f"lembrete {lembrete_id} nao existe.")
     data = (
         corpo.data
         if "data" in corpo.model_fields_set
@@ -2441,8 +2445,9 @@ def editar_lembrete(lembrete_id: int, corpo: LembreteEditado):
 
 
 @app.delete("/lembretes/{lembrete_id}")
-def excluir_lembrete(lembrete_id: int):
+def excluir_lembrete(lembrete_id: int, escopo: Escopo = Depends(qualquer_papel)):
     """Apaga o lembrete. Lembrete inexistente -> 404."""
+    exigir_do_criador(escopo, "lembretes", lembrete_id, f"lembrete {lembrete_id} nao existe.")
     if not gestao_lembretes.remover(lembrete_id):
         raise HTTPException(status_code=404, detail=f"lembrete {lembrete_id} nao existe.")
     return {"id": lembrete_id}
@@ -2799,22 +2804,25 @@ def estado_camera():
 
 @app.get("/ia/conversas")
 @_uma_conexao_por_requisicao
-def listar_conversas_do_assistente():
+def listar_conversas_do_assistente(escopo: Escopo = Depends(qualquer_papel)):
     """Conversas do professor, da mais recente pra mais antiga."""
-    return ia_conversas.listar_conversas()
+    return ia_conversas.listar_conversas(escopo=escopo)
 
 
 @app.post("/ia/conversas")
-def criar_conversa_do_assistente(corpo: NovaConversa):
+def criar_conversa_do_assistente(corpo: NovaConversa, escopo: Escopo = Depends(qualquer_papel)):
     """Cria a conversa. O titulo sai da primeira pergunta, cortado."""
-    conversa_id = ia_conversas.criar_conversa(corpo.primeira_pergunta)
+    conversa_id = ia_conversas.criar_conversa(
+        corpo.primeira_pergunta, professor_id=escopo.usuario_id
+    )
     return ia_conversas.buscar_conversa(conversa_id)
 
 
 @app.get("/ia/conversas/{conversa_id}")
 @_uma_conexao_por_requisicao
-def buscar_conversa_do_assistente(conversa_id: int):
+def buscar_conversa_do_assistente(conversa_id: int, escopo: Escopo = Depends(qualquer_papel)):
     """Conversa com as mensagens em ordem cronologica. 404 se nao existir."""
+    exigir_do_criador(escopo, "conversas", conversa_id, f"conversa {conversa_id} nao existe")
     conversa = ia_conversas.buscar_conversa(conversa_id)
     if conversa is None:
         raise HTTPException(status_code=404, detail=f"conversa {conversa_id} nao existe")
@@ -2822,8 +2830,9 @@ def buscar_conversa_do_assistente(conversa_id: int):
 
 
 @app.delete("/ia/conversas/{conversa_id}")
-def apagar_conversa_do_assistente(conversa_id: int):
+def apagar_conversa_do_assistente(conversa_id: int, escopo: Escopo = Depends(qualquer_papel)):
     """Apaga a conversa e as mensagens dela. 404 se nao existir."""
+    exigir_do_criador(escopo, "conversas", conversa_id, f"conversa {conversa_id} nao existe")
     if not ia_conversas.apagar_conversa(conversa_id):
         raise HTTPException(status_code=404, detail=f"conversa {conversa_id} nao existe")
     return {"apagada": True}
@@ -2835,6 +2844,7 @@ async def perguntar_ao_assistente(
     pergunta: str = Form(...),
     sessao_ids: str = Form(default=""),
     anexos: list[UploadFile] = File(default=[]),
+    escopo: Escopo = Depends(qualquer_papel),
 ):
     """Pergunta do professor: grava, consulta o modelo e grava a resposta.
 
@@ -2844,6 +2854,7 @@ async def perguntar_ao_assistente(
 
     503 sem chave: capacidade nao configurada, nao bug — o resto do app funciona.
     """
+    exigir_do_criador(escopo, "conversas", conversa_id, f"conversa {conversa_id} nao existe")
     if ia_conversas.buscar_conversa(conversa_id) is None:
         raise HTTPException(status_code=404, detail=f"conversa {conversa_id} nao existe")
 
@@ -2975,7 +2986,7 @@ async def perguntar_ao_assistente(
 
 
 @app.get("/ia/config")
-def ler_configuracao_da_ia():
+def ler_configuracao_da_ia(escopo: Escopo = Depends(qualquer_papel)):
     """Modelo ativo, lista curada e se ha chave no servidor."""
     return {
         "modelo": ia_preferencias.ler_modelo(),
@@ -2985,7 +2996,7 @@ def ler_configuracao_da_ia():
 
 
 @app.put("/ia/config")
-def trocar_modelo_da_ia(corpo: TrocaDeModelo):
+def trocar_modelo_da_ia(corpo: TrocaDeModelo, escopo: Escopo = Depends(so_admin)):
     """Troca o modelo. Vale na proxima pergunta, sem reiniciar a API."""
     try:
         ia_preferencias.gravar_modelo(corpo.modelo)
@@ -3081,7 +3092,8 @@ def preparacao_da_semana(turma_id: int | None = None, data: str | None = None, e
 @app.get("/agenda")
 @_uma_conexao_por_requisicao
 def listar_agenda(
-    inicio: str, fim: str, turma_id: int | None = None, incluir_pessoais: bool = True
+    inicio: str, fim: str, turma_id: int | None = None, incluir_pessoais: bool = True,
+    escopo: Escopo = Depends(qualquer_papel),
 ):
     """Eventos entre `inicio` e `fim` (inclusive), em ordem de data.
 
@@ -3092,14 +3104,15 @@ def listar_agenda(
     """
     try:
         return gestao_agenda.listar_eventos(
-            inicio, fim, turma_id=turma_id, incluir_pessoais=incluir_pessoais
+            inicio, fim, turma_id=turma_id, incluir_pessoais=incluir_pessoais,
+            escopo=escopo,
         )
     except gestao_agenda.ErroDeAgenda as erro:
         raise HTTPException(status_code=422, detail=str(erro)) from erro
 
 
 @app.post("/agenda/eventos", status_code=201)
-def criar_evento_da_agenda(corpo: EventoDaAgenda):
+def criar_evento_da_agenda(corpo: EventoDaAgenda, escopo: Escopo = Depends(qualquer_papel)):
     """Cria um evento. Validacao -> 422 com a mensagem no detail."""
     try:
         evento_id = gestao_agenda.criar_evento(
@@ -3109,6 +3122,7 @@ def criar_evento_da_agenda(corpo: EventoDaAgenda):
             turma_id=corpo.turma_id,
             aula_id=corpo.aula_id,
             descricao=corpo.descricao,
+            professor_id=escopo.usuario_id,
         )
     except gestao_agenda.ErroDeAgenda as erro:
         raise HTTPException(status_code=422, detail=str(erro)) from erro
@@ -3116,11 +3130,12 @@ def criar_evento_da_agenda(corpo: EventoDaAgenda):
 
 
 @app.put("/agenda/eventos/{evento_id}")
-def editar_evento_da_agenda(evento_id: int, corpo: EventoDaAgenda):
+def editar_evento_da_agenda(evento_id: int, corpo: EventoDaAgenda, escopo: Escopo = Depends(qualquer_papel)):
     """Substitui os campos do evento. Inexistente -> 404.
 
     Substituicao TOTAL, como os outros PUT do projeto: omitir um campo o limpa.
     """
+    exigir_do_criador(escopo, "agenda_eventos", evento_id, f"evento {evento_id} nao encontrado")
     try:
         achou = gestao_agenda.editar_evento(
             evento_id,
@@ -3141,8 +3156,9 @@ def editar_evento_da_agenda(evento_id: int, corpo: EventoDaAgenda):
 
 
 @app.delete("/agenda/eventos/{evento_id}")
-def apagar_evento_da_agenda(evento_id: int):
+def apagar_evento_da_agenda(evento_id: int, escopo: Escopo = Depends(qualquer_papel)):
     """Apaga o evento e os anexos dele. Inexistente -> 404."""
+    exigir_do_criador(escopo, "agenda_eventos", evento_id, f"evento {evento_id} nao encontrado")
     if not gestao_agenda.apagar_evento(evento_id):
         raise HTTPException(
             status_code=404, detail=f"evento {evento_id} nao encontrado"
@@ -3151,13 +3167,14 @@ def apagar_evento_da_agenda(evento_id: int):
 
 
 @app.post("/agenda/eventos/{evento_id}/anexos", status_code=201)
-async def anexar_na_agenda(evento_id: int, arquivo: UploadFile = File(...)):
+async def anexar_na_agenda(evento_id: int, arquivo: UploadFile = File(...), escopo: Escopo = Depends(qualquer_papel)):
     """Anexa um arquivo ao evento. Evento inexistente -> 404.
 
     O arquivo vira BLOB no SQLite e nunca toca o disco — mesma forma do anexo
     da aula (ver salvar_anexo_da_aula). O limite de tamanho e' o do corpo da
     requisicao, aplicado pelo middleware.
     """
+    exigir_do_criador(escopo, "agenda_eventos", evento_id, f"evento {evento_id} nao encontrado")
     if gestao_agenda.buscar_evento(evento_id) is None:
         raise HTTPException(
             status_code=404, detail=f"evento {evento_id} nao encontrado"
@@ -3185,13 +3202,14 @@ async def anexar_na_agenda(evento_id: int, arquivo: UploadFile = File(...)):
 
 
 @app.post("/agenda/eventos/{evento_id}/links", status_code=201)
-def anexar_link_na_agenda(evento_id: int, corpo: LinkDoAnexo):
+def anexar_link_na_agenda(evento_id: int, corpo: LinkDoAnexo, escopo: Escopo = Depends(qualquer_papel)):
     """Anexa um LINK ao evento. Evento inexistente -> 404, link invalido -> 422.
 
     Rota separada do upload de arquivo de proposito: uma recebe multipart e a
     outra JSON, e juntar as duas num endpoint so' obrigaria a tela a montar um
     multipart pra mandar uma string.
     """
+    exigir_do_criador(escopo, "agenda_eventos", evento_id, f"evento {evento_id} nao encontrado")
     try:
         anexo_id = gestao_agenda.anexar_link(evento_id, corpo.url, corpo.nome)
     except gestao_agenda.ErroDeAgenda as erro:
@@ -3206,12 +3224,13 @@ def anexar_link_na_agenda(evento_id: int, corpo: LinkDoAnexo):
 
 @app.get("/agenda/eventos/{evento_id}/anexos")
 @_uma_conexao_por_requisicao
-def listar_anexos_da_agenda(evento_id: int):
+def listar_anexos_da_agenda(evento_id: int, escopo: Escopo = Depends(qualquer_papel)):
     """Anexos do evento — arquivos e links juntos. Evento inexistente -> 404.
 
     Nao devolve o BLOB: `eh_link` diz a' tela se o clique abre o endereco ou
     baixa o arquivo por /agenda/anexos/{id}.
     """
+    exigir_do_criador(escopo, "agenda_eventos", evento_id, f"evento {evento_id} nao encontrado")
     if gestao_agenda.buscar_evento(evento_id) is None:
         raise HTTPException(
             status_code=404, detail=f"evento {evento_id} nao encontrado"
@@ -3219,13 +3238,26 @@ def listar_anexos_da_agenda(evento_id: int):
     return gestao_agenda.listar_anexos(evento_id)
 
 
+def _exigir_anexo_da_agenda_proprio(escopo, anexo_id):
+    """Anexo de evento de outra conta = 404, igual a anexo inexistente."""
+    with banco.get_connection() as conn:
+        linha = conn.execute(
+            "SELECT evento_id FROM agenda_anexos WHERE id = ?", (anexo_id,)
+        ).fetchone()
+    detalhe = f"anexo {anexo_id} nao encontrado"
+    if linha is None:
+        raise HTTPException(status_code=404, detail=detalhe)
+    exigir_do_criador(escopo, "agenda_eventos", linha["evento_id"], detalhe)
+
+
 @app.get("/agenda/anexos/{anexo_id}")
-def baixar_anexo_da_agenda(anexo_id: int):
+def baixar_anexo_da_agenda(anexo_id: int, escopo: Escopo = Depends(qualquer_papel)):
     """Baixa um anexo. Inexistente -> 404, anexo que e' LINK -> 409.
 
     Link nao tem bytes pra devolver: quem tenta baixar um esta usando a rota
     errada, e 409 diz isso — 404 mentiria que o anexo nao existe.
     """
+    _exigir_anexo_da_agenda_proprio(escopo, anexo_id)
     with banco.get_connection() as conn:
         linha = conn.execute(
             "SELECT nome, tipo, conteudo, url FROM agenda_anexos WHERE id = ?",
@@ -3251,8 +3283,9 @@ def baixar_anexo_da_agenda(anexo_id: int):
 
 
 @app.delete("/agenda/anexos/{anexo_id}")
-def apagar_anexo_da_agenda(anexo_id: int):
+def apagar_anexo_da_agenda(anexo_id: int, escopo: Escopo = Depends(qualquer_papel)):
     """Apaga um anexo. Inexistente -> 404."""
+    _exigir_anexo_da_agenda_proprio(escopo, anexo_id)
     with banco.get_connection() as conn:
         existe = conn.execute(
             "SELECT 1 FROM agenda_anexos WHERE id = ?", (anexo_id,)
@@ -3444,7 +3477,7 @@ def _nome_do_arquivo(titulo, extensao, sufixo="", prefixo="material"):
 
 
 @app.post("/ia/exportar")
-def exportar_material(corpo: dict = Body(...)):
+def exportar_material(corpo: dict = Body(...), escopo: Escopo = Depends(lado_professor)):
     """Transforma o material escrito no chat em .pptx, PDF ou PDF de slides.
 
     Recebe o TEXTO pronto, e nao um id de sessao ou turma: o professor le' e
@@ -3505,7 +3538,8 @@ class AtualizarQuestoesDaLista(BaseModel):
 
 @app.get("/listas/{lista_id}")
 @_uma_conexao_por_requisicao
-def buscar_lista_de_exercicios(lista_id: int):
+def buscar_lista_de_exercicios(lista_id: int, escopo: Escopo = Depends(lado_professor)):
+    exigir_do_criador(escopo, "listas_exercicios", lista_id, f"lista {lista_id} nao existe")
     lista = listas_exercicios.buscar_lista(lista_id)
     if lista is None:
         raise HTTPException(status_code=404, detail=f"lista {lista_id} nao existe")
@@ -3514,7 +3548,8 @@ def buscar_lista_de_exercicios(lista_id: int):
 
 @app.patch("/listas/{lista_id}")
 @_uma_conexao_por_requisicao
-def atualizar_lista_de_exercicios(lista_id: int, corpo: AtualizarQuestoesDaLista):
+def atualizar_lista_de_exercicios(lista_id: int, corpo: AtualizarQuestoesDaLista, escopo: Escopo = Depends(lado_professor)):
+    exigir_do_criador(escopo, "listas_exercicios", lista_id, f"lista {lista_id} nao existe")
     lista = listas_exercicios.buscar_lista(lista_id)
     if lista is None:
         raise HTTPException(status_code=404, detail=f"lista {lista_id} nao existe")
@@ -3564,7 +3599,7 @@ _PARTES_DO_ARQUIVO_DA_LISTA = {"lista", "gabarito"}
 
 @app.get("/listas/{lista_id}/arquivo")
 @_uma_conexao_por_requisicao
-def baixar_arquivo_da_lista(lista_id: int, formato: str, parte: str):
+def baixar_arquivo_da_lista(lista_id: int, formato: str, parte: str, escopo: Escopo = Depends(lado_professor)):
     """PDF ou Word da lista/gabarito, montado SO' do banco de questoes (Task 9).
 
     Nunca le' o texto da conversa: busca a lista, pega os ids das questoes NO
@@ -3572,6 +3607,7 @@ def baixar_arquivo_da_lista(lista_id: int, formato: str, parte: str):
     §9) e monta o arquivo com `questoes_por_id`, a mesma fonte que a
     ferramenta do Cup AI usa pra montar a lista.
     """
+    exigir_do_criador(escopo, "listas_exercicios", lista_id, f"lista {lista_id} nao existe")
     if formato not in _FORMATOS_DO_ARQUIVO_DA_LISTA:
         validos = ", ".join(f"'{f}'" for f in sorted(_FORMATOS_DO_ARQUIVO_DA_LISTA))
         raise HTTPException(status_code=400, detail=f"formato inválido: use {validos}")
@@ -3630,14 +3666,16 @@ def _plano_ou_404(plano_id):
 
 @app.get("/planos-de-aula/{plano_id}")
 @_uma_conexao_por_requisicao
-def buscar_plano_de_aula(plano_id: int):
+def buscar_plano_de_aula(plano_id: int, escopo: Escopo = Depends(lado_professor)):
+    exigir_do_criador(escopo, "planos_de_aula", plano_id, f"plano {plano_id} nao existe")
     return _plano_ou_404(plano_id)
 
 
 @app.get("/planos-de-aula/{plano_id}/arquivo")
 @_uma_conexao_por_requisicao
-def baixar_arquivo_do_plano(plano_id: int, formato: str):
+def baixar_arquivo_do_plano(plano_id: int, formato: str, escopo: Escopo = Depends(lado_professor)):
     """Word ou PDF montado SO' dos campos salvos, nunca do texto da conversa."""
+    exigir_do_criador(escopo, "planos_de_aula", plano_id, f"plano {plano_id} nao existe")
     if formato not in _ARQUIVOS_DO_PLANO:
         raise HTTPException(status_code=422, detail="formato inválido: use 'pdf' ou 'docx'")
     plano = _plano_ou_404(plano_id)
@@ -3651,8 +3689,9 @@ def baixar_arquivo_do_plano(plano_id: int, formato: str):
 
 
 @app.post("/planos-de-aula/{plano_id}/agenda")
-def gravar_plano_na_agenda(plano_id: int, corpo: GravarPlanoNaAgenda):
+def gravar_plano_na_agenda(plano_id: int, corpo: GravarPlanoNaAgenda, escopo: Escopo = Depends(lado_professor)):
     """Grava o plano no encontro (aula, data) da turma. 409 pede confirmacao."""
+    exigir_do_criador(escopo, "planos_de_aula", plano_id, f"plano {plano_id} nao existe")
     try:
         agenda_do_plano.gravar_na_agenda(plano_id, corpo.substituir)
     except agenda_do_plano.PlanoInexistenteError:
@@ -3684,12 +3723,13 @@ def _roteiro_ou_404(plano_id):
 
 
 @app.post("/planos-de-aula/{plano_id}/roteiro")
-def gerar_roteiro_do_plano(plano_id: int):
+def gerar_roteiro_do_plano(plano_id: int, escopo: Escopo = Depends(lado_professor)):
     """Gera (ou gera de novo) o roteiro. Pode levar ~40s quando o Gemini insiste.
 
     O anterior so' e' substituido depois que o novo validou: falha aqui nunca
     deixa o professor sem roteiro.
     """
+    exigir_do_criador(escopo, "planos_de_aula", plano_id, f"plano {plano_id} nao existe")
     try:
         return roteiros_de_aula.gerar_e_salvar(plano_id)
     except roteiros_de_aula.PlanoInexistenteError:
@@ -3709,15 +3749,17 @@ def gerar_roteiro_do_plano(plano_id: int):
 
 @app.get("/planos-de-aula/{plano_id}/roteiro")
 @_uma_conexao_por_requisicao
-def buscar_roteiro_do_plano(plano_id: int):
+def buscar_roteiro_do_plano(plano_id: int, escopo: Escopo = Depends(lado_professor)):
+    exigir_do_criador(escopo, "planos_de_aula", plano_id, f"plano {plano_id} nao existe")
     _plano_ou_404(plano_id)
     return _roteiro_ou_404(plano_id)
 
 
 @app.get("/planos-de-aula/{plano_id}/roteiro/arquivo")
 @_uma_conexao_por_requisicao
-def baixar_arquivo_do_roteiro(plano_id: int, formato: str):
+def baixar_arquivo_do_roteiro(plano_id: int, formato: str, escopo: Escopo = Depends(lado_professor)):
     """Word ou PDF montado SO' do roteiro salvo."""
+    exigir_do_criador(escopo, "planos_de_aula", plano_id, f"plano {plano_id} nao existe")
     if formato not in _ARQUIVOS_DO_ROTEIRO:
         raise HTTPException(status_code=422, detail="formato inválido: use 'pdf' ou 'docx'")
     plano = _plano_ou_404(plano_id)

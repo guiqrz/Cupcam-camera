@@ -5,7 +5,6 @@ dependencias de papel). Rota nova sem sessao = este teste vermelho, em vez de
 uma rota que devolve dado de todo mundo pra qualquer conta.
 """
 
-import pytest
 from fastapi.routing import APIRoute
 
 import cupcam.web.api as api
@@ -36,7 +35,6 @@ def _rotas_sem_sessao():
     return faltando
 
 
-@pytest.mark.xfail(strict=True, reason="rotas ganham papel nas tasks 4-8 do plano")
 def test_toda_rota_de_dados_exige_sessao():
     faltando = _rotas_sem_sessao()
     assert faltando == [], f"rotas sem sessao: {faltando}"

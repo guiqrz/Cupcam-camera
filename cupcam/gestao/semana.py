@@ -135,7 +135,7 @@ def montar_semana(turma_id=None, referencia=None, escopo=None):
     #
     # Uma consulta pro periodo inteiro, em vez de uma por dia.
     eventos = agenda.listar_eventos(
-        segunda.isoformat(), domingo.isoformat(), turma_id=turma_id
+        segunda.isoformat(), domingo.isoformat(), turma_id=turma_id, escopo=escopo
     )
 
     eventos_por_data = {}

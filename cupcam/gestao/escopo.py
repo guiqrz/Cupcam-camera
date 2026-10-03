@@ -176,3 +176,23 @@ def pode_ver_aluno(escopo, ra):
     if not escopo.e_professor:
         return True
     return linha["turma_id"] in turmas_do_professor(escopo.usuario_id)
+
+
+# Tabelas de dono-criador: cada conta ve so' o que criou (ver filtro_do_criador).
+# Lista fechada porque o nome entra no SQL por f-string: nada de fora passa.
+TABELAS_DO_CRIADOR = frozenset(
+    {"lembretes", "agenda_eventos", "conversas", "listas_exercicios", "planos_de_aula"}
+)
+
+
+def pode_ver_do_criador(escopo, tabela, linha_id):
+    """A linha `linha_id` de `tabela` existe e e' de quem pede?"""
+    if tabela not in TABELAS_DO_CRIADOR:
+        raise ValueError(f"tabela sem dono-criador: {tabela}")
+    clausula, parametros = filtro_do_criador(escopo)
+    with get_connection() as conn:
+        linha = conn.execute(
+            f"SELECT 1 FROM {tabela} WHERE id = ? AND {clausula}",
+            (linha_id, *parametros),
+        ).fetchone()
+    return linha is not None

@@ -7,6 +7,7 @@ mais recentes vai pro modelo — ver JANELA_MENSAGENS.
 
 import json
 
+from cupcam.gestao import escopo as esc
 from cupcam.persistencia.banco import conexao_compartilhada, get_connection
 from cupcam.planejamento import planos as planos_de_aula
 from cupcam.questoes import listas as listas_exercicios
@@ -34,7 +35,7 @@ def titulo_da_pergunta(pergunta):
     return limpo[: TITULO_MAX_CARACTERES - 1] + "…"
 
 
-def criar_conversa(primeira_pergunta):
+def criar_conversa(primeira_pergunta, professor_id=None):
     """Cria a conversa e devolve o id. Nao grava mensagem — quem faz e' a rota.
 
     datetime('now', 'localtime') no proprio SQL, como todas as escritas deste
@@ -43,19 +44,30 @@ def criar_conversa(primeira_pergunta):
     """
     with get_connection() as conn:
         cursor = conn.execute(
-            "INSERT INTO conversas (titulo, criada_em, atualizada_em) "
-            "VALUES (?, datetime('now', 'localtime'), datetime('now', 'localtime'))",
-            (titulo_da_pergunta(primeira_pergunta),),
+            "INSERT INTO conversas (titulo, criada_em, atualizada_em, professor_id) "
+            "VALUES (?, datetime('now', 'localtime'), datetime('now', 'localtime'), ?)",
+            (titulo_da_pergunta(primeira_pergunta), professor_id),
         )
         return cursor.lastrowid
 
 
-def listar_conversas():
-    """Conversas da mais recentemente movimentada pra mais antiga."""
+def listar_conversas(escopo=None):
+    """Conversas da mais recentemente movimentada pra mais antiga.
+
+    `escopo` (papeis, 03/10/2026): so' as conversas de quem pede -- sempre
+    individuais, inclusive pro admin (que ve tambem as sem dono, de antes da
+    migracao 28). None = todas.
+    """
+    onde, parametros = "", ()
+    if escopo is not None:
+        clausula, parametros = esc.filtro_do_criador(escopo)
+        onde = "WHERE " + clausula + " "
     with get_connection() as conn:
         linhas = conn.execute(
             "SELECT id, titulo, atualizada_em FROM conversas "
-            "ORDER BY atualizada_em DESC, id DESC"
+            + onde
+            + "ORDER BY atualizada_em DESC, id DESC",
+            parametros,
         ).fetchall()
     return [dict(linha) for linha in linhas]
 

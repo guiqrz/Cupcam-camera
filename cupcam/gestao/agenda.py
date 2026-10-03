@@ -33,6 +33,7 @@ professor tambem tem o que nao e' aula.
 
 import datetime
 
+from cupcam.gestao import escopo as esc
 from cupcam.persistencia.banco import get_connection, inicializar_banco
 
 # Os unicos tipos aceitos. Lista fechada de proposito: cada um tem um efeito
@@ -239,7 +240,7 @@ def _linha_em_dicionario(linha):
     }
 
 
-def listar_eventos(inicio, fim, turma_id=None, incluir_pessoais=True):
+def listar_eventos(inicio, fim, turma_id=None, incluir_pessoais=True, escopo=None):
     """Eventos entre `inicio` e `fim` (inclusive), em ordem de data e hora.
 
     UMA consulta pro periodo inteiro, nunca uma por dia. Contra o Turso cada
@@ -249,6 +250,8 @@ def listar_eventos(inicio, fim, turma_id=None, incluir_pessoais=True):
     `incluir_pessoais` traz junto os eventos sem turma. Ligado por padrao
     porque, olhando uma semana, o professor quer ver a reuniao das 16h ao lado
     das aulas; a tela de UMA turma e' que pode querer desligar.
+
+    `escopo` (papeis, 03/10/2026): so' os eventos de quem pede. None = todos.
     """
     inicializar_banco()
     de = _validar_data(inicio)
@@ -267,6 +270,11 @@ def listar_eventos(inicio, fim, turma_id=None, incluir_pessoais=True):
         parametros.append(turma_id)
     elif not incluir_pessoais:
         condicoes.append("e.turma_id IS NOT NULL")
+
+    if escopo is not None:
+        clausula, extra = esc.filtro_do_criador(escopo, "e.professor_id")
+        condicoes.append(clausula)
+        parametros.extend(extra)
 
     with get_connection() as conn:
         linhas = conn.execute(
@@ -297,10 +305,12 @@ def buscar_evento(evento_id):
     return _linha_em_dicionario(linha) if linha else None
 
 
-def criar_evento(data, tipo, titulo, turma_id=None, aula_id=None, descricao=""):
+def criar_evento(data, tipo, titulo, turma_id=None, aula_id=None, descricao="",
+                 professor_id=None):
     """Cria um evento e devolve o id.
 
     `turma_id` None e' evento PESSOAL — ver o cabecalho do modulo.
+    `professor_id`: quem criou (qualquer papel). None = sem dono (da administracao).
     """
     inicializar_banco()
     dia = _validar_data(data)
@@ -312,8 +322,9 @@ def criar_evento(data, tipo, titulo, turma_id=None, aula_id=None, descricao=""):
         _garantir_coerencia(conn, tipo, turma_id, aula_id)
         cursor = conn.execute(
             """INSERT INTO agenda_eventos
-                   (turma_id, aula_id, data, tipo, titulo, descricao, criado_em)
-               VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                   (turma_id, aula_id, data, tipo, titulo, descricao, criado_em,
+                professor_id)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
             (
                 turma_id,
                 aula_id,
@@ -322,6 +333,7 @@ def criar_evento(data, tipo, titulo, turma_id=None, aula_id=None, descricao=""):
                 titulo,
                 descricao,
                 datetime.datetime.now().isoformat(timespec="seconds"),
+                professor_id,
             ),
         )
         return cursor.lastrowid
