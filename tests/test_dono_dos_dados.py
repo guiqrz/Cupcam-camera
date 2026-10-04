@@ -266,3 +266,24 @@ def test_lista_e_plano_so_do_criador(mundo):
     assert m["c"].get(f"/planos-de-aula/{plano_id}", headers=m["h_b"]).status_code == 404
     assert m["c"].get(f"/planos-de-aula/{plano_id}/roteiro", headers=m["h_b"]).status_code == 404
     assert m["c"].get(f"/listas/{lista_id}", headers=m["h_coord"]).status_code == 403
+
+
+_CAMPOS_DO_PLANO = {
+    "objetivos": ["Explicar"],
+    "metodologia": [{"etapa": "A", "minutos": 10, "descricao": "d"}],
+    "recomendacoes": [{"texto": "Retome", "base": "onde_parou"}],
+}
+
+
+def test_plano_nao_e_gravado_na_aula_de_outro_professor(mundo):
+    """O plano e' do A, mas aponta pra aula do B: gravar na agenda nao pode passar."""
+    from cupcam.gestao import planos as gestao_planos
+    from cupcam.planejamento import planos
+
+    m = mundo
+    plano_id = planos.criar_plano(
+        m["t1"], "Tema", _CAMPOS_DO_PLANO, aula_id=m["aula_b"], data="2026-09-29", professor_id=m["a"]
+    )["id"]
+    resposta = m["c"].post(f"/planos-de-aula/{plano_id}/agenda", headers=m["h_a"], json={"substituir": True})
+    assert resposta.status_code == 404
+    assert gestao_planos.buscar_plano(m["aula_b"], data="2026-09-29") == ""

@@ -2104,7 +2104,12 @@ def listar_aulas_rota(id_turma: int, semana: str | None = None, escopo: Escopo =
     if escopo.e_professor:
         return aulas
     # Coordenacao e admin escolhem o dono na grade: a resposta traz quem e'.
-    return agenda_coordenacao.com_professor(aulas)
+    aulas = agenda_coordenacao.com_professor(aulas)
+    if escopo.e_coordenacao:
+        # Plano e anexo sao preparacao do professor; a coordenacao ve a grade
+        # so' com horario (decisao de 03/10/2026). O admin continua vendo tudo.
+        aulas = [agenda_coordenacao.sem_conteudo_do_professor(aula) for aula in aulas]
+    return aulas
 
 
 @app.post("/admin/turmas/{id_turma}/aulas", status_code=201)
@@ -3706,6 +3711,12 @@ def baixar_arquivo_do_plano(plano_id: int, formato: str, escopo: Escopo = Depend
 def gravar_plano_na_agenda(plano_id: int, corpo: GravarPlanoNaAgenda, escopo: Escopo = Depends(lado_professor)):
     """Grava o plano no encontro (aula, data) da turma. 409 pede confirmacao."""
     exigir_do_criador(escopo, "planos_de_aula", plano_id, f"plano {plano_id} nao existe")
+    # O plano e' dele, mas a AULA onde ele grava tambem precisa ser: senao um
+    # plano apontando pra aula de outro professor sobrescreveria a preparacao
+    # dele (papeis, 03/10/2026).
+    aula_do_plano = (planos_de_aula.buscar_plano(plano_id) or {}).get("aula_id")
+    if aula_do_plano is not None:
+        exigir_aula_visivel(escopo, aula_do_plano)
     try:
         agenda_do_plano.gravar_na_agenda(plano_id, corpo.substituir)
     except agenda_do_plano.PlanoInexistenteError:

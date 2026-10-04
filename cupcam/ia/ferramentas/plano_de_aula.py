@@ -73,10 +73,16 @@ def _salvar_planos_de_aula(argumentos):
         if escopo is not None and not _turma_visivel(escopo, turma_id):
             erros.append(f"turma {turma_id} não existe.")
             continue
+        aula_id = _id_valido(bruto.get("aula_id"))
+        # Papeis: plano so' aponta pra aula do proprio professor (gravar na
+        # agenda escreveria na preparacao de outra pessoa).
+        if escopo is not None and aula_id is not None and not esc.pode_ver_aula(escopo, aula_id):
+            erros.append(f"turma {turma_id}: a aula {aula_id} não é sua.")
+            continue
         try:
             criados.append(planos.criar_plano(
                 turma_id, bruto.get("tema"), bruto.get("campos"),
-                aula_id=_id_valido(bruto.get("aula_id")), data=_texto(bruto.get("data")) or None,
+                aula_id=aula_id, data=_texto(bruto.get("data")) or None,
                 professor_id=esc.dono_para_gravar(),
             ))
         except (planos.TurmaInexistenteError, CamposInvalidosError) as erro:

@@ -171,3 +171,15 @@ def test_professor_nao_cria_aula_em_turma_onde_nao_da_aula(mundo):
     with banco.get_connection() as conn:
         assert conn.execute("SELECT COUNT(*) FROM aulas WHERE turma_id = ?", (t9,)).fetchone()[0] == 0
     assert m["c"].get(f"/admin/turmas/{t9}/fichas", headers=m["h_a"]).status_code == 404
+
+
+def test_grade_da_coordenacao_nao_traz_o_conteudo_do_professor(mundo):
+    """Plano e anexo sao preparacao do professor: a coordenacao ve so' o horario."""
+    m = mundo
+    m["c"].put(f"/admin/aulas/{m['aula_a']}/plano", headers=m["h_a"], json={"texto": "começar pelo experimento"})
+    grade = m["c"].get(f"/admin/turmas/{m['t1']}/aulas", headers=m["h_coord"]).json()
+    for aula in grade:
+        assert not any(campo.startswith(("plano", "anexo", "tem_anexo")) for campo in aula), aula
+    # O admin continua vendo tudo (a agenda dele usa esses campos).
+    grade_admin = m["c"].get(f"/admin/turmas/{m['t1']}/aulas", headers=m["h_admin"]).json()
+    assert "começar pelo experimento" in [a["plano"] for a in grade_admin]

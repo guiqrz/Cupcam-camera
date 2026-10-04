@@ -293,3 +293,20 @@ def test_perguntar_com_transcricao_de_outro_professor_e_recusado(mundo, monkeypa
     )
     assert resposta.status_code == 404
     assert chamou == []
+
+
+def test_cup_ai_nao_cria_plano_apontando_pra_aula_de_outro_professor(mundo):
+    m = mundo
+    campos = {
+        "objetivos": ["Explicar"],
+        "metodologia": [{"etapa": "A", "minutos": 10, "descricao": "d"}],
+        "recomendacoes": [{"texto": "Retome", "base": "onde_parou"}],
+    }
+    with _como(m, "a"):
+        r = ferramentas.executar(
+            "salvar_planos_de_aula",
+            {"planos": [{"turma_id": m["t1"], "tema": "x", "campos": campos, "aula_id": m["aula_b"], "data": "2026-09-29"}]},
+        )
+    assert r["ok"] is False
+    with banco.get_connection() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM planos_de_aula").fetchone()[0] == 0

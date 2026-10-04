@@ -101,3 +101,17 @@ def com_professor(aulas):
         {**aula, "professor_id": donos.get(aula["id"]), "professor": nomes.get(donos.get(aula["id"]))}
         for aula in aulas
     ]
+
+
+# Campos da grade que sao PREPARACAO do professor (plano e material do
+# encontro). A coordenacao nao os recebe -- ver sem_conteudo_do_professor.
+_CAMPOS_DO_PROFESSOR = ("plano", "tem_anexo", "anexo_eh_link")
+
+
+def sem_conteudo_do_professor(aula):
+    """A aula da grade sem plano nem anexo (pra resposta da coordenacao)."""
+    return {
+        campo: valor
+        for campo, valor in aula.items()
+        if campo not in _CAMPOS_DO_PROFESSOR and not campo.startswith("anexo_")
+    }
