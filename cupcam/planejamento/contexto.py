@@ -7,9 +7,9 @@ Leitura pura: nao chama IA e nao grava nada. Tres regras de privacidade
   ela, mas o plano gravado nao pode carrega-la (ver campos.py e o prompt);
 - aula sem registro e' DECLARADA, nunca escondida.
 
-Papeis (03/10/2026): com `escopo`, o professor so' le as proprias aulas e
-sessoes, e a transcricao sai so' das sessoes do dono -- inclusive pro admin,
-que nao le fala de outro professor (CLAUDE.md: transcricao e' so' do professor).
+Papeis (03/10/2026): com `escopo`, o professor so' le as proprias aulas,
+sessoes e falas. O admin le tudo, inclusive a transcricao de qualquer aula
+(decisao do usuario de 03/10/2026).
 """
 
 from datetime import date, timedelta
@@ -102,19 +102,12 @@ def _engajamento(conn, turma_id, professor_id=None):
     return resultado
 
 
-def _transcricao(conn, turma_id, escopo=None):
-    """Falas das ultimas aulas. Com escopo, so' das sessoes de que a conta e' dona.
-
-    Admin entra pelo mesmo corte (dono = ele ou ninguem): ele ve o relatorio de
-    qualquer aula, mas a fala de outro professor nao chega nem a ele.
-    """
+def _transcricao(conn, turma_id, professor_id=None):
+    """Falas das ultimas aulas. Com `professor_id`, so' das sessoes dele."""
     filtro, parametros = "", (turma_id, banco.ESTADO_PRONTA, AULAS_DE_TRANSCRICAO)
-    if escopo is not None:
-        if escopo.e_admin:
-            filtro = f"AND ({SQL_DONO_DA_SESSAO} = ? OR {SQL_DONO_DA_SESSAO} IS NULL) "
-        else:
-            filtro = f"AND {SQL_DONO_DA_SESSAO} = ? "
-        parametros = (turma_id, banco.ESTADO_PRONTA, escopo.usuario_id, AULAS_DE_TRANSCRICAO)
+    if professor_id is not None:
+        filtro = f"AND {SQL_DONO_DA_SESSAO} = ? "
+        parametros = (turma_id, banco.ESTADO_PRONTA, professor_id, AULAS_DE_TRANSCRICAO)
     linhas = conn.execute(
         "SELECT s.iniciada_em, t.texto FROM transcricoes t JOIN sessoes s ON s.id = t.sessao_id "
         "LEFT JOIN aulas a ON a.id = s.aula_id "
@@ -143,7 +136,7 @@ def montar_contexto(turma_id, data=None, hoje=None, escopo=None):
                 return None
             aulas = _aulas_da_turma(conn, turma_id, professor_id)
             engajamento = _engajamento(conn, turma_id, professor_id)
-            transcricao = _transcricao(conn, turma_id, escopo)
+            transcricao = _transcricao(conn, turma_id, professor_id)
         onde_parou, sem_registro = _onde_parou(turma_id, professor_id)
     return {
         "turma_id": turma_id,

@@ -60,10 +60,12 @@ def test_sessao_dono_pela_aula_pela_coluna_e_sem_dono(cenario):
     assert not esc.pode_ver_sessao(c["admin"], 9999)
 
 
-def test_transcricao_admin_so_da_propria_ou_sem_dono(cenario):
+def test_transcricao_admin_ve_todas_coordenacao_nenhuma(cenario):
+    """Decisao do usuario (03/10/2026): o admin ve a transcricao de qualquer aula."""
     c = cenario
     assert esc.pode_ver_transcricao(c["admin"], c["s_auto"])
-    assert not esc.pode_ver_transcricao(c["admin"], c["s_b"])
+    assert esc.pode_ver_transcricao(c["admin"], c["s_b"])
+    assert not esc.pode_ver_transcricao(c["admin"], 9999)
     assert esc.pode_ver_transcricao(c["b"], c["s_b"])
     assert not esc.pode_ver_transcricao(c["a"], c["s_b"])
     assert not esc.pode_ver_transcricao(c["coord"], c["s_auto"])

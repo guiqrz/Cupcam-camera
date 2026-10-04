@@ -52,18 +52,16 @@ def test_sessao_do_modo_automatico_so_admin(mundo):
     assert m["c"].get(f"/sessoes/{m['s_auto']}/relatorio", headers=m["h_a"]).status_code == 404
 
 
-def test_admin_ve_relatorio_mas_nao_transcricao_de_outro_professor(mundo):
+def test_admin_ve_transcricao_de_qualquer_professor(mundo):
+    """Decisao do usuario (03/10/2026): o admin passa pela guarda da transcricao."""
     m = mundo
     c = m["c"]
-    assert c.get(f"/sessoes/{m['s_b']}/relatorio", headers=m["h_admin"]).status_code == 200
-    barrada = c.get(f"/sessoes/{m['s_b']}/transcricao", headers=m["h_admin"])
+    # Passa pela guarda; o 404 que sobra e' o da propria rota (aula sem audio).
+    resposta = c.get(f"/sessoes/{m['s_b']}/transcricao", headers=m["h_admin"])
+    assert resposta.json()["detail"] == f"sessao {m['s_b']} nao tem transcricao"
+    # Outro professor continua barrado na guarda.
+    barrada = c.get(f"/sessoes/{m['s_b']}/transcricao", headers=m["h_a"])
     assert barrada.json()["detail"] == f"sessao {m['s_b']} nao encontrada"
-    assert c.get(f"/sessoes/{m['s_b']}/audio", headers=m["h_admin"]).json()["detail"] == (
-        f"sessao {m['s_b']} nao encontrada"
-    )
-    # Sessao sem dono passa pela guarda; o 404 que sobra e' o da propria rota.
-    liberada = c.get(f"/sessoes/{m['s_auto']}/transcricao", headers=m["h_admin"])
-    assert liberada.json()["detail"] == f"sessao {m['s_auto']} nao tem transcricao"
 
 
 def test_sessao_de_outro_responde_igual_a_inexistente(mundo):

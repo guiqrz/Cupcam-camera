@@ -212,13 +212,14 @@ def test_planejamento_do_professor_so_com_as_falas_dele(mundo):
     assert _trechos(r) == ["fala do A"]
 
 
-def test_planejamento_do_admin_nao_le_fala_de_outro_professor(mundo):
+def test_planejamento_do_admin_le_as_falas_da_turma(mundo):
+    """Decisao do usuario (03/10/2026): o admin ve a transcricao de qualquer aula."""
     m = mundo
     _transcricoes(m)
     with _como(m, "admin"):
         r = ferramentas.executar("preparar_planejamento", {"turma_ids": [m["t1"]], "tema": "Frações"})
-    assert "fala do B" not in _trechos(r)
-    assert "fala sem dono" in _trechos(r)
+    # AULAS_DE_TRANSCRICAO = 2: as duas mais recentes da turma, de qualquer dono.
+    assert _trechos(r) == ["fala do B", "fala sem dono"]
 
 
 def test_planejamento_em_turma_alheia_e_recusado(mundo):

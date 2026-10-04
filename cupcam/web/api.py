@@ -2888,7 +2888,8 @@ async def perguntar_ao_assistente(
         except ValueError:
             raise HTTPException(status_code=400, detail=f"sessao invalida: {bruto!r}")
 
-        # Papeis: a transcricao e' so' do dono da sessao (inclusive pro admin).
+        # Papeis: a transcricao e' do professor dono da sessao e do admin; a
+        # coordenacao nunca (ver escopo.pode_ver_transcricao).
         exigir_transcricao_visivel(escopo, sessao_id)
         aula = consultas.montar_transcricao_da_sessao(sessao_id)
         if aula is None:

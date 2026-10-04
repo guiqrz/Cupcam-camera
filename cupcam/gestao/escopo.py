@@ -5,9 +5,9 @@ perguntam aqui, em vez de cada um reinventar o "e' dele?".
 
 As regras, decididas com o usuario em 03/10/2026:
 
-  - admin ve tudo, com duas excecoes: transcricao/audio de sessao de OUTRO dono
-    (CLAUDE.md do projeto: transcricao e' so' do professor) e conversas do Cup AI
-    de outras contas (sempre individuais);
+  - admin ve tudo, inclusive transcricao/audio de qualquer aula (decisao do
+    usuario em 03/10/2026, respondendo a condicao de parada do CLAUDE.md), com
+    UMA excecao: conversas do Cup AI de outras contas (sempre individuais);
   - professor ve o que e' dele -- aula pelo professor_id, sessao pelo dono
     efetivo (ver SQL_DONO_DA_SESSAO) -- e as turmas/alunos onde da' aula;
   - coordenacao nao ve sessao nem conteudo de aula de ninguem: so' a grade e os
@@ -115,13 +115,15 @@ def pode_ver_sessao(escopo, sessao_id):
 
 
 def pode_ver_transcricao(escopo, sessao_id):
-    """Transcricao e audio: so' o dono -- o admin so' quando o dono e' ele (ou ninguem)."""
-    existe, dono = _dono_da_sessao(sessao_id)
-    if not existe or escopo.e_coordenacao:
-        return False
-    if escopo.e_admin:
-        return dono is None or dono == escopo.usuario_id
-    return dono == escopo.usuario_id
+    """Transcricao e audio: o professor dono e o admin; a coordenacao nunca.
+
+    Mesma regra de pode_ver_sessao, mantida como funcao propria de proposito: e'
+    o dado mais sensivel do sistema (a fala crua do professor), e uma mudanca de
+    regra aqui precisa ser deliberada e testada a parte. O admin ve desde a
+    decisao do usuario de 03/10/2026; a coordenacao segue barrada (CLAUDE.md:
+    nenhuma tela de coordenacao mostra transcricao).
+    """
+    return pode_ver_sessao(escopo, sessao_id)
 
 
 def _dono_da_aula(aula_id):
