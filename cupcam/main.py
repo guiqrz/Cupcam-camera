@@ -413,9 +413,11 @@ def _preparar_ia_visao():
     try:
         analisador = criar_analisador()
     except Exception as erro:
-        # Sem a mensagem: ela pode trazer trecho da chave/requisicao.
+        # Sem a mensagem: ela pode trazer trecho da chave/requisicao. Nem a
+        # janela nem o log afirmam "sem chave" aqui: a chave pode existir, e
+        # dizer a causa errada mandaria o usuario procurar no lugar errado.
         log.warning(f"[ia-visao] nao consegui criar o cliente do Gemini: {type(erro).__name__}")
-        analisador = None
+        return EstadoIaVisao(disponivel=False, motivo_indisponivel="ver cupcam.log"), None
     estado = EstadoIaVisao(disponivel=analisador is not None)
     if analisador is None:
         log.info("[ia-visao] sem GEMINI_API_KEY — tecla i fica indisponivel")
@@ -1081,7 +1083,11 @@ def main():
         if analise_pose is not None:
             analise_pose.encerrar()
         if analise_ia is not None:
-            analise_ia.encerrar()
+            # espera_maxima=0: ninguem usa o resultado da IA no desligamento, e o
+            # launcher mata o processo 10 s depois do pedido de parada (pulando
+            # este finally); esperar ate' 5 s pelo Gemini atrasaria o encerramento
+            # da sessao e o upload. A thread e' daemon, entao nao segura o processo.
+            analise_ia.encerrar(espera_maxima=0)
         if analise_rosto is not None:
             try:
                 analise_rosto.encerrar()

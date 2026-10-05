@@ -110,3 +110,51 @@ def test_montar_linha_com_menos_rotulos_locais_que_caixas():
     veredito = Veredito(10.0, ((0, 0, 1, 1), (5, 5, 6, 6)), (LENDO, None))
     linha = log_comparacao.montar_linha(veredito, ["atento"])
     assert linha["pessoas"][1] == {"indice": 1, "local": None, "ia": None, "atento": None}
+
+
+class _TrabalhadorLento:
+    """Aceita o envio mas so' entrega o veredito numa coleta posterior (como a thread real)."""
+
+    def __init__(self):
+        self.ocupado = False
+        self._pedido = None
+        self._pronto = None
+
+    def enviar(self, frame, caixas, hora_da_foto):
+        self._pedido = (caixas, hora_da_foto)
+        self.ocupado = True
+        return True
+
+    def terminar(self):
+        caixas, hora = self._pedido
+        self._pronto = Veredito(hora, tuple(caixas), tuple(ESCREVENDO for _ in caixas), 2.0, 1300, 60, None)
+        self.ocupado = False
+
+    def coletar(self):
+        pronto, self._pronto = self._pronto, None
+        return pronto
+
+
+def test_log_usa_o_rotulo_local_do_momento_do_envio(tmp_path):
+    caminho = tmp_path / "comparacao.jsonl"
+    estado = _estado_ligado()
+    trabalhador = _TrabalhadorLento()
+    caixas = [(0, 0, 100, 200)]
+    # Na hora da foto a pessoa estava "atento"...
+    rodar_ciclo(estado, trabalhador, lambda: "f", caixas, True, (caixas, ["atento"]), caminho)
+    trabalhador.terminar()
+    # ...e quando a resposta chega, segundos depois, o local ja' diz "desatento".
+    rodar_ciclo(estado, trabalhador, lambda: "f", caixas, True, (caixas, ["desatento"]), caminho)
+
+    linha = json.loads(caminho.read_text(encoding="utf-8"))
+    assert linha["pessoas"][0]["local"] == "atento"
+
+
+def test_sair_do_modo_aula_tira_a_acao_da_tela(tmp_path):
+    estado = _estado_ligado()
+    trabalhador, _ = _trabalhador([ESCREVENDO])
+    caixas = [(0, 0, 100, 200)]
+    caminho = tmp_path / "l.jsonl"
+    rodar_ciclo(estado, trabalhador, lambda: "f", caixas, True, ([], []), caminho)
+    assert rodar_ciclo(estado, trabalhador, lambda: "f", caixas, True, ([], []), caminho) == [ESCREVENDO]
+    assert rodar_ciclo(estado, trabalhador, lambda: "f", caixas, False, ([], []), caminho) == [None]

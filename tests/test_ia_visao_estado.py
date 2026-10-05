@@ -87,3 +87,54 @@ def test_desligar_apaga_o_que_estava_na_tela(relogio):
     estado.alternar()
     estado.alternar()  # religou: o veredito velho nao volta
     assert estado.veredito_vigente() is None
+
+
+def test_indisponivel_por_falha_nao_diz_que_falta_chave():
+    estado = EstadoIaVisao(disponivel=False, motivo_indisponivel="ver cupcam.log")
+    assert estado.texto_status(True) == "IA indisponivel (ver cupcam.log)"
+
+
+def test_desligar_e_religar_com_chamada_em_andamento_descarta_a_resposta(relogio):
+    estado = _ligada()
+    estado.registrar_envio()
+    estado.alternar()
+    estado.alternar()  # religou antes da resposta (pre-desligamento) chegar
+    estado.registrar_veredito(_veredito())
+    assert estado.veredito_vigente() is None
+
+
+def test_veredito_enviado_depois_do_religar_aparece(relogio):
+    estado = _ligada()
+    estado.alternar()
+    estado.alternar()
+    estado.registrar_envio()
+    estado.registrar_veredito(_veredito())
+    assert estado.veredito_vigente() is not None
+
+
+def test_sair_do_modo_aula_apaga_o_que_estava_na_tela(relogio):
+    estado = _ligada()
+    estado.sincronizar_modo(True)
+    estado.registrar_veredito(_veredito())
+    assert estado.veredito_vigente() is not None
+    estado.sincronizar_modo(False)
+    assert estado.veredito_vigente() is None
+    estado.sincronizar_modo(True)  # voltar a Aula nao ressuscita o velho
+    assert estado.veredito_vigente() is None
+
+
+def test_resposta_em_voo_ao_sair_do_modo_aula_e_descartada(relogio):
+    estado = _ligada()
+    estado.sincronizar_modo(True)
+    estado.registrar_envio()
+    estado.sincronizar_modo(False)
+    estado.registrar_veredito(_veredito())
+    estado.sincronizar_modo(True)
+    assert estado.veredito_vigente() is None
+
+
+def test_leitura_local_do_envio_fica_guardada():
+    estado = _ligada()
+    leitura = ([(0, 0, 5, 5)], ["atento"])
+    estado.registrar_envio(leitura)
+    assert estado.leitura_local_do_envio() == leitura

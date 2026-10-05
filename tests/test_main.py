@@ -2463,4 +2463,27 @@ def test_falha_ao_criar_analisador_nao_derruba_a_camera(monkeypatch):
 
     instancias = _rodar_com_ia(monkeypatch, ["f1", "f2"], [True], None, fabrica=fabrica_que_quebra)
     assert len(instancias[0].chamadas_desenhar) == 2
-    assert instancias[0].chamadas_desenhar[-1]["status_ia"] == "IA indisponivel (sem chave)"
+    # A chave EXISTE; so' a criacao do cliente falhou: a janela nao pode
+    # afirmar "sem chave" (mensagem de erro nunca afirma causa desconhecida).
+    assert instancias[0].chamadas_desenhar[-1]["status_ia"] == "IA indisponivel (ver cupcam.log)"
+    with open(m.LOG_PATH, encoding="utf-8") as arquivo:
+        log = arquivo.read()
+    assert "SEGREDO" not in log
+    assert "sem GEMINI_API_KEY" not in log
+    assert "nao consegui criar o cliente do Gemini: RuntimeError" in log
+
+
+def test_encerramento_nao_espera_a_chamada_da_ia_em_andamento(monkeypatch):
+    # O launcher mata o processo 10 s apos o pedido de parada (TerminateProcess
+    # pula o finally): esperar ate' 5 s pelo Gemini atrasaria a sessao e o upload.
+    esperas = []
+    original = m.TrabalhadorEmSegundoPlano.encerrar
+
+    def anotar(self, espera_maxima=5.0):
+        if self._nome == "ia-visao":
+            esperas.append(espera_maxima)
+        return original(self, espera_maxima)
+
+    monkeypatch.setattr(m.TrabalhadorEmSegundoPlano, "encerrar", anotar)
+    _rodar_com_ia(monkeypatch, ["f1"], [True], _AnalisadorFalso())
+    assert esperas == [0]

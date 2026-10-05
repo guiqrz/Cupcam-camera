@@ -16,18 +16,24 @@ def rodar_ciclo(estado, trabalhador, copiar_frame, boxes, mede_engajamento, leit
     if trabalhador is None:
         return [None] * len(boxes)
 
+    estado.sincronizar_modo(mede_engajamento)
+
     if boxes and estado.pode_enviar(mede_engajamento) and not trabalhador.ocupado:
         # copiar_frame so' roda aqui: copiar 640x480 a cada frame com a IA
         # desligada seria custo a toa no loop do video.
         if trabalhador.enviar(copiar_frame(), list(boxes), time.time()):
-            estado.registrar_envio()
+            estado.registrar_envio(leitura_local)
 
     veredito = trabalhador.coletar()
     if veredito is not None:
         if veredito.caixas:
-            # O rotulo local da MESMA pessoa no mesmo instante: a ultima pose,
-            # casada com as caixas que foram pra IA.
-            locais = herdar_por_sobreposicao(list(veredito.caixas), *leitura_local)
+            # O rotulo local da MESMA pessoa no MESMO instante: o guardado no
+            # envio (a leitura de agora e' de segundos depois da foto, e muda de
+            # todo com a troca de modo), casado com as caixas que foram pra IA.
+            local_do_envio = estado.leitura_local_do_envio()
+            locais = herdar_por_sobreposicao(
+                list(veredito.caixas), *(local_do_envio if local_do_envio is not None else leitura_local)
+            )
             registrar(veredito, locais, caminho_log)
         estado.registrar_veredito(veredito)
 
