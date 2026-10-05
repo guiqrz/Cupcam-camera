@@ -2480,10 +2480,11 @@ def test_encerramento_nao_espera_a_chamada_da_ia_em_andamento(monkeypatch):
     original = m.TrabalhadorEmSegundoPlano.encerrar
 
     def anotar(self, espera_maxima=5.0):
-        if self._nome == "ia-visao":
+        if self._nome.startswith("ia-visao-"):
             esperas.append(espera_maxima)
         return original(self, espera_maxima)
 
     monkeypatch.setattr(m.TrabalhadorEmSegundoPlano, "encerrar", anotar)
     _rodar_com_ia(monkeypatch, ["f1"], [True], _AnalisadorFalso())
-    assert esperas == [0]
+    # Todos os trabalhadores do grupo, nenhum espera.
+    assert esperas == [0] * m.IA_VISAO_CHAMADAS_SIMULTANEAS

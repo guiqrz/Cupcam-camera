@@ -11,6 +11,11 @@ from cupcam.ia_visao.veredito import ERRO_LIMITE
 
 
 class EstadoIaVisao:
+    # Com o grupo de 4 trabalhadores e o timeout de 10 s nunca ha' mais de ~4
+    # fotos no ar; o teto so' existe pra um envio cuja resposta nunca volta
+    # (excecao engolida pelo trabalhador) nao ficar na memoria pra sempre.
+    MAXIMO_ENVIOS_LEMBRADOS = 16
+
     def __init__(
         self,
         disponivel,
@@ -36,9 +41,9 @@ class EstadoIaVisao:
         # uma chamada feita numa geracao anterior descreve um contexto que acabou
         # (ex.: off->on rapido deixava a resposta "pre-desligamento" passar).
         self._geracao = 0
-        self._geracao_do_envio = None
-        # Rotulo local do instante em que a foto saiu: so' ha' uma chamada em voo.
-        self._leitura_local_do_envio = None
+        # hora_da_foto -> (geracao, leitura local daquele instante). Por envio,
+        # e nao um valor so': com o grupo ha' varias fotos no ar ao mesmo tempo.
+        self._envios = {}
         self._media_engajamento = None
 
     def alternar(self):
@@ -70,29 +75,37 @@ class EstadoIaVisao:
             return False
         return self._ultimo_envio is None or time.monotonic() - self._ultimo_envio >= self._intervalo_s
 
-    def registrar_envio(self, leitura_local=None):
+    def registrar_envio(self, hora_da_foto, leitura_local=None):
+        """`hora_da_foto` e' a chave: e' ela que volta no Veredito."""
         self._ultimo_envio = time.monotonic()
-        self._geracao_do_envio = self._geracao
         # Copia rasa: o loop reatribui/limpa a leitura da pose depois do envio.
-        self._leitura_local_do_envio = (
-            (list(leitura_local[0]), list(leitura_local[1])) if leitura_local is not None else None
-        )
+        copia = (list(leitura_local[0]), list(leitura_local[1])) if leitura_local is not None else None
+        self._envios[hora_da_foto] = (self._geracao, copia)
+        while len(self._envios) > self.MAXIMO_ENVIOS_LEMBRADOS:
+            del self._envios[min(self._envios)]
 
-    def leitura_local_do_envio(self):
-        """Rotulos locais de quando a foto foi enviada (None se nao houve envio)."""
-        return self._leitura_local_do_envio
+    def leitura_local_do_envio(self, hora_da_foto):
+        """Rotulos locais de quando AQUELA foto foi enviada (None se nao houve envio)."""
+        envio = self._envios.get(hora_da_foto)
+        return envio[1] if envio is not None else None
 
     def registrar_veredito(self, veredito):
+        envio = self._envios.pop(veredito.hora_da_foto, None)
         if veredito.erro == ERRO_LIMITE:
             # Insistir num 429 so' gasta a cota que esta voltando.
             self._pausada_ate = time.monotonic() + self._pausa_limite_s
             return
         # Erro comum (timeout, 503) mantem o veredito anterior ate' ele expirar.
         # Desligada: e' a resposta de uma chamada feita antes da tecla — descarta.
-        if self._geracao_do_envio is not None and self._geracao_do_envio != self._geracao:
+        if envio is not None and envio[0] != self._geracao:
             return
-        if veredito.erro is None and self.ligada:
-            self._vigente = (veredito, time.monotonic())
+        if veredito.erro is not None or not self.ligada:
+            return
+        if self._vigente is not None and veredito.hora_da_foto < self._vigente[0].hora_da_foto:
+            # Foto mais velha que a da tela, que voltou atrasada (servidor lento
+            # nela): mostrar seria a janela voltar no tempo.
+            return
+        self._vigente = (veredito, time.monotonic())
 
     def veredito_vigente(self):
         if self._vigente is None or not self.ligada:

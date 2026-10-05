@@ -407,6 +407,11 @@ IA_VISAO_MAX_PESSOAS = 12
 # Os picos de 22-35 s da prova eram 503 + o retry automatico do SDK: resposta
 # velha nao serve pra camera ao vivo, entao desiste e manda foto nova.
 IA_VISAO_TEMPO_MAXIMO_MS = 10000
+# Fotos no ar ao mesmo tempo (cupcam/ia_visao/grupo.py). 10 s de timeout / 3 s
+# entre fotos = no maximo ~4 presas; com 1 so', cada timeout parava a janela por
+# 10 s (teste na mao 05/10: 7 de 15 chamadas). Nao aumenta a taxa: continua 1
+# foto a cada IA_VISAO_INTERVALO_S (20/min aguentou sem 429, medido 05/10).
+IA_VISAO_CHAMADAS_SIMULTANEAS = 4
 IA_VISAO_VALIDADE_S = 15
 IA_VISAO_PAUSA_LIMITE_S = 60
 # Ao lado do cupcam.log pelo mesmo motivo: artefato de execucao, nao codigo.

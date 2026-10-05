@@ -48,6 +48,7 @@ from cupcam.vision.casamento import herdar_por_sobreposicao
 from cupcam.ia_visao.analisador import criar_analisador
 from cupcam.ia_visao.ciclo import rodar_ciclo as rodar_ciclo_ia
 from cupcam.ia_visao.estado import EstadoIaVisao
+from cupcam.ia_visao.grupo import GrupoDeTrabalhadores
 from cupcam.vision.detector import Detector
 from cupcam.vision.landmarks import ExtractorLandmarks
 from cupcam.visualizacao.painel import Painel
@@ -61,6 +62,7 @@ from cupcam.config import (
     COMANDO_AUDIO_PATH,
     ESTADO_CAMERA_PATH,
     FPS_ALVO,
+    IA_VISAO_CHAMADAS_SIMULTANEAS,
     IA_VISAO_LOG_PATH,
     LOG_PATH,
     MODO_CALIBRACAO,
@@ -422,7 +424,9 @@ def _preparar_ia_visao():
     if analisador is None:
         log.info("[ia-visao] sem GEMINI_API_KEY — tecla i fica indisponivel")
         return estado, None
-    trabalhador = TrabalhadorEmSegundoPlano(analisador, "ia-visao", em_thread=PROCESSAMENTO_EM_SEGUNDO_PLANO)
+    trabalhador = GrupoDeTrabalhadores(
+        analisador, "ia-visao", IA_VISAO_CHAMADAS_SIMULTANEAS, em_thread=PROCESSAMENTO_EM_SEGUNDO_PLANO
+    )
     return estado, trabalhador
 
 

@@ -21,16 +21,18 @@ def rodar_ciclo(estado, trabalhador, copiar_frame, boxes, mede_engajamento, leit
     if boxes and estado.pode_enviar(mede_engajamento) and not trabalhador.ocupado:
         # copiar_frame so' roda aqui: copiar 640x480 a cada frame com a IA
         # desligada seria custo a toa no loop do video.
-        if trabalhador.enviar(copiar_frame(), list(boxes), time.time()):
-            estado.registrar_envio(leitura_local)
+        hora_da_foto = time.time()
+        if trabalhador.enviar(copiar_frame(), list(boxes), hora_da_foto):
+            estado.registrar_envio(hora_da_foto, leitura_local)
 
-    veredito = trabalhador.coletar()
-    if veredito is not None:
+    # Ate' dar None: com o grupo (cupcam/ia_visao/grupo.py) mais de uma resposta
+    # pode chegar entre dois frames; o estado fica com a da foto mais nova.
+    while (veredito := trabalhador.coletar()) is not None:
         if veredito.caixas:
             # O rotulo local da MESMA pessoa no MESMO instante: o guardado no
             # envio (a leitura de agora e' de segundos depois da foto, e muda de
             # todo com a troca de modo), casado com as caixas que foram pra IA.
-            local_do_envio = estado.leitura_local_do_envio()
+            local_do_envio = estado.leitura_local_do_envio(veredito.hora_da_foto)
             locais = herdar_por_sobreposicao(
                 list(veredito.caixas), *(local_do_envio if local_do_envio is not None else leitura_local)
             )

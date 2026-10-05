@@ -158,3 +158,55 @@ def test_sair_do_modo_aula_tira_a_acao_da_tela(tmp_path):
     rodar_ciclo(estado, trabalhador, lambda: "f", caixas, True, ([], []), caminho)
     assert rodar_ciclo(estado, trabalhador, lambda: "f", caixas, True, ([], []), caminho) == [ESCREVENDO]
     assert rodar_ciclo(estado, trabalhador, lambda: "f", caixas, False, ([], []), caminho) == [None]
+
+
+class _GrupoFalso:
+    """Varias chamadas no ar; o teste decide a ordem em que voltam."""
+
+    def __init__(self):
+        self.ocupado = False
+        self.pedidos = []
+        self._prontos = []
+
+    def enviar(self, frame, caixas, hora_da_foto):
+        self.pedidos.append((tuple(caixas), hora_da_foto))
+        return True
+
+    def terminar(self, indice, item):
+        caixas, hora = self.pedidos[indice]
+        self._prontos.append(Veredito(hora, caixas, (item,), 2.0, 1300, 60, None))
+
+    def coletar(self):
+        return self._prontos.pop(0) if self._prontos else None
+
+
+def test_envia_de_novo_sem_esperar_a_resposta_anterior(tmp_path, relogio):
+    estado = _estado_ligado()
+    grupo = _GrupoFalso()
+    caixas = [(0, 0, 100, 200)]
+    caminho = tmp_path / "l.jsonl"
+    rodar_ciclo(estado, grupo, lambda: "f", caixas, True, ([], []), caminho)
+    relogio["agora"] = 3.0
+    rodar_ciclo(estado, grupo, lambda: "f", caixas, True, ([], []), caminho)
+    assert len(grupo.pedidos) == 2
+
+
+def test_colhe_todas_as_respostas_do_ciclo_e_mostra_a_da_foto_mais_nova(tmp_path, relogio, monkeypatch):
+    horas = iter([100.0, 103.0])
+    monkeypatch.setattr("cupcam.ia_visao.ciclo.time.time", lambda: next(horas))
+    estado = _estado_ligado()
+    grupo = _GrupoFalso()
+    caixas = [(0, 0, 100, 200)]
+    caminho = tmp_path / "l.jsonl"
+    rodar_ciclo(estado, grupo, lambda: "f", caixas, True, (caixas, ["atento"]), caminho)
+    relogio["agora"] = 3.0
+    rodar_ciclo(estado, grupo, lambda: "f", caixas, True, (caixas, ["desatento"]), caminho)
+    # As duas voltam no mesmo ciclo, a mais nova primeiro.
+    grupo.terminar(1, LENDO)
+    grupo.terminar(0, ESCREVENDO)
+    grupo.ocupado = True  # nao envia de novo neste ciclo
+    acoes = rodar_ciclo(estado, grupo, lambda: "f", caixas, True, ([], []), caminho)
+    assert acoes == [LENDO]
+    linhas = [json.loads(l) for l in caminho.read_text(encoding="utf-8").splitlines()]
+    # As duas vao pro log, cada uma com o rotulo local da SUA foto.
+    assert [(l["hora_da_foto"], l["pessoas"][0]["local"]) for l in linhas] == [(103.0, "desatento"), (100.0, "atento")]
