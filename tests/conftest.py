@@ -15,10 +15,16 @@ def relogio(monkeypatch):
 
 @pytest.fixture(autouse=True)
 def log_isolado(monkeypatch, tmp_path):
-    """Isola qualquer teste que chame cupcam.main() do cupcam.log real do projeto."""
+    """Isola qualquer teste que chame cupcam.main() do cupcam.log real do projeto,
+    do log de comparacao da IA de visao e do Gemini real (a suite nunca chama a
+    API: sem analisador, a tecla i fica "indisponivel")."""
     import cupcam.main as m
 
     monkeypatch.setattr(m, "LOG_PATH", str(tmp_path / "teste_cupcam.log"))
+    if hasattr(m, "IA_VISAO_LOG_PATH"):
+        monkeypatch.setattr(m, "IA_VISAO_LOG_PATH", str(tmp_path / "teste_ia_visao.jsonl"))
+    if hasattr(m, "criar_analisador"):
+        monkeypatch.setattr(m, "criar_analisador", lambda: None)
 
 
 @pytest.fixture(autouse=True)

@@ -45,6 +45,8 @@ COR_TEXTO = (255, 255, 255)  # branco, texto padrao da lateral
 COR_OK = (0, 200, 0)  # verde, status positivo (MQTT ok)
 COR_INATIVO = (160, 160, 160)  # cinza, status neutro/desligado
 COR_AVISO = (0, 255, 255)  # amarelo, avisos (modo calibracao)
+COR_IA_ATENTO = (0, 220, 120)  # verde, acao da IA que conta como atencao
+COR_IA_DESATENTO = (60, 60, 255)  # vermelho, acao da IA que nao conta
 
 # Barras de percentual por classe
 LARGURA_MAX_BARRA = 280  # largura, em pixels, da barra 100%
@@ -65,6 +67,9 @@ NOME_DA_JANELA = "CUPCAM - Painel"
 FLAGS_DA_JANELA = cv2.WINDOW_NORMAL | cv2.WINDOW_KEEPRATIO
 JANELA_NORMAL = cv2.WINDOW_NORMAL  # valor de WND_PROP_FULLSCREEN pra sair da tela cheia
 TECLA_TELA_CHEIA = ord("f")
+# i = liga/desliga a IA de visao (cupcam/ia_visao). O painel so' anota o pedido;
+# quem decide se pode ligar (chave, modo) e' o EstadoIaVisao, no main.
+TECLA_IA = ord("i")
 
 
 class Painel:
@@ -89,6 +94,7 @@ class Painel:
         # A janela nasce no primeiro desenhar (precisa do tamanho do canvas).
         self._janela_criada = False
         self._tela_cheia = False
+        self._pedido_ia = False
 
     def desenhar(self, frame, dados):
         """Desenha o frame + barra lateral e mostra a janela. Devolve True se o
@@ -96,7 +102,8 @@ class Painel:
 
         `dados` e' um dict com as chaves documentadas na Frente A: boxes, rotulos,
         boxes_celulares, reconhecimentos, resultado, ras_presentes, total_esperado,
-        fps, mqtt_conectado, modo_calibracao. O painel nunca muta o dict nem o frame
+        fps, mqtt_conectado, modo_calibracao. Chaves opcionais: acoes_ia (lista
+        alinhada a boxes, item dict ou None) e status_ia (texto da lateral). O painel nunca muta o dict nem o frame
         original alem do desenho (o video ja e' descartavel a cada iteracao).
         """
         self._desenhar_sobre_video(frame, dados)
@@ -116,7 +123,16 @@ class Painel:
         tecla = cv2.waitKey(1) & 0xFF
         if tecla == TECLA_TELA_CHEIA:
             self._alternar_tela_cheia()
+        elif tecla == TECLA_IA:
+            self._pedido_ia = True
         return tecla == ord("q")
+
+    def consumir_pedido_ia(self):
+        """True uma vez depois da tecla i. Separado do retorno de desenhar pra
+        nao mudar o contrato "True = sair" que o main e os testes ja' usam."""
+        pedido = self._pedido_ia
+        self._pedido_ia = False
+        return pedido
 
     def _alternar_tela_cheia(self):
         """f = tela cheia de verdade (sem barra de titulo nem do Windows); f de novo volta."""
@@ -163,6 +179,16 @@ class Painel:
 
         for (x1, y1, x2, y2) in dados["boxes_celulares"]:
             cv2.rectangle(frame, (x1, y1), (x2, y2), COR_CELULAR, 2)
+
+        # Acao da IA DENTRO da caixa, no topo: o rotulo local fica acima e a
+        # identidade abaixo, entao as tres leituras nunca se sobrepoem.
+        acoes_ia = dados.get("acoes_ia")
+        if acoes_ia:
+            for (x1, y1, x2, y2), item in zip(boxes, acoes_ia):
+                if item is None:
+                    continue
+                cor = COR_IA_ATENTO if item["atento"] else COR_IA_DESATENTO
+                cv2.putText(frame, f"IA: {item['acao']}", (x1 + 4, y1 + 22), FONTE, 0.55, cor, 2)
 
     def _texto_identidade(self, det, modo_calibracao):
         """Monta o texto de identidade que vai abaixo da caixa da pessoa.
@@ -229,6 +255,15 @@ class Painel:
             y,
             cor=COR_TEXTO if mede_atencao else COR_AVISO,
         )
+        status_ia = dados.get("status_ia")
+        if status_ia:
+            if status_ia == "IA ligada":
+                cor_ia = COR_OK
+            elif status_ia.startswith(("IA pausada", "IA indisponivel", "IA so")):
+                cor_ia = COR_AVISO
+            else:
+                cor_ia = COR_INATIVO
+            y = self._linha(lateral, status_ia, y, cor=cor_ia)
         y += 6
 
         if mede_atencao:
@@ -248,7 +283,7 @@ class Painel:
         if dados["modo_calibracao"]:
             self._linha(lateral, "MODO CALIBRACAO", altura - 44, cor=COR_AVISO, espessura=2)
 
-        self._linha(lateral, "q = sair  f = tela cheia", altura - 16, cor=COR_INATIVO)
+        self._linha(lateral, "q = sair  f = tela cheia  i = IA", altura - 16, cor=COR_INATIVO)
 
         return lateral
 

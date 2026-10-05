@@ -391,3 +391,33 @@ LIMIAR_STATUS_AULA_MODERADO = 40  # >= 40 -> "moderado" (amarelo); abaixo -> "at
 # Um minuto da aula conta como "de foco" se a atencao media da turma naquele
 # minuto ficou >= este valor (fracao 0-1). Alimenta o card "tempo de foco".
 LIMIAR_FOCO_ATENCAO = 0.7
+
+# --- IA de visao na janela da camera (05/10/2026, so' demo) ---
+# O Gemini olha os recortes das pessoas e escreve o que cada uma faz. So' existe
+# com o painel aberto, comeca SEMPRE desligada e liga pela tecla i. Fase C: nada
+# disso vai pro banco — so' a tela e o log de comparacao abaixo. Ver
+# docs/superpowers/specs/2026-10-05-ia-visao-camera-design.md.
+# 3.5-flash-lite: medido 05/10, 1,7 s por analise sem 503; o 3.1 teve mais 503/timeout.
+IA_VISAO_MODELO = "gemini-3.5-flash-lite"
+# Plano gratis do 3.5-flash-lite: 15 pedidos/min e 500/dia (painel do AI Studio,
+# 05/10/2026), e timeout tambem conta como pedido. 3 s = 20/min deu 429 no teste
+# na mao (pausa de 60 s sem IA); 5 s = 12/min deixa folga. Por dia: 20 min de
+# IA ligada gastam ~240 pedidos — umas 2 demos, contando os testes.
+IA_VISAO_INTERVALO_S = 5
+# Demo tem 1-3 pessoas; o teto segura tokens (e o limite do plano gratis) se
+# aparecer gente ao fundo.
+IA_VISAO_MAX_PESSOAS = 12
+# A API recusa menos de 10 s (400 "Minimum allowed deadline is 10s", medido).
+# Os picos de 22-35 s da prova eram 503 + o retry automatico do SDK: resposta
+# velha nao serve pra camera ao vivo, entao desiste e manda foto nova.
+IA_VISAO_TEMPO_MAXIMO_MS = 10000
+# Fotos no ar ao mesmo tempo (cupcam/ia_visao/grupo.py). 10 s de timeout / 5 s
+# entre fotos = no maximo 3 no ar; com 1 so', cada timeout parava a janela por
+# 10 s (teste na mao 05/10: 7 de 15 chamadas). Nao aumenta a taxa: continua 1
+# foto a cada IA_VISAO_INTERVALO_S.
+IA_VISAO_CHAMADAS_SIMULTANEAS = 3
+IA_VISAO_VALIDADE_S = 15
+IA_VISAO_PAUSA_LIMITE_S = 60
+# Ao lado do cupcam.log pelo mesmo motivo: artefato de execucao, nao codigo.
+# So' texto (hora da foto, rotulo local, acao da IA) — nunca imagem, nome ou RA.
+IA_VISAO_LOG_PATH = str(RAIZ_PROJETO / "ia_visao_comparacao.jsonl")

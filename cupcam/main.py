@@ -45,6 +45,10 @@ from cupcam.persistencia.banco import (
 from cupcam.persistencia.sincronizacao import descer_sem_falhar, subir_sem_falhar
 from cupcam.reconhecimento.reconhecedor import Reconhecedor
 from cupcam.vision.casamento import herdar_por_sobreposicao
+from cupcam.ia_visao.analisador import criar_analisador
+from cupcam.ia_visao.ciclo import rodar_ciclo as rodar_ciclo_ia
+from cupcam.ia_visao.estado import EstadoIaVisao
+from cupcam.ia_visao.grupo import GrupoDeTrabalhadores
 from cupcam.vision.detector import Detector
 from cupcam.vision.landmarks import ExtractorLandmarks
 from cupcam.visualizacao.painel import Painel
@@ -58,6 +62,8 @@ from cupcam.config import (
     COMANDO_AUDIO_PATH,
     ESTADO_CAMERA_PATH,
     FPS_ALVO,
+    IA_VISAO_CHAMADAS_SIMULTANEAS,
+    IA_VISAO_LOG_PATH,
     LOG_PATH,
     MODO_CALIBRACAO,
     MOSTRAR_DEBUG,
@@ -397,6 +403,33 @@ def _copia_para_analise(frame):
     return frame.copy() if PROCESSAMENTO_EM_SEGUNDO_PLANO else frame
 
 
+def _preparar_ia_visao():
+    """Estado + trabalhador da IA de visao (cupcam/ia_visao).
+
+    So' existe com o painel: a decisao de 05/10/2026 e' que o resultado aparece
+    SO' na janela da camera. Sem chave, o estado nasce "indisponivel" e a tecla
+    i so' avisa — a camera nunca deixa de subir por causa da IA.
+    """
+    # getLogger em vez do `logger` do main(): aquele e' variavel local.
+    log = logging.getLogger("cupcam")
+    try:
+        analisador = criar_analisador()
+    except Exception as erro:
+        # Sem a mensagem: ela pode trazer trecho da chave/requisicao. Nem a
+        # janela nem o log afirmam "sem chave" aqui: a chave pode existir, e
+        # dizer a causa errada mandaria o usuario procurar no lugar errado.
+        log.warning(f"[ia-visao] nao consegui criar o cliente do Gemini: {type(erro).__name__}")
+        return EstadoIaVisao(disponivel=False, motivo_indisponivel="ver cupcam.log"), None
+    estado = EstadoIaVisao(disponivel=analisador is not None)
+    if analisador is None:
+        log.info("[ia-visao] sem GEMINI_API_KEY — tecla i fica indisponivel")
+        return estado, None
+    trabalhador = GrupoDeTrabalhadores(
+        analisador, "ia-visao", IA_VISAO_CHAMADAS_SIMULTANEAS, em_thread=PROCESSAMENTO_EM_SEGUNDO_PLANO
+    )
+    return estado, trabalhador
+
+
 def limpar_estado_camera():
     """Remove o estado_camera.json ao encerrar — arquivo ausente = camera parada.
 
@@ -509,6 +542,10 @@ def main():
     # mesmo motivo da camera: o finally precisa para-los ANTES de liberar o
     # extrator, senao o MediaPipe seria fechado com uma pose em andamento.
     analise_pose = None
+    # IA de visao: so' com painel. Fora do try pelo mesmo motivo das irmas — o
+    # finally precisa encerrar o trabalhador.
+    estado_ia = None
+    analise_ia = None
     analise_rosto = None
     sessao_id = None
     # Quando a sessao comecou. Fica None junto de `sessao_id` (sala sem aula no
@@ -719,6 +756,7 @@ def main():
                 nome_turma=(turma_atual["nome"] if turma_atual is not None else None),
                 sessao_id=sessao_id,
             )
+            estado_ia, analise_ia = _preparar_ia_visao()
 
         while True:
             inicio = time.time()
@@ -981,6 +1019,18 @@ def main():
                         # nunca pode interromper a captura/chamada/engajamento da sessao.
                         logger.warning(f"[estado ao vivo] falha ao escrever estado_camera.json: {erro!r}")
 
+                acoes_ia = None
+                if estado_ia is not None:
+                    acoes_ia = rodar_ciclo_ia(
+                        estado_ia,
+                        analise_ia,
+                        functools.partial(_copia_para_analise, frame),
+                        boxes,
+                        mede_engajamento,
+                        ultima_leitura_pose,
+                        IA_VISAO_LOG_PATH,
+                    )
+
                 if painel is not None:
                     pedido_saida = painel.desenhar(
                         frame,
@@ -996,8 +1046,15 @@ def main():
                             "mqtt_conectado": mqtt_conectado,
                             "modo_calibracao": MODO_CALIBRACAO,
                             "modo": modo_atual,
+                            "acoes_ia": acoes_ia,
+                            "status_ia": (
+                                estado_ia.texto_status(mede_engajamento) if estado_ia is not None else None
+                            ),
                         },
                     )
+                    if estado_ia is not None and painel.consumir_pedido_ia():
+                        estado_ia.alternar()
+                        logger.info(f"[ia-visao] tecla i: {estado_ia.texto_status(mede_engajamento)}")
                     if pedido_saida:
                         break
             except Exception as erro:
@@ -1029,6 +1086,12 @@ def main():
         # ciclo. Falha aqui nunca impede o resto do encerramento.
         if analise_pose is not None:
             analise_pose.encerrar()
+        if analise_ia is not None:
+            # espera_maxima=0: ninguem usa o resultado da IA no desligamento, e o
+            # launcher mata o processo 10 s depois do pedido de parada (pulando
+            # este finally); esperar ate' 5 s pelo Gemini atrasaria o encerramento
+            # da sessao e o upload. A thread e' daemon, entao nao segura o processo.
+            analise_ia.encerrar(espera_maxima=0)
         if analise_rosto is not None:
             try:
                 analise_rosto.encerrar()

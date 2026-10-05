@@ -229,7 +229,7 @@ def test_tecla_f_alterna_tela_cheia(cv2_falso):
 
 def test_legenda_mostra_a_tecla_da_tela_cheia(cv2_falso):
     Painel("sala_32A").desenhar(_frame(), _dados())
-    assert "q = sair  f = tela cheia" in cv2_falso.textos
+    assert "q = sair  f = tela cheia  i = IA" in cv2_falso.textos
 
 
 def test_modo_calibracao_mostra_similaridade_do_reconhecido(cv2_falso):
@@ -312,3 +312,37 @@ def test_fps_formatado_com_uma_casa(cv2_falso):
     painel = Painel("sala_32A")
     painel.desenhar(_frame(), _dados(fps=14.37))
     assert "FPS: 14.4" in cv2_falso.textos
+
+
+def test_tecla_i_vira_pedido_consumido_uma_vez_e_nao_sai(cv2_falso):
+    painel = Painel("sala_1")
+    cv2_falso.tecla_a_devolver = ord("i")
+    assert painel.desenhar(_frame(), _dados()) is False
+    assert painel.consumir_pedido_ia() is True
+    assert painel.consumir_pedido_ia() is False
+
+
+def test_sem_tecla_nao_ha_pedido_de_ia(cv2_falso):
+    painel = Painel("sala_1")
+    painel.desenhar(_frame(), _dados())
+    assert painel.consumir_pedido_ia() is False
+
+
+def test_acao_da_ia_escrita_na_caixa_da_pessoa(cv2_falso):
+    painel = Painel("sala_1")
+    dados = _dados(
+        boxes=[(0, 0, 100, 200), (200, 0, 300, 200)],
+        rotulos=["desatento", "atento"],
+        acoes_ia=[{"acao": "escrevendo", "atento": True, "motivo": "x"}, None],
+        status_ia="IA ligada",
+    )
+    painel.desenhar(_frame(), dados)
+    assert "IA: escrevendo" in cv2_falso.textos
+    assert sum(t.startswith("IA: ") for t in cv2_falso.textos) == 1
+    assert "IA ligada" in cv2_falso.textos
+
+
+def test_sem_chaves_da_ia_o_painel_funciona_como_antes(cv2_falso):
+    painel = Painel("sala_1")
+    painel.desenhar(_frame(), _dados(boxes=[(0, 0, 10, 10)], rotulos=["atento"]))
+    assert not any(t.startswith("IA") for t in cv2_falso.textos)

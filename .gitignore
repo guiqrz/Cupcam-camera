@@ -3,6 +3,7 @@ __pycache__/
 .pytest_cache/
 cupcam.db*
 cupcam.log*
+ia_visao_comparacao.jsonl
 reinicios_automaticos.log
 # Saida dos processos subidos a mao durante o desenvolvimento (uvicorn,
 # cupcam.main). E' log de execucao local, nao codigo.
