@@ -14,6 +14,8 @@ from fastapi.testclient import TestClient
 from cupcam.persistencia import banco
 from cupcam.web import api
 
+from conftest import headers_de_admin
+
 CHAVE_TESTE = "chave-de-teste"
 HEADERS = {"X-API-Key": CHAVE_TESTE}
 CHAVE_CAMERA = "chave-da-camera"
@@ -32,7 +34,7 @@ def _b64(dados):
 def cliente(banco_temporario, monkeypatch):
     monkeypatch.setattr(api, "API_KEY", CHAVE_TESTE)
     monkeypatch.setattr(api.config, "CAMERA_API_KEY", CHAVE_CAMERA)
-    return TestClient(api.app)
+    return TestClient(api.app, headers=headers_de_admin())
 
 
 def _criar_turma():

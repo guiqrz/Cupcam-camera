@@ -135,3 +135,82 @@ def banco_temporario(monkeypatch, tmp_path):
     monkeypatch.setattr(banco, "DB_PATH", str(caminho))
     banco.inicializar_banco()
     return caminho
+
+
+def headers_de_admin():
+    """{"X-Sessao": ...} de uma conta admin nova no banco do teste.
+
+    Desde os papeis (03/10/2026) toda rota de dados exige a sessao de quem chama.
+    Os testes de rota escritos antes disso falam como o dono do app -- e o admin
+    ve tudo, entao o comportamento que eles provam nao muda. Pedir DEPOIS do
+    banco_temporario: a conta nasce no banco do teste.
+    """
+    import uuid
+
+    from cupcam.gestao import usuarios
+
+    # Email unico: um teste pode pedir dois clientes no mesmo banco.
+    email = f"admin-{uuid.uuid4().hex[:8]}@cupcam.test"
+    uid = usuarios.criar_usuario(email, "senha-dos-testes", "admin")
+    sessao = usuarios.trocar_token_por_sessao(usuarios.gerar_token_de_login(uid))["sessao"]
+    return {"X-Sessao": sessao}
+
+
+def conta_com_sessao(email, papel):
+    """(id, headers com X-API-Key + X-Sessao) de uma conta nova. Usa API_KEY de teste."""
+    from cupcam.gestao import usuarios
+
+    uid = usuarios.criar_usuario(email, "senha1", papel)
+    sessao = usuarios.trocar_token_por_sessao(usuarios.gerar_token_de_login(uid))["sessao"]
+    return uid, {"X-API-Key": "chave-de-teste", "X-Sessao": sessao}
+
+
+@pytest.fixture
+def mundo(banco_temporario, monkeypatch):
+    """Escola minima com os 3 papeis (subprojetos B+C).
+
+    Contas admin, coordenacao, professor A e B; turma 1A com uma aula de cada
+    professor e uma sessao encerrada de cada aula; mais uma sessao do modo
+    automatico (sem aula, sem dono).
+    """
+    from fastapi.testclient import TestClient
+
+    import cupcam.web.api as api
+
+    monkeypatch.setattr(api, "API_KEY", "chave-de-teste")
+    admin, h_admin = conta_com_sessao("adm@x.com", "admin")
+    coord, h_coord = conta_com_sessao("coo@x.com", "coordenacao")
+    a, h_a = conta_com_sessao("a@x.com", "professor")
+    b, h_b = conta_com_sessao("b@x.com", "professor")
+    with banco.get_connection() as conn:
+        t1 = conn.execute("INSERT INTO turmas (nome, sala_id) VALUES ('1A','s1')").lastrowid
+        aula_a = conn.execute(
+            "INSERT INTO aulas (turma_id, dia_semana, hora_inicio, hora_fim, professor_id) "
+            "VALUES (?, 1, '07:00', '08:00', ?)",
+            (t1, a),
+        ).lastrowid
+        aula_b = conn.execute(
+            "INSERT INTO aulas (turma_id, dia_semana, hora_inicio, hora_fim, professor_id) "
+            "VALUES (?, 2, '07:00', '08:00', ?)",
+            (t1, b),
+        ).lastrowid
+        s_a = conn.execute(
+            "INSERT INTO sessoes (turma_id, aula_id, iniciada_em, encerrada_em) "
+            "VALUES (?, ?, '2026-09-28 07:00:00', '2026-09-28 08:00:00')",
+            (t1, aula_a),
+        ).lastrowid
+        s_b = conn.execute(
+            "INSERT INTO sessoes (turma_id, aula_id, iniciada_em, encerrada_em) "
+            "VALUES (?, ?, '2026-09-29 07:00:00', '2026-09-29 08:00:00')",
+            (t1, aula_b),
+        ).lastrowid
+        s_auto = conn.execute(
+            "INSERT INTO sessoes (turma_id, iniciada_em, encerrada_em) "
+            "VALUES (?, '2026-09-30 07:00:00', '2026-09-30 08:00:00')",
+            (t1,),
+        ).lastrowid
+    return dict(
+        c=TestClient(api.app), admin=admin, coord=coord, a=a, b=b, t1=t1,
+        aula_a=aula_a, aula_b=aula_b, s_a=s_a, s_b=s_b, s_auto=s_auto,
+        h_admin=h_admin, h_coord=h_coord, h_a=h_a, h_b=h_b,
+    )

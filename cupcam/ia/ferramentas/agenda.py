@@ -22,6 +22,7 @@ recupera, e e' isso, nao a gravidade aparente, que decide.
 """
 
 from cupcam.gestao import agenda as gestao_agenda
+from cupcam.gestao import escopo as esc
 from cupcam.ia.ferramentas._comum import (
     _texto, formatar_tabela, pedir_confirmacao, resolver_turma_por_nome,
 )
@@ -79,6 +80,18 @@ def _turma_pedida(argumentos):
     return turma_id, None
 
 
+def _buscar_evento_meu(evento_id):
+    """O evento, se for da conta em curso (papeis, 03/10/2026); senao None.
+
+    Evento de outra conta responde igual a evento inexistente. Sem escopo
+    (antes dos papeis), qualquer evento vale.
+    """
+    escopo = esc.escopo_atual()
+    if escopo is not None and not esc.pode_ver_do_criador(escopo, "agenda_eventos", evento_id):
+        return None
+    return gestao_agenda.buscar_evento(evento_id)
+
+
 def _listar(argumentos):
     import datetime
 
@@ -94,7 +107,9 @@ def _listar(argumentos):
     if erro:
         return erro
 
-    eventos = gestao_agenda.listar_eventos(inicio, fim, turma_id=turma_id)
+    eventos = gestao_agenda.listar_eventos(
+        inicio, fim, turma_id=turma_id, escopo=esc.escopo_atual()
+    )
     return {
         "ok": True,
         "inicio": inicio,
@@ -118,6 +133,7 @@ def _criar(argumentos):
             turma_id=turma_id,
             aula_id=argumentos.get("aula_id"),
             descricao=_texto(argumentos.get("descricao")),
+            professor_id=esc.dono_para_gravar(),
         )
     except ValueError as erro_de_validacao:
         # A mensagem vem da propria gestao (data invalida, tipo fora da lista,
@@ -142,7 +158,7 @@ def _editar(argumentos):
     if not evento_id:
         return {"ok": False, "erro": "diga qual evento editar (evento_id)"}
 
-    atual = gestao_agenda.buscar_evento(evento_id)
+    atual = _buscar_evento_meu(evento_id)
     if not atual:
         return {"ok": False, "erro": f"não existe evento com id {evento_id}"}
 
@@ -192,7 +208,7 @@ def _apagar(argumentos):
     if not evento_id:
         return {"ok": False, "erro": "diga qual evento apagar (evento_id)"}
 
-    atual = gestao_agenda.buscar_evento(evento_id)
+    atual = _buscar_evento_meu(evento_id)
     if not atual:
         return {"ok": False, "erro": f"não existe evento com id {evento_id}"}
 

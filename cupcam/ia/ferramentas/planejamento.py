@@ -23,6 +23,7 @@ PROXIMA ocorrencia da aula, que quase nunca e' o que ele quis dizer quando fala
 "a aula de terca". Por isso a proposta sempre mostra a data em que vai gravar.
 """
 
+from cupcam.gestao import escopo as esc
 from cupcam.gestao import lembretes as gestao_lembretes
 from cupcam.gestao import planos as gestao_planos
 from cupcam.ia.ferramentas._comum import (
@@ -47,7 +48,13 @@ def _dados_da_aula(aula_id):
 
     Sem isso a proposta diria so' "aula 7", e um numero nao ajuda ninguem a
     decidir se e' a aula certa.
+
+    Papeis (03/10/2026): aula de outro professor responde None, igual a aula
+    inexistente -- o plano dela nao e' dele pra ler nem pra sobrescrever.
     """
+    escopo = esc.escopo_atual()
+    if escopo is not None and not esc.pode_ver_aula(escopo, aula_id):
+        return None
     with get_connection() as conn:
         linha = conn.execute(
             """SELECT a.id, a.dia_semana, a.hora_inicio, t.nome AS turma,
@@ -168,8 +175,14 @@ def _gerenciar_plano(argumentos):
 # --- Lembretes ---------------------------------------------------------------
 
 
+def _lembrete_e_meu(lembrete_id):
+    """Sem escopo (antes dos papeis) todo lembrete vale; com escopo, so' os da conta."""
+    escopo = esc.escopo_atual()
+    return escopo is None or esc.pode_ver_do_criador(escopo, "lembretes", lembrete_id)
+
+
 def _listar_lembretes(argumentos):
-    lembretes = gestao_lembretes.listar()
+    lembretes = gestao_lembretes.listar(escopo=esc.escopo_atual())
     if not argumentos.get("incluir_feitos"):
         # O padrao esconde o que ja foi feito: a pergunta "o que falta?" e' a
         # que o professor faz, e uma lista com tudo que ele ja resolveu enterra
@@ -182,7 +195,9 @@ def _criar_lembrete(argumentos):
     """Vai direto: lembrete e' curto, criado aos montes e apagado sem dor."""
     try:
         lembrete_id = gestao_lembretes.criar(
-            _texto(argumentos.get("texto")), data=_texto(argumentos.get("data")) or None
+            _texto(argumentos.get("texto")),
+            data=_texto(argumentos.get("data")) or None,
+            professor_id=esc.dono_para_gravar(),
         )
     except gestao_lembretes.TextoVazioError as erro:
         return {"ok": False, "erro": str(erro)}
@@ -195,6 +210,9 @@ def _concluir_lembrete(argumentos):
     lembrete_id = argumentos.get("lembrete_id")
     if not lembrete_id:
         return {"ok": False, "erro": "diga qual lembrete (lembrete_id)"}
+
+    if not _lembrete_e_meu(lembrete_id):
+        return {"ok": False, "erro": f"não existe lembrete com id {lembrete_id}"}
 
     feito = argumentos.get("feito")
     if feito is None:
@@ -226,7 +244,12 @@ def _apagar_lembrete(argumentos):
         return {"ok": False, "erro": "diga qual lembrete (lembrete_id)"}
 
     atual = next(
-        (item for item in gestao_lembretes.listar() if item["id"] == lembrete_id), None
+        (
+            item
+            for item in gestao_lembretes.listar(escopo=esc.escopo_atual())
+            if item["id"] == lembrete_id
+        ),
+        None,
     )
     if not atual:
         return {"ok": False, "erro": f"não existe lembrete com id {lembrete_id}"}

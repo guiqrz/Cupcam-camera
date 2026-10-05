@@ -10,6 +10,7 @@ tabela em banco.py. A ausencia e' o desenho, nao falta de implementacao.
 import contextlib
 from datetime import datetime
 
+from cupcam.gestao import escopo as esc
 from cupcam.persistencia.banco import get_connection, inicializar_banco
 
 # Sentinela pra distinguir "nao mandou o campo" de "mandou None".
@@ -30,7 +31,7 @@ class LembreteInexistenteError(ValueError):
     """Lembrete nao encontrado. Vira 404 na camada web."""
 
 
-def listar(conn=None):
+def listar(conn=None, escopo=None):
     """Todos os lembretes: abertos primeiro, mais recentes no topo.
 
     `feito` sai como bool de verdade — o SQLite guarda 0/1, mas quem consome
@@ -42,8 +43,14 @@ def listar(conn=None):
     tabela o SELECT quebraria com "no such table" — foi exatamente o que
     aconteceu no cupcam.db real em 13/08/2026. A leitura precisa disso tanto
     quanto a escrita, e mais cedo: listar e' a PRIMEIRA coisa que a tela chama.
+
+    `escopo` (papeis, 03/10/2026): so' os lembretes de quem pede. None = todos.
     """
     inicializar_banco()
+    onde, parametros = "", ()
+    if escopo is not None:
+        clausula, parametros = esc.filtro_do_criador(escopo)
+        onde = "WHERE " + clausula + " "
     # conn de fora reusa a conexao de quem chamou: com o banco na nuvem cada
     # conexao custa uma viagem de rede (~2s medidos), e /visao-geral abria tres
     # pra montar uma tela so'.
@@ -51,7 +58,9 @@ def listar(conn=None):
     with gerenciador as conn:
         linhas = conn.execute(
             "SELECT id, texto, data, feito, criado_em FROM lembretes "
-            "ORDER BY feito ASC, criado_em DESC"
+            + onde
+            + "ORDER BY feito ASC, criado_em DESC",
+            parametros,
         ).fetchall()
     lembretes = []
     for linha in linhas:
@@ -61,8 +70,11 @@ def listar(conn=None):
     return lembretes
 
 
-def criar(texto, data=None):
-    """Cria um lembrete e devolve o id. Texto em branco e' recusado."""
+def criar(texto, data=None, professor_id=None):
+    """Cria um lembrete e devolve o id. Texto em branco e' recusado.
+
+    `professor_id`: quem criou (qualquer papel). None = sem dono (da administracao).
+    """
     inicializar_banco()
     texto_limpo = texto.strip()
     if not texto_limpo:
@@ -70,8 +82,9 @@ def criar(texto, data=None):
 
     with get_connection() as conn:
         cursor = conn.execute(
-            "INSERT INTO lembretes (texto, data, feito, criado_em) VALUES (?, ?, 0, ?)",
-            (texto_limpo, data, datetime.now().isoformat(timespec="seconds")),
+            "INSERT INTO lembretes (texto, data, feito, criado_em, professor_id) "
+            "VALUES (?, ?, 0, ?, ?)",
+            (texto_limpo, data, datetime.now().isoformat(timespec="seconds"), professor_id),
         )
         return cursor.lastrowid
 

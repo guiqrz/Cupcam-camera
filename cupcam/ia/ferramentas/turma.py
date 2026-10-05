@@ -28,6 +28,7 @@ de "nao deu".
 import unicodedata
 
 from cupcam.gestao import aulas as gestao_aulas
+from cupcam.gestao import escopo as esc
 from cupcam.gestao import turmas as gestao_turmas
 from cupcam.gestao.turmas import DIAS_SEMANA
 from cupcam.ia.ferramentas._comum import (
@@ -190,6 +191,9 @@ def _gravar_grade(turma_id, aulas):
                 aula["hora_inicio"],
                 aula["hora_fim"],
                 materia_id,
+                # Papeis: professor vira dono do que cria; coordenacao cria
+                # sem dono (escolhe o professor depois, na grade).
+                professor_id=esc.professor_filtrado_atual(),
             )
         except Exception as erro:
             falharam.append({"aula": rotulo, "motivo": str(erro)})

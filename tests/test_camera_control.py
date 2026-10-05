@@ -363,3 +363,39 @@ def test_ler_estado_parada_com_json_velho_no_disco(caminhos):
     # Sem pid gravado: cobre o caso mais comum (processo morreu e nem deixou pid,
     # ou o pid ja foi limpo por um desligar() anterior).
     assert cc.ler_estado() == {"rodando": False}
+
+
+def test_ligar_com_professor_injeta_id_no_ambiente(caminhos, monkeypatch):
+    """ligar(professor_id=5) passa CUPCAM_PROFESSOR_ID='5': a sessao nasce com dono."""
+    chamadas = []
+
+    class FakePopen:
+        def __init__(self, *a, **k):
+            chamadas.append((a, k))
+            self.pid = 4244
+
+    monkeypatch.setattr(cc.subprocess, "Popen", FakePopen)
+    monkeypatch.setattr(cc, "_camera_ativa", lambda: False)
+
+    cc.ligar(professor_id=5)
+
+    _args, kwargs = chamadas[0]
+    assert kwargs["env"]["CUPCAM_PROFESSOR_ID"] == "5"
+
+
+def test_ligar_sem_professor_nao_injeta(caminhos, monkeypatch):
+    chamadas = []
+
+    class FakePopen:
+        def __init__(self, *a, **k):
+            chamadas.append((a, k))
+            self.pid = 4245
+
+    monkeypatch.setattr(cc.subprocess, "Popen", FakePopen)
+    monkeypatch.setattr(cc, "_camera_ativa", lambda: False)
+    monkeypatch.delenv("CUPCAM_PROFESSOR_ID", raising=False)
+
+    cc.ligar()
+
+    _args, kwargs = chamadas[0]
+    assert "CUPCAM_PROFESSOR_ID" not in kwargs["env"]

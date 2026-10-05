@@ -1944,6 +1944,48 @@ def _migrar_tabela_convites(conn):
     )
     conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_convites_token ON convites (token)")
 
+
+# Tabelas com dono proprio (subprojetos B+C, 03/10/2026). As filhas herdam o
+# dono pelo vinculo (chamada/engajamento/transcricao pela sessao, anexo/conteudo
+# pela aula...). professor_id NULL = "da administracao": visivel so' pros admins.
+# E' o que faz os dados de antes desta migracao continuarem aparecendo pro admin
+# sem mover linha nenhuma -- e funciona igual no notebook, que nao tem usuarios.
+TABELAS_COM_DONO = (
+    "aulas",
+    "sessoes",
+    "conversas",
+    "agenda_eventos",
+    "lembretes",
+    "listas_exercicios",
+    "planos_de_aula",
+)
+
+
+def _migrar_professor_id(conn):
+    """Acrescenta professor_id + indice nas TABELAS_COM_DONO. Idempotente.
+
+    Ler `PRAGMA table_info` e' permitido no Turso (escrever pragma nao e'); e
+    ALTER TABLE ADD COLUMN numa coluna existente estoura "duplicate column",
+    dai a conferencia antes.
+
+    SEM `REFERENCES usuarios(id)`, de proposito: `usuarios` e' tabela so' da
+    nuvem (nunca desce pro notebook), e aulas/sessoes/conversas/agenda/lembretes
+    sincronizam. Com a chave estrangeira o notebook teria aula apontando pra um
+    usuario que ele nao tem, e a ordem pai->filho do sync deixaria de fechar.
+    """
+    for tabela in TABELAS_COM_DONO:
+        colunas = {
+            linha["name"]
+            for linha in conn.execute(f"PRAGMA table_info({tabela})").fetchall()
+        }
+        if "professor_id" not in colunas:
+            conn.execute(
+                f"ALTER TABLE {tabela} ADD COLUMN professor_id INTEGER"
+            )
+        conn.execute(
+            f"CREATE INDEX IF NOT EXISTS idx_{tabela}_professor ON {tabela} (professor_id)"
+        )
+
 # AS MIGRACOES, NA ORDEM EM QUE RODAM.
 #
 # E' uma lista, e nao uma sequencia de chamadas soltas, por um motivo pratico: o
@@ -1996,6 +2038,8 @@ _MIGRACOES = (
     _migrar_roteiros_de_aula,
     # Depois de _migrar_tabelas_login: convites referencia usuarios(id).
     _migrar_tabela_convites,
+    # Depois de _migrar_planos_de_aula: precisa de planos_de_aula existindo.
+    _migrar_professor_id,
 )
 
 # A versao do schema que ESTE codigo sabe montar: uma por migracao registrada.
@@ -2145,7 +2189,7 @@ def buscar_turma_por_id(turma_id):
         ).fetchone()
 
 
-def iniciar_sessao(turma_id, aula_id=None):
+def iniciar_sessao(turma_id, aula_id=None, professor_id=None):
     """Cria a sessao e ja marca todos os alunos da turma como ausentes por padrao.
 
     Assim, quem nunca for detectado durante a aula fica com presente=0 explicito
@@ -2154,12 +2198,16 @@ def iniciar_sessao(turma_id, aula_id=None):
     aula_id (opcional): a aula em curso quando a captura ligou automatico. Fica
     NULL na selecao manual sem aula agendada — a sessao vale pela turma escolhida,
     so' nao carrega materia/horario de uma aula especifica.
+
+    professor_id (opcional, papeis 03/10/2026): quem ligou a camera pelo app. E'
+    o dono da sessao; NULL (modo automatico, sem app) cai pro dono da aula e,
+    sem aula, so' o admin ve (ver cupcam/gestao/escopo.py).
     """
     with get_connection() as conn:
         cursor = conn.execute(
-            "INSERT INTO sessoes (turma_id, aula_id, iniciada_em) "
-            "VALUES (?, ?, datetime('now', 'localtime'))",
-            (turma_id, aula_id),
+            "INSERT INTO sessoes (turma_id, aula_id, iniciada_em, professor_id) "
+            "VALUES (?, ?, datetime('now', 'localtime'), ?)",
+            (turma_id, aula_id, professor_id),
         )
         sessao_id = cursor.lastrowid
 
@@ -2967,7 +3015,7 @@ def editar_conteudo(sessao_id, topicos, resumo, ate_onde):
         return cursor.rowcount > 0
 
 
-def listar_conteudos_da_turma(turma_id, limite=20):
+def listar_conteudos_da_turma(turma_id, limite=20, professor_id=None):
     """Conteudos registrados de uma turma, do mais recente pro mais antigo.
 
     E' a consulta que as features D ("onde parei nesta turma?") e I (diario de
@@ -2980,7 +3028,14 @@ def listar_conteudos_da_turma(turma_id, limite=20):
     Traz tambem a `materia` (nome da materia), que vem de sessoes.aula_id ->
     aulas.materia_id -> materias.nome; a chave e' None se a sessao nao tem
     aula associada (camera ligada fora da grade).
+
+    `professor_id` (papeis, 03/10/2026): so' as sessoes de que ele e' dono
+    (quem ligou a camera; sem isso, o dono da aula).
     """
+    filtro, parametros = "", (turma_id, limite)
+    if professor_id is not None:
+        filtro = "AND COALESCE(s.professor_id, aulas.professor_id) = ? "
+        parametros = (turma_id, professor_id, limite)
     with get_connection() as conn:
         linhas = conn.execute(
             "SELECT c.id, c.sessao_id, c.topicos_json, c.resumo, c.ate_onde, "
@@ -2992,9 +3047,10 @@ def listar_conteudos_da_turma(turma_id, limite=20):
             "LEFT JOIN aulas ON aulas.id = s.aula_id "
             "LEFT JOIN materias ON materias.id = aulas.materia_id "
             "WHERE s.turma_id = ? "
-            "ORDER BY s.iniciada_em DESC, c.id DESC "
+            + filtro
+            + "ORDER BY s.iniciada_em DESC, c.id DESC "
             "LIMIT ?",
-            (turma_id, limite),
+            parametros,
         ).fetchall()
 
     resultado = []
@@ -3027,7 +3083,7 @@ def _linha_de_conteudo(linha):
     return item
 
 
-def listar_sessoes_por_id_com_conteudo(sessao_ids, turma_id=None):
+def listar_sessoes_por_id_com_conteudo(sessao_ids, turma_id=None, professor_id=None):
     """As sessoes pedidas por ID, com o conteudo registrado quando existe.
 
     Irma de `listar_sessoes_da_turma_com_conteudo`: mesmos campos e mesma
@@ -3056,7 +3112,11 @@ def listar_sessoes_por_id_com_conteudo(sessao_ids, turma_id=None):
     # (o modelo os repassa do que a tela mandou).
     marcadores = ",".join("?" for _ in ids)
     condicao_de_turma = " AND s.turma_id = ?" if turma_id is not None else ""
-    parametros = [*ids, turma_id] if turma_id is not None else ids
+    parametros = [*ids, turma_id] if turma_id is not None else list(ids)
+    # Papeis (03/10/2026): sessao de outro dono some como se o id nao existisse.
+    if professor_id is not None:
+        condicao_de_turma += " AND COALESCE(s.professor_id, aulas.professor_id) = ?"
+        parametros.append(professor_id)
 
     with get_connection() as conn:
         linhas = conn.execute(
@@ -3077,7 +3137,7 @@ def listar_sessoes_por_id_com_conteudo(sessao_ids, turma_id=None):
     return [_linha_de_conteudo(linha) for linha in linhas]
 
 
-def listar_sessoes_da_turma_com_conteudo(turma_id, limite=20):
+def listar_sessoes_da_turma_com_conteudo(turma_id, limite=20, professor_id=None):
     """As N ultimas SESSOES (aulas que aconteceram) de uma turma, com o
     conteudo registrado quando existe.
 
@@ -3111,7 +3171,14 @@ def listar_sessoes_da_turma_com_conteudo(turma_id, limite=20):
     achou material). Os dois sao "sem conteudo aproveitavel" do ponto de
     vista de `continuidade.aulas_uteis`, mas so' o primeiro caso nao tem nada
     que o professor possa editar na tela do relatorio.
+
+    `professor_id` (papeis, 03/10/2026): so' as sessoes de que ele e' dono; o
+    LIMIT conta as aulas DELE, nao as da turma.
     """
+    filtro, parametros = "", (turma_id, limite)
+    if professor_id is not None:
+        filtro = "AND COALESCE(s.professor_id, aulas.professor_id) = ? "
+        parametros = (turma_id, professor_id, limite)
     with get_connection() as conn:
         linhas = conn.execute(
             "SELECT c.id, c.topicos_json, c.resumo, c.ate_onde, "
@@ -3123,15 +3190,16 @@ def listar_sessoes_da_turma_com_conteudo(turma_id, limite=20):
             "LEFT JOIN aulas ON aulas.id = s.aula_id "
             "LEFT JOIN materias ON materias.id = aulas.materia_id "
             "WHERE s.turma_id = ? "
-            "ORDER BY s.iniciada_em DESC, s.id DESC "
+            + filtro
+            + "ORDER BY s.iniciada_em DESC, s.id DESC "
             "LIMIT ?",
-            (turma_id, limite),
+            parametros,
         ).fetchall()
 
     return [_linha_de_conteudo(linha) for linha in linhas]
 
 
-def listar_sessoes_da_turma_no_periodo(turma_id, inicio, fim):
+def listar_sessoes_da_turma_no_periodo(turma_id, inicio, fim, professor_id=None):
     """As sessoes de uma turma entre duas datas, com o conteudo quando existe.
 
     Irma de `listar_sessoes_da_turma_com_conteudo`, e pela MESMA razao dela:
@@ -3152,7 +3220,13 @@ def listar_sessoes_da_turma_no_periodo(turma_id, inicio, fim):
     Ordem CRESCENTE, ao contrario da irma: o rascunho do conselho conta o
     bimestre do comeco pro fim, e inverter aqui pouparia cada consumidor de
     lembrar.
+
+    `professor_id` (papeis, 03/10/2026): so' as sessoes de que ele e' dono.
     """
+    filtro, parametros = "", (turma_id, inicio, fim)
+    if professor_id is not None:
+        filtro = "  AND COALESCE(s.professor_id, aulas.professor_id) = ? "
+        parametros = (turma_id, inicio, fim, professor_id)
     with get_connection() as conn:
         linhas = conn.execute(
             "SELECT c.id, c.topicos_json, c.resumo, c.ate_onde, "
@@ -3167,8 +3241,9 @@ def listar_sessoes_da_turma_no_periodo(turma_id, inicio, fim):
             "WHERE s.turma_id = ? "
             "  AND s.iniciada_em >= ? "
             "  AND s.iniciada_em < date(?, '+1 day') "
-            "ORDER BY s.iniciada_em ASC, s.id ASC",
-            (turma_id, inicio, fim),
+            + filtro
+            + "ORDER BY s.iniciada_em ASC, s.id ASC",
+            parametros,
         ).fetchall()
 
     registros = []

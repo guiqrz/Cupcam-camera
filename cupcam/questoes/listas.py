@@ -140,7 +140,7 @@ def _linha_para_lista(linha):
     }
 
 
-def criar_lista(titulo, questao_ids):
+def criar_lista(titulo, questao_ids, professor_id=None):
     """Cria uma lista NOVA. Exige pelo menos 1 id. Levanta IdsInvalidosError e
     nao grava nada se algum id for invalido."""
     ids = _validar_ids(questao_ids, minimo=1)
@@ -150,9 +150,9 @@ def criar_lista(titulo, questao_ids):
     with get_connection() as conn:
         cursor = conn.execute(
             "INSERT INTO listas_exercicios "
-            "(conversa_id, titulo, questao_ids, criada_em, atualizada_em) "
-            "VALUES (NULL, ?, ?, ?, ?)",
-            (titulo_final, json.dumps(ids), agora, agora),
+            "(conversa_id, titulo, questao_ids, criada_em, atualizada_em, professor_id) "
+            "VALUES (NULL, ?, ?, ?, ?, ?)",
+            (titulo_final, json.dumps(ids), agora, agora, professor_id),
         )
         return cursor.lastrowid
 

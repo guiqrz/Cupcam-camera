@@ -207,7 +207,7 @@ def repartir_tempo_da_sessao(sessao_id):
     }
 
 
-def repartir_tempo_da_turma(turma_id, limite=10):
+def repartir_tempo_da_turma(turma_id, limite=10, professor_id=None):
     """Tendencia das ultimas aulas encerradas de uma turma.
 
     O valor da F1 nao esta numa aula isolada e sim na SERIE: "voce recuperou 11
@@ -216,14 +216,27 @@ def repartir_tempo_da_turma(turma_id, limite=10):
 
     Aula sem leitura util entra na lista com `observado=False` em vez de ser
     escondida — sumir com ela faria a media parecer melhor do que foi.
+
+    `professor_id` (papeis, 03/10/2026): so' as aulas de que ele e' dono (quem
+    ligou a camera; sem isso, o dono da aula da grade).
     """
     with get_connection() as conn:
-        sessoes = conn.execute(
-            """SELECT id FROM sessoes
-                WHERE turma_id = ? AND encerrada_em IS NOT NULL
-             ORDER BY iniciada_em DESC LIMIT ?""",
-            (turma_id, limite),
-        ).fetchall()
+        if professor_id is None:
+            sessoes = conn.execute(
+                """SELECT id FROM sessoes
+                    WHERE turma_id = ? AND encerrada_em IS NOT NULL
+                 ORDER BY iniciada_em DESC LIMIT ?""",
+                (turma_id, limite),
+            ).fetchall()
+        else:
+            sessoes = conn.execute(
+                """SELECT s.id FROM sessoes s
+                     LEFT JOIN aulas a ON a.id = s.aula_id
+                    WHERE s.turma_id = ? AND s.encerrada_em IS NOT NULL
+                      AND COALESCE(s.professor_id, a.professor_id) = ?
+                 ORDER BY s.iniciada_em DESC LIMIT ?""",
+                (turma_id, professor_id, limite),
+            ).fetchall()
 
     aulas = [repartir_tempo_da_sessao(linha["id"]) for linha in sessoes]
     # Da mais antiga pra mais nova: a tela desenha a linha do tempo da esquerda

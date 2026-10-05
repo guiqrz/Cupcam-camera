@@ -8,6 +8,7 @@ confirmar" sao tres lugares onde a trava pode ser afrouxada por engano.
 import unicodedata
 from collections import namedtuple
 
+from cupcam.gestao import escopo as esc
 from cupcam.persistencia.banco import get_connection
 
 # Campos que o professor PRECISA fornecer. Nenhum deles tem default nem e'
@@ -25,6 +26,24 @@ def _texto(valor):
     if valor is None:
         return ""
     return str(valor).strip()
+
+
+def turmas_visiveis(conn):
+    """Linhas (id, nome, sala_id) das turmas que a conta em curso enxerga.
+
+    Papeis (03/10/2026): professor so' ve as turmas onde da' aula; coordenacao,
+    admin e chamadas sem escopo (testes, scripts) veem todas. TODA ferramenta
+    que acha turma por nome passa por aqui -- e' o que impede o professor de
+    chegar, pelo chat, aos alunos e as aulas de uma turma que nao e' dele.
+    """
+    escopo = esc.escopo_atual()
+    if escopo is None or not escopo.e_professor:
+        return conn.execute("SELECT id, nome, sala_id FROM turmas ORDER BY nome").fetchall()
+    return conn.execute(
+        "SELECT id, nome, sala_id FROM turmas WHERE id IN "
+        "(SELECT turma_id FROM aulas WHERE professor_id = ?) ORDER BY nome",
+        (escopo.usuario_id,),
+    ).fetchall()
 
 
 def _sem_acento(texto):
@@ -182,7 +201,7 @@ def resolver_turma_por_nome(nome, sugestao_extra=None, sala=None):
     """
     alvo = _sem_acento(nome)
     with get_connection() as conn:
-        linhas = conn.execute("SELECT id, nome, sala_id FROM turmas").fetchall()
+        linhas = turmas_visiveis(conn)
 
     # A sala filtra ANTES das regras de nome, entao ela restringe o universo
     # em vez de competir com o nome: o que sobra passa pelas mesmas tres regras

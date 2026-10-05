@@ -60,19 +60,34 @@ FATOR_TIMEOUT_TRANSCRICAO = 10
 # carregando o modelo de 670 MB estouraria isso facil.
 TIMEOUT_MINIMO_TRANSCRICAO_SEG = 600
 
+# Dono efetivo da sessao (papeis B+C, 03/10/2026): o mesmo SQL de
+# cupcam/gestao/escopo.py, repetido aqui como texto pra este modulo nao importar
+# a camada de gestao. Exige `sessoes s LEFT JOIN aulas a ON a.id = s.aula_id`.
+_DONO_DA_SESSAO = "COALESCE(s.professor_id, a.professor_id)"
 
-def listar_turmas():
+
+def listar_turmas(professor_id=None):
     """Todas as turmas cadastradas, ordenadas por nome.
 
     Devolve uma lista de dicts {id, nome, sala_id}. A turma virou so' IDENTIDADE
     (nome + sala): a agenda (dia/horario/materia) mora nas aulas agora e sai por
     listar_aulas_da_turma — nao vem aqui. Lista vazia se nao ha turma nenhuma
     (nao e' erro).
+
+    `professor_id` (papeis, 03/10/2026): so' as turmas onde ele tem aula. None =
+    todas, como sempre foi.
     """
     with get_connection() as conn:
-        linhas = conn.execute(
-            "SELECT id, nome, sala_id FROM turmas ORDER BY nome"
-        ).fetchall()
+        if professor_id is None:
+            linhas = conn.execute(
+                "SELECT id, nome, sala_id FROM turmas ORDER BY nome"
+            ).fetchall()
+        else:
+            linhas = conn.execute(
+                "SELECT id, nome, sala_id FROM turmas WHERE id IN "
+                "(SELECT turma_id FROM aulas WHERE professor_id = ?) ORDER BY nome",
+                (professor_id,),
+            ).fetchall()
     return [dict(linha) for linha in linhas]
 
 
@@ -182,7 +197,25 @@ def _montar_aula_da_grade(linha):
     return aula
 
 
-def listar_aulas_da_turma(turma_id, semana=None):
+def _filtro_do_professor_na_aula(professor_id):
+    """(" AND a.professor_id = ?", (id,)) ou ("", ()) quando nao ha filtro.
+
+    Sem filtro o SQL fica LITERALMENTE o de antes dos papeis: e' o que garante a
+    tela do admin identica byte a byte (ele demonstra o app com ela).
+    """
+    if professor_id is None:
+        return "", ()
+    return " AND a.professor_id = ?", (professor_id,)
+
+
+def _filtro_do_professor_na_sessao(professor_id):
+    """Mesmo contrato de _filtro_do_professor_na_aula, pelo dono efetivo da sessao."""
+    if professor_id is None:
+        return "", ()
+    return f" AND {_DONO_DA_SESSAO} = ?", (professor_id,)
+
+
+def listar_aulas_da_turma(turma_id, semana=None, professor_id=None):
     """Aulas da turma, ordenadas por dia e horario.
 
     Devolve lista de dicts {id, turma_id, turma_nome, dia_semana,
@@ -206,10 +239,12 @@ def listar_aulas_da_turma(turma_id, semana=None):
     os campos novos. Nenhum campo antigo mudou de nome nem de significado.
     """
     domingo = domingo_da_semana(_como_data(semana))
+    filtro, extra = _filtro_do_professor_na_aula(professor_id)
     with get_connection() as conn:
         linhas = conn.execute(
-            _SELECT_DA_GRADE + " WHERE a.turma_id = ? ORDER BY a.dia_semana, a.hora_inicio",
-            (domingo, domingo, turma_id),
+            _SELECT_DA_GRADE
+            + " WHERE a.turma_id = ?" + filtro + " ORDER BY a.dia_semana, a.hora_inicio",
+            (domingo, domingo, turma_id) + extra,
         ).fetchall()
     return [_montar_aula_da_grade(linha) for linha in linhas]
 
@@ -619,7 +654,7 @@ def _titulo_do_conteudo(topicos_json):
     return primeiro or None
 
 
-def _listar_sessoes_com_aula(turma_id):
+def _listar_sessoes_com_aula(turma_id, professor_id=None):
     """Sessoes da turma (mais recente primeiro) ja com horario/materia da AULA.
 
     Igual a listar_sessoes_da_turma, mas trazendo o contexto da aula vinculada —
@@ -634,7 +669,10 @@ def _listar_sessoes_com_aula(turma_id):
     aqui seria uma consulta por sessao. Aula sem registro vem com as colunas em
     NULL — estado normal e dominante no banco real (11 das 18 sessoes da turma
     2 nao tem linha em conteudos_aula).
+
+    `professor_id`: so' as sessoes de que ele e' dono (papeis, 03/10/2026).
     """
+    filtro, extra = _filtro_do_professor_na_sessao(professor_id)
     with get_connection() as conn:
         return conn.execute(
             """
@@ -654,10 +692,12 @@ def _listar_sessoes_com_aula(turma_id):
             LEFT JOIN aulas a ON a.id = s.aula_id
             LEFT JOIN materias m ON m.id = a.materia_id
             LEFT JOIN conteudos_aula ca ON ca.sessao_id = s.id
-            WHERE s.turma_id = ?
+            WHERE s.turma_id = ?"""
+            + filtro
+            + """
             ORDER BY s.iniciada_em DESC
             """,
-            (turma_id,),
+            (turma_id,) + extra,
         ).fetchall()
 
 
@@ -723,7 +763,7 @@ def _media_presenca_historica_da_turma(turma_id, excluir_sessao_id):
 # tela precisa numa estrutura so', pro site preencher com uma unica requisicao.
 # Devolvem None quando a turma/sessao nao existe (a API traduz pra 404).
 
-def montar_aulas_da_turma(turma_id):
+def montar_aulas_da_turma(turma_id, professor_id=None):
     """Tela "Minhas Aulas": cards das sessoes da turma, da mais recente pra antiga.
 
     Cada card traz engajamento_pct (media de "atento" da aula, 0-100, do insight
@@ -749,7 +789,7 @@ def montar_aulas_da_turma(turma_id):
     # As sessoes vem primeiro porque a consulta delas ja' devolve turma_nome no
     # JOIN. Com sessao na mao, a turma esta respondida e a consulta separada
     # (`_buscar_turma`) fica de fora — um comando a menos no caminho comum.
-    sessoes = _listar_sessoes_com_aula(turma_id)
+    sessoes = _listar_sessoes_com_aula(turma_id, professor_id=professor_id)
 
     if not sessoes:
         # Sem sessao nao ha turma_nome no JOIN, e ainda e' preciso separar dois
@@ -831,7 +871,7 @@ def montar_aulas_da_turma(turma_id):
     }
 
 
-def montar_semana_do_professor(turma_id=None, conn=None, semana=None):
+def montar_semana_do_professor(turma_id=None, conn=None, semana=None, professor_id=None):
     """Grade agrupada por dia da semana, pro bloco "Sua semana" da tela Minhas Aulas.
 
     turma_id None = todas as turmas (estado "Todas as turmas"); com um id, so' a
@@ -856,18 +896,21 @@ def montar_semana_do_professor(turma_id=None, conn=None, semana=None):
     # banco na nuvem cada conexao e' uma viagem de rede — medida em ~2s — e esta
     # funcao roda DENTRO do `with` de la'. contextlib.nullcontext deixa o mesmo
     # `with` servir aos dois casos sem duplicar o corpo da consulta.
+    filtro, extra = _filtro_do_professor_na_aula(professor_id)
     gerenciador = get_connection() if conn is None else contextlib.nullcontext(conn)
     with gerenciador as conn:
         if turma_id is None:
+            # "WHERE 1 = 1" so' quando ha' filtro: sem ele o SQL e' o de sempre.
+            onde = " WHERE 1 = 1" + filtro if filtro else ""
             linhas = conn.execute(
-                _SELECT_DA_GRADE + " ORDER BY a.dia_semana, a.hora_inicio, t.nome",
-                (domingo, domingo),
+                _SELECT_DA_GRADE + onde + " ORDER BY a.dia_semana, a.hora_inicio, t.nome",
+                (domingo, domingo) + extra,
             ).fetchall()
         else:
             linhas = conn.execute(
                 _SELECT_DA_GRADE
-                + " WHERE a.turma_id = ? ORDER BY a.dia_semana, a.hora_inicio",
-                (domingo, domingo, turma_id),
+                + " WHERE a.turma_id = ?" + filtro + " ORDER BY a.dia_semana, a.hora_inicio",
+                (domingo, domingo, turma_id) + extra,
             ).fetchall()
 
     por_dia = {dia: [] for dia in range(7)}
@@ -905,7 +948,7 @@ def semanas_do_mes(referencia=None):
     return domingos
 
 
-def montar_mes_do_professor(turma_id=None, conn=None, referencia=None):
+def montar_mes_do_professor(turma_id=None, conn=None, referencia=None, professor_id=None):
     """Todas as semanas do mes de uma vez, pra tela trocar de semana sem rede.
 
     POR QUE ESTA FUNCAO EXISTE (medido em 06/09/2026, contra o Turso real)
@@ -937,6 +980,9 @@ def montar_mes_do_professor(turma_id=None, conn=None, referencia=None):
     valores = ",".join(f"('{domingo}')" for domingo in domingos)
     filtro = "WHERE a.turma_id = ?" if turma_id is not None else ""
     parametros = (turma_id,) if turma_id is not None else ()
+    if professor_id is not None:
+        filtro = (filtro + " AND" if filtro else "WHERE") + " a.professor_id = ?"
+        parametros += (professor_id,)
 
     sql = f"""
         WITH semanas(domingo) AS (VALUES {valores})
@@ -1004,7 +1050,7 @@ def montar_mes_do_professor(turma_id=None, conn=None, referencia=None):
 MATERIA_NAO_INFORMADA = "sem materia"
 
 
-def montar_visao_geral(conn=None, semana=None):
+def montar_visao_geral(conn=None, semana=None, professor_id=None):
     """Estado "Todas as turmas" da tela Minhas Aulas — os numeros do topo.
 
     Rota gorda: devolve tudo numa requisicao (numeros + semana + lembretes).
@@ -1023,13 +1069,15 @@ def montar_visao_geral(conn=None, semana=None):
     # e pra lembretes.listar. Ver o comentario la'.
     gerenciador = get_connection() if conn is None else contextlib.nullcontext(conn)
     with gerenciador as conn:
-        numeros = montar_numeros_gerais(conn=conn)
+        numeros = montar_numeros_gerais(conn=conn, professor_id=professor_id)
         # A MESMA conexao, e nao uma nova: esta linha roda dentro do `with`.
-        numeros["semana"] = montar_semana_do_professor(conn=conn, semana=semana)
+        numeros["semana"] = montar_semana_do_professor(
+            conn=conn, semana=semana, professor_id=professor_id
+        )
     return numeros
 
 
-def montar_numeros_gerais(conn=None):
+def montar_numeros_gerais(conn=None, professor_id=None):
     """Os numeros do topo da tela Minhas Aulas, SEM a grade da semana.
 
     POR QUE E' UMA FUNCAO SEPARADA (medido em 05/09/2026 contra o Turso real):
@@ -1059,14 +1107,29 @@ def montar_numeros_gerais(conn=None):
     2. AULAS POR MATERIA (o donut) conta sessao sem aula vinculada numa fatia
        MATERIA_NAO_INFORMADA, nunca a descarta. Descartar faria as fatias somarem
        menos que o total de aulas logo acima, no mesmo cartao.
+
+    `professor_id` (papeis, 03/10/2026): alunos e turmas viram os das turmas onde
+    ele da' aula, e as sessoes, as de que ele e' dono. None = a escola inteira.
     """
     gerenciador = get_connection() if conn is None else contextlib.nullcontext(conn)
     with gerenciador as conn:
-        total_alunos = conn.execute("SELECT COUNT(*) AS n FROM alunos").fetchone()["n"]
-        total_turmas = conn.execute("SELECT COUNT(*) AS n FROM turmas").fetchone()["n"]
+        if professor_id is None:
+            total_alunos = conn.execute("SELECT COUNT(*) AS n FROM alunos").fetchone()["n"]
+            total_turmas = conn.execute("SELECT COUNT(*) AS n FROM turmas").fetchone()["n"]
+        else:
+            turmas_dele = "SELECT turma_id FROM aulas WHERE professor_id = ?"
+            total_alunos = conn.execute(
+                f"SELECT COUNT(*) AS n FROM alunos WHERE turma_id IN ({turmas_dele})",
+                (professor_id,),
+            ).fetchone()["n"]
+            total_turmas = conn.execute(
+                f"SELECT COUNT(*) AS n FROM turmas WHERE id IN ({turmas_dele})",
+                (professor_id,),
+            ).fetchone()["n"]
 
         # LEFT JOIN ate' materias: a sessao pode nao ter aula, e a aula pode nao
         # ter materia. Os dois caminhos caem em MATERIA_NAO_INFORMADA.
+        filtro, extra = _filtro_do_professor_na_sessao(professor_id)
         linhas = conn.execute(
             """
             SELECT s.iniciada_em, s.encerrada_em, m.nome AS materia_nome
@@ -1074,6 +1137,8 @@ def montar_numeros_gerais(conn=None):
             LEFT JOIN aulas a ON a.id = s.aula_id
             LEFT JOIN materias m ON m.id = a.materia_id
             """
+            + (" WHERE 1 = 1" + filtro if filtro else ""),
+            extra,
         ).fetchall()
 
     por_materia = {}
@@ -1344,7 +1409,7 @@ def montar_relatorio_da_sessao(sessao_id):
     }
 
 
-def montar_estatisticas_da_turma(turma_id):
+def montar_estatisticas_da_turma(turma_id, professor_id=None):
     """Numeros agregados de uma turma: aulas, alunos, periodo e frequencia.
 
     So' os numeros que o CUPCAM realmente tem — o chat de I.A. em si e' de
@@ -1359,6 +1424,9 @@ def montar_estatisticas_da_turma(turma_id):
     `frequencia_por_aula` e' a mesma medida por sessao, em ordem cronologica,
     pras barrinhas do card. Sessao sem nenhum registro de chamada nao entra na
     lista: uma barra a zero leria como "ninguem veio" onde nada foi medido.
+
+    `professor_id` (papeis, 03/10/2026): so' as sessoes de que ele e' dono. Os
+    alunos continuam sendo os da turma inteira (sao dele tambem).
     """
     # QUATRO CONSULTAS VIRARAM UMA (22/08/2026).
     #
@@ -1375,15 +1443,25 @@ def montar_estatisticas_da_turma(turma_id):
     # `turma_existe` e' o que distingue turma inexistente (404) de turma sem
     # nada cadastrado: sem essa coluna, as contagens viriam zero nos dois casos
     # e a rota devolveria 200 para uma turma que nao existe.
+    # De onde vem as sessoes: a tabela inteira, ou so' as do professor. Sem
+    # filtro o texto do SQL fica identico ao de antes dos papeis.
+    if professor_id is None:
+        fonte, parametros_extra = "sessoes", {}
+    else:
+        fonte = (
+            "(SELECT s.* FROM sessoes s LEFT JOIN aulas a ON a.id = s.aula_id "
+            f"WHERE {_DONO_DA_SESSAO} = :professor)"
+        )
+        parametros_extra = {"professor": professor_id}
     with get_connection() as conn:
         resumo = conn.execute(
-            """
+            f"""
             SELECT
               (SELECT nome FROM turmas WHERE id = :turma) AS turma_nome,
               (SELECT COUNT(*) FROM turmas WHERE id = :turma) AS turma_existe,
-              (SELECT COUNT(*) FROM sessoes WHERE turma_id = :turma) AS aulas_n,
-              (SELECT MIN(iniciada_em) FROM sessoes WHERE turma_id = :turma) AS primeira,
-              (SELECT MAX(iniciada_em) FROM sessoes WHERE turma_id = :turma) AS ultima,
+              (SELECT COUNT(*) FROM {fonte} WHERE turma_id = :turma) AS aulas_n,
+              (SELECT MIN(iniciada_em) FROM {fonte} WHERE turma_id = :turma) AS primeira,
+              (SELECT MAX(iniciada_em) FROM {fonte} WHERE turma_id = :turma) AS ultima,
               (SELECT COUNT(*) FROM alunos WHERE turma_id = :turma) AS alunos_n,
               -- Frequencia da TURMA: presencas sobre registros de chamada,
               -- somando todas as sessoes. E' presenca agregada, nao
@@ -1395,13 +1473,13 @@ def montar_estatisticas_da_turma(turma_id):
               -- turmas de uma vez. A sessao diz em qual turma aquela chamada
               -- aconteceu, e isso nao muda.
               (SELECT COUNT(*)
-                 FROM chamada c JOIN sessoes s ON s.id = c.sessao_id
+                 FROM chamada c JOIN {fonte} s ON s.id = c.sessao_id
                 WHERE s.turma_id = :turma) AS registros,
               (SELECT COALESCE(SUM(c.presente), 0)
-                 FROM chamada c JOIN sessoes s ON s.id = c.sessao_id
+                 FROM chamada c JOIN {fonte} s ON s.id = c.sessao_id
                 WHERE s.turma_id = :turma) AS presencas
             """,
-            {"turma": turma_id},
+            {"turma": turma_id, **parametros_extra},
         ).fetchone()
 
         if not resumo["turma_existe"]:
@@ -1422,19 +1500,19 @@ def montar_estatisticas_da_turma(turma_id):
         # da mais antiga a mais recente. Sessao sem chamada nenhuma fica de
         # fora (o HAVING) — barra vazia leria como "ninguem veio".
         por_aula = conn.execute(
-            """
+            f"""
             SELECT s.id AS sessao_id,
                    s.iniciada_em AS data,
                    COUNT(c.id) AS registros,
                    COALESCE(SUM(c.presente), 0) AS presencas
-            FROM sessoes s
+            FROM {fonte} s
             JOIN chamada c ON c.sessao_id = s.id
-            WHERE s.turma_id = ?
+            WHERE s.turma_id = :turma
             GROUP BY s.id
             HAVING COUNT(c.id) > 0
             ORDER BY s.iniciada_em
             """,
-            (turma_id,),
+            {"turma": turma_id, **parametros_extra},
         ).fetchall()
 
     registros = presenca["registros"]
@@ -1752,7 +1830,7 @@ def montar_transcricao_da_sessao(sessao_id):
     }
 
 
-def montar_continuidade_da_turma(turma_id, limite=20):
+def montar_continuidade_da_turma(turma_id, limite=20, professor_id=None):
     """Tela "Onde parei nesta turma?" (feature D): historico do conteudo dado.
 
     Devolve SO' o que esta no banco. O paragrafo costurado pela IA e' juntado
@@ -1774,7 +1852,7 @@ def montar_continuidade_da_turma(turma_id, limite=20):
     if turma is None:
         return None
 
-    conteudos = listar_conteudos_da_turma(turma_id, limite=limite)
+    conteudos = listar_conteudos_da_turma(turma_id, limite=limite, professor_id=professor_id)
 
     aulas = [
         {

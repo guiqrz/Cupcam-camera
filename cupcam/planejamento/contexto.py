@@ -6,10 +6,15 @@ Leitura pura: nao chama IA e nao grava nada. Tres regras de privacidade
 - transcricao sai cortada e marcada como uso interno — o modelo raciocina com
   ela, mas o plano gravado nao pode carrega-la (ver campos.py e o prompt);
 - aula sem registro e' DECLARADA, nunca escondida.
+
+Papeis (03/10/2026): com `escopo`, o professor so' le as proprias aulas,
+sessoes e falas. O admin le tudo, inclusive a transcricao de qualquer aula
+(decisao do usuario de 03/10/2026).
 """
 
 from datetime import date, timedelta
 
+from cupcam.gestao.escopo import SQL_DONO_DA_SESSAO
 from cupcam.persistencia import banco, consultas
 from cupcam.persistencia.banco import get_connection
 
@@ -20,12 +25,15 @@ AULAS_DE_ENGAJAMENTO = 5
 AULAS_DE_TRANSCRICAO = 2
 
 
-def _aulas_da_turma(conn, turma_id):
+def _aulas_da_turma(conn, turma_id, professor_id=None):
+    filtro, parametros = "", (turma_id,)
+    if professor_id is not None:
+        filtro, parametros = "AND a.professor_id = ? ", (turma_id, professor_id)
     return conn.execute(
         "SELECT a.id, a.dia_semana, a.hora_inicio, m.nome AS materia "
         "FROM aulas a LEFT JOIN materias m ON m.id = a.materia_id "
-        "WHERE a.turma_id = ? ORDER BY a.dia_semana, a.hora_inicio",
-        (turma_id,),
+        "WHERE a.turma_id = ? " + filtro + "ORDER BY a.dia_semana, a.hora_inicio",
+        parametros,
     ).fetchall()
 
 
@@ -51,9 +59,11 @@ def _proxima_aula(aulas, data, hoje):
     return None
 
 
-def _onde_parou(turma_id):
+def _onde_parou(turma_id, professor_id=None):
     registradas, sem_registro = [], []
-    for linha in banco.listar_sessoes_da_turma_com_conteudo(turma_id, limite=AULAS_DE_CONTEUDO):
+    for linha in banco.listar_sessoes_da_turma_com_conteudo(
+        turma_id, limite=AULAS_DE_CONTEUDO, professor_id=professor_id
+    ):
         dia = (linha["sessao_iniciada_em"] or "")[:10]
         if linha["id"] is None or linha["fonte"] == banco.FONTE_NENHUMA:
             sem_registro.append(dia)
@@ -62,11 +72,17 @@ def _onde_parou(turma_id):
     return registradas, sem_registro
 
 
-def _engajamento(conn, turma_id):
+def _engajamento(conn, turma_id, professor_id=None):
+    filtro, parametros = "", (turma_id, AULAS_DE_ENGAJAMENTO)
+    if professor_id is not None:
+        filtro = f"AND {SQL_DONO_DA_SESSAO} = ? "
+        parametros = (turma_id, professor_id, AULAS_DE_ENGAJAMENTO)
     sessoes = conn.execute(
-        "SELECT id, iniciada_em FROM sessoes WHERE turma_id = ? AND encerrada_em IS NOT NULL "
-        "ORDER BY iniciada_em DESC LIMIT ?",
-        (turma_id, AULAS_DE_ENGAJAMENTO),
+        "SELECT s.id, s.iniciada_em FROM sessoes s LEFT JOIN aulas a ON a.id = s.aula_id "
+        "WHERE s.turma_id = ? AND s.encerrada_em IS NOT NULL "
+        + filtro
+        + "ORDER BY s.iniciada_em DESC LIMIT ?",
+        parametros,
     ).fetchall()
     por_sessao = consultas.buscar_insights_de_varias_sessoes([s["id"] for s in sessoes])
     resultado = []
@@ -86,11 +102,19 @@ def _engajamento(conn, turma_id):
     return resultado
 
 
-def _transcricao(conn, turma_id):
+def _transcricao(conn, turma_id, professor_id=None):
+    """Falas das ultimas aulas. Com `professor_id`, so' das sessoes dele."""
+    filtro, parametros = "", (turma_id, banco.ESTADO_PRONTA, AULAS_DE_TRANSCRICAO)
+    if professor_id is not None:
+        filtro = f"AND {SQL_DONO_DA_SESSAO} = ? "
+        parametros = (turma_id, banco.ESTADO_PRONTA, professor_id, AULAS_DE_TRANSCRICAO)
     linhas = conn.execute(
         "SELECT s.iniciada_em, t.texto FROM transcricoes t JOIN sessoes s ON s.id = t.sessao_id "
-        "WHERE s.turma_id = ? AND t.estado = ? ORDER BY s.iniciada_em DESC LIMIT ?",
-        (turma_id, banco.ESTADO_PRONTA, AULAS_DE_TRANSCRICAO),
+        "LEFT JOIN aulas a ON a.id = s.aula_id "
+        "WHERE s.turma_id = ? AND t.estado = ? "
+        + filtro
+        + "ORDER BY s.iniciada_em DESC LIMIT ?",
+        parametros,
     ).fetchall()
     return [
         {"data": (l["iniciada_em"] or "")[:10], "trecho": (l["texto"] or "")[:LIMITE_DA_TRANSCRICAO]}
@@ -98,18 +122,22 @@ def _transcricao(conn, turma_id):
     ]
 
 
-def montar_contexto(turma_id, data=None, hoje=None):
-    """Tudo o que o plano da turma pode usar. None se a turma nao existe."""
+def montar_contexto(turma_id, data=None, hoje=None, escopo=None):
+    """Tudo o que o plano da turma pode usar. None se a turma nao existe.
+
+    `escopo` None = tudo, como antes dos papeis (testes, scripts).
+    """
     hoje = hoje or date.today()
+    professor_id = escopo.professor_filtrado if escopo is not None else None
     with banco.conexao_compartilhada():
         with get_connection() as conn:
             turma = conn.execute("SELECT id, nome FROM turmas WHERE id = ?", (turma_id,)).fetchone()
             if turma is None:
                 return None
-            aulas = _aulas_da_turma(conn, turma_id)
-            engajamento = _engajamento(conn, turma_id)
-            transcricao = _transcricao(conn, turma_id)
-        onde_parou, sem_registro = _onde_parou(turma_id)
+            aulas = _aulas_da_turma(conn, turma_id, professor_id)
+            engajamento = _engajamento(conn, turma_id, professor_id)
+            transcricao = _transcricao(conn, turma_id, professor_id)
+        onde_parou, sem_registro = _onde_parou(turma_id, professor_id)
     return {
         "turma_id": turma_id,
         "turma": turma["nome"],

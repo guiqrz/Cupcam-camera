@@ -17,6 +17,8 @@ SEGUNDA = "2026-08-24"
 DOMINGO = "2026-08-30"
 
 
+from conftest import headers_de_admin
+
 def _criar_turma(nome="12A", sala="sala_12A"):
     with get_connection() as conn:
         cursor = conn.execute(
@@ -477,7 +479,7 @@ def cliente(banco_temporario, monkeypatch):
     import cupcam.web.api as api
 
     monkeypatch.setattr(api, "API_KEY", CHAVE_TESTE)
-    return TestClient(api.app)
+    return TestClient(api.app, headers=headers_de_admin())
 
 
 def test_rota_de_link_cria_e_aparece_na_listagem(cliente):

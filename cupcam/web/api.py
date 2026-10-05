@@ -94,7 +94,8 @@ from cupcam.gestao.alunos import (
     gerar_thumbnail_de_bytes,
     mudar_turma_por_id,
 )
-from cupcam.gestao.aulas import ConflitoDeHorario
+from cupcam.gestao import agenda_coordenacao
+from cupcam.gestao.aulas import ConflitoDeHorario, ProfessorInvalido
 from cupcam.gestao.materias import MateriaEmUso
 from cupcam.gestao.turmas import TurmaComAlunos, TurmaComHistorico
 from cupcam.analytics import tempo_aula
@@ -102,6 +103,23 @@ from cupcam.persistencia import banco, consultas
 from cupcam.persistencia.banco import ESTADO_TRANSCREVENDO
 from cupcam.web import camera_control, comando_lousa, comando_modo
 from cupcam.web.camera_control import CameraJaRodando
+from cupcam.gestao import escopo as escopo_da_conta
+from cupcam.gestao.escopo import Escopo
+from cupcam.web.permissoes import (
+    exigir_aluno_visivel,
+    exigir_do_criador,
+    exigir_aula_editavel,
+    exigir_aula_visivel,
+    exigir_sessao_visivel,
+    exigir_transcricao_visivel,
+    exigir_turma_visivel,
+    lado_coordenacao,
+    lado_professor,
+    membro_da_equipe,
+    qualquer_papel,
+    so_admin,
+    usuario_da_requisicao,
+)
 
 # Limite de tamanho da foto enviada por upload — protege memoria/tempo de resposta
 # contra arquivos absurdamente grandes (a foto nunca toca o disco, so' fica em RAM).
@@ -778,22 +796,8 @@ def sair(x_sessao: str = Header(default="")):
 # pra decidir se desloga a pessoa ou se e' configuracao do servidor.
 # Quem pode o que vem de gestao/equipe.py -- o app so' esconde os botoes.
 
-_DETALHE_SESSAO_INVALIDA = "sessao invalida ou expirada."
-
-
-def usuario_da_requisicao(x_sessao: str = Header(default="")) -> dict:
-    """Dono da sessao do header X-Sessao, ou 401."""
-    usuario = gestao_usuarios.usuario_da_sessao(x_sessao)
-    if usuario is None:
-        raise HTTPException(status_code=401, detail=_DETALHE_SESSAO_INVALIDA)
-    return usuario
-
-
-def membro_da_equipe(usuario: dict = Depends(usuario_da_requisicao)) -> dict:
-    """Admin ou coordenacao, ou 403."""
-    if not gestao_equipe.pode_ver_equipe(usuario["papel"]):
-        raise HTTPException(status_code=403, detail="sem permissao.")
-    return usuario
+# usuario_da_requisicao e membro_da_equipe moram em cupcam/web/permissoes.py
+# desde os papeis (03/10/2026), junto das dependencias de papel e dono.
 
 
 class NomeDaConta(BaseModel):
@@ -1020,6 +1024,11 @@ class NovaAula(BaseModel):
     hora_inicio: str
     hora_fim: str
     materia_id: int | None = None
+    # Dono da aula (papeis, 03/10/2026). So' coordenacao/admin escolhem; o
+    # professor que manda este campo e' ignorado (vira dono quem cria). No PUT,
+    # campo AUSENTE mantem o dono e `null` explicito tira -- por isso a rota olha
+    # `model_fields_set`, e nao so' o valor.
+    professor_id: int | None = None
 
 
 class MudancaTurma(BaseModel):
@@ -1144,6 +1153,11 @@ class LigarCamera(BaseModel):
     turma_id: int | None = None
     modo: str | None = None
     audio: bool | None = None
+    # Quem ligou (papeis, 03/10/2026). Preenchido pela PONTE da Vercel com o id
+    # do cookie de sessao -- o navegador nao fala com esta rota, e a chave da
+    # camera so' existe no servidor do app. O notebook nao tem as sessoes de
+    # login pra conferir por conta propria (tabela so' da nuvem).
+    professor_id: int | None = None
 
 
 class ModoCamera(BaseModel):
@@ -1263,14 +1277,18 @@ def _uma_conexao_por_requisicao(rota):
 
 @app.get("/turmas")
 @_uma_conexao_por_requisicao
-def turmas():
-    """Todas as turmas — alimenta o dropdown 'Escolha uma turma' das telas."""
-    return consultas.listar_turmas()
+def turmas(escopo: Escopo = Depends(qualquer_papel)):
+    """Turmas do dropdown 'Escolha uma turma' das telas.
+
+    Professor: so' as turmas onde da' aula (papeis, 03/10/2026) -- e e' nelas
+    tambem que ele pode criar aula nova na agenda.
+    """
+    return consultas.listar_turmas(professor_id=escopo.professor_filtrado)
 
 
 @app.get("/visao-geral")
 @_uma_conexao_por_requisicao
-def visao_geral(semana: str | None = None):
+def visao_geral(semana: str | None = None, escopo: Escopo = Depends(lado_professor)):
     """Tela 'Minhas Aulas', estado 'Todas as turmas' — numeros + semana + lembretes.
 
     `semana` ("AAAA-MM-DD", default hoje) so' escolhe de qual ENCONTRO vem plano
@@ -1294,15 +1312,17 @@ def visao_geral(semana: str | None = None):
     # A ordem continua importando pelo mesmo motivo de antes: listar() migra o
     # banco, e montar_visao_geral le' tabelas que a migracao pode acabar de criar.
     with banco.get_connection() as conn:
-        lembretes = gestao_lembretes.listar(conn=conn)
-        dados = consultas.montar_visao_geral(conn=conn, semana=semana)
+        lembretes = gestao_lembretes.listar(conn=conn, escopo=escopo)
+        dados = consultas.montar_visao_geral(
+            conn=conn, semana=semana, professor_id=escopo.professor_filtrado
+        )
     dados["lembretes"] = lembretes
     return dados
 
 
 @app.get("/visao-geral/numeros")
 @_uma_conexao_por_requisicao
-def visao_geral_numeros():
+def visao_geral_numeros(escopo: Escopo = Depends(lado_professor)):
     """Os numeros do topo da tela 'Minhas Aulas', SEM a grade da semana.
 
     POR QUE HA' DUAS ROTAS (medido em 05/09/2026 contra o Turso real):
@@ -1322,15 +1342,17 @@ def visao_geral_numeros():
     # listar() migra o banco antes de ler, e montar_numeros_gerais le' tabelas
     # que a migracao pode acabar de criar.
     with banco.get_connection() as conn:
-        lembretes = gestao_lembretes.listar(conn=conn)
-        dados = consultas.montar_numeros_gerais(conn=conn)
+        lembretes = gestao_lembretes.listar(conn=conn, escopo=escopo)
+        dados = consultas.montar_numeros_gerais(
+            conn=conn, professor_id=escopo.professor_filtrado
+        )
     dados["lembretes"] = lembretes
     return dados
 
 
 @app.get("/visao-geral/semana")
 @_uma_conexao_por_requisicao
-def visao_geral_semana(semana: str | None = None):
+def visao_geral_semana(semana: str | None = None, escopo: Escopo = Depends(lado_professor)):
     """A grade consolidada de TODAS as turmas — o par de /visao-geral/numeros.
 
     E' o unico pedaco da tela "Minhas Aulas" que muda quando o professor clica
@@ -1353,12 +1375,14 @@ def visao_geral_semana(semana: str | None = None):
     # deste codigo (a marca em `schema_versao`), e nao as 56 viagens de antes.
     banco.inicializar_banco()
     with banco.get_connection() as conn:
-        return consultas.montar_semana_do_professor(conn=conn, semana=semana)
+        return consultas.montar_semana_do_professor(
+            conn=conn, semana=semana, professor_id=escopo.professor_filtrado
+        )
 
 
 @app.get("/visao-geral/mes")
 @_uma_conexao_por_requisicao
-def visao_geral_mes(mes: str | None = None, turma_id: int | None = None):
+def visao_geral_mes(mes: str | None = None, turma_id: int | None = None, escopo: Escopo = Depends(lado_professor)):
     """As semanas do mes inteiro numa requisicao, pra seta nao ir a' rede.
 
     Mesma grade de /visao-geral/semana, so' que o mes todo — a tela guarda o
@@ -1378,13 +1402,13 @@ def visao_geral_mes(mes: str | None = None, turma_id: int | None = None):
     banco.inicializar_banco()
     with banco.get_connection() as conn:
         return consultas.montar_mes_do_professor(
-            turma_id, conn=conn, referencia=mes
+            turma_id, conn=conn, referencia=mes, professor_id=escopo.professor_filtrado
         )
 
 
 @app.get("/turmas/{turma_id}/semana")
 @_uma_conexao_por_requisicao
-def semana_da_turma(turma_id: int, semana: str | None = None):
+def semana_da_turma(turma_id: int, semana: str | None = None, escopo: Escopo = Depends(lado_professor)):
     """Grade da semana de UMA turma, pro mesmo bloco 'Sua semana' no estado turma.
 
     Turma sem grade devolve os 7 dias com listas vazias (nao e' 404): a turma
@@ -1399,15 +1423,21 @@ def semana_da_turma(turma_id: int, semana: str | None = None):
     banco.inicializar_banco() antes de ler pelo mesmo motivo de /visao-geral: a
     grade agora traz plano e anexo, que nao existem em banco antigo.
     """
+    exigir_turma_visivel(escopo, turma_id)
     banco.inicializar_banco()
-    return consultas.montar_semana_do_professor(turma_id, semana=semana)
+    return consultas.montar_semana_do_professor(
+        turma_id, semana=semana, professor_id=escopo.professor_filtrado
+    )
 
 
 @app.get("/turmas/{turma_id}/aulas")
 @_uma_conexao_por_requisicao
-def aulas_da_turma(turma_id: int):
+def aulas_da_turma(turma_id: int, escopo: Escopo = Depends(lado_professor)):
     """Tela 'Minhas Aulas': cards das sessoes da turma com engajamento e status."""
-    resultado = consultas.montar_aulas_da_turma(turma_id)
+    exigir_turma_visivel(escopo, turma_id)
+    resultado = consultas.montar_aulas_da_turma(
+        turma_id, professor_id=escopo.professor_filtrado
+    )
     if resultado is None:
         raise HTTPException(status_code=404, detail=f"turma {turma_id} nao encontrada")
     return resultado
@@ -1415,8 +1445,9 @@ def aulas_da_turma(turma_id: int):
 
 @app.get("/sessoes/{sessao_id}/relatorio")
 @_uma_conexao_por_requisicao
-def relatorio_da_sessao(sessao_id: int):
+def relatorio_da_sessao(sessao_id: int, escopo: Escopo = Depends(lado_professor)):
     """Tela 'Relatorios': visao geral completa de uma aula (rota gorda)."""
+    exigir_sessao_visivel(escopo, sessao_id)
     resultado = consultas.montar_relatorio_da_sessao(sessao_id)
     if resultado is None:
         raise HTTPException(status_code=404, detail=f"sessao {sessao_id} nao encontrada")
@@ -1425,7 +1456,7 @@ def relatorio_da_sessao(sessao_id: int):
 
 @app.get("/sessoes/{sessao_id}/chamada")
 @_uma_conexao_por_requisicao
-def chamada_da_sessao(sessao_id: int):
+def chamada_da_sessao(sessao_id: int, escopo: Escopo = Depends(lado_professor)):
     """Tela 'Fazer Chamada': resumo, comparativo e alunos (com frequencia).
 
     Carimba a abertura da chamada (feature F6) — e' este GET que a tela faz ao
@@ -1437,6 +1468,7 @@ def chamada_da_sessao(sessao_id: int):
     fazer. Se a coluna nao existir num banco antigo, a chamada continua
     funcionando.
     """
+    exigir_sessao_visivel(escopo, sessao_id)
     resultado = consultas.montar_chamada_da_sessao(sessao_id)
     if resultado is None:
         raise HTTPException(status_code=404, detail=f"sessao {sessao_id} nao encontrada")
@@ -1447,7 +1479,7 @@ def chamada_da_sessao(sessao_id: int):
 
 @app.get("/sessoes/{sessao_id}/chamada/tempo")
 @_uma_conexao_por_requisicao
-def tempo_da_chamada(sessao_id: int):
+def tempo_da_chamada(sessao_id: int, escopo: Escopo = Depends(lado_professor)):
     """Feature F6: quanto tempo a chamada desta sessao levou.
 
     Devolve `{"medido": false}` quando nao da' pra medir — chamada nunca aberta
@@ -1459,6 +1491,7 @@ def tempo_da_chamada(sessao_id: int):
     professores voltaram pro papel. Esta rota existe pra sabermos de que lado
     dessa linha estamos.
     """
+    exigir_sessao_visivel(escopo, sessao_id)
     # Checagem de existencia com UMA consulta. Antes montava a chamada inteira
     # (10 idas ao Turso, medido em 28/09/2026) so' pra jogar o resultado fora.
     if banco.ler_inicio_da_sessao(sessao_id) is None:
@@ -1471,9 +1504,12 @@ def tempo_da_chamada(sessao_id: int):
 
 @app.get("/turmas/{turma_id}/estatisticas")
 @_uma_conexao_por_requisicao
-def estatisticas_da_turma(turma_id: int):
+def estatisticas_da_turma(turma_id: int, escopo: Escopo = Depends(lado_professor)):
     """Tela 'I.A.' (painel 'Fontes de dados'): contagens agregadas da turma."""
-    resultado = consultas.montar_estatisticas_da_turma(turma_id)
+    exigir_turma_visivel(escopo, turma_id)
+    resultado = consultas.montar_estatisticas_da_turma(
+        turma_id, professor_id=escopo.professor_filtrado
+    )
     if resultado is None:
         raise HTTPException(status_code=404, detail=f"turma {turma_id} nao encontrada")
     return resultado
@@ -1481,7 +1517,7 @@ def estatisticas_da_turma(turma_id: int):
 
 @app.get("/sessoes/{sessao_id}/tempo")
 @_uma_conexao_por_requisicao
-def tempo_da_aula(sessao_id: int):
+def tempo_da_aula(sessao_id: int, escopo: Escopo = Depends(lado_professor)):
     """Feature F1: em que o tempo desta aula foi gasto.
 
     Devolve conteudo / ordem / burocracia em minutos e em percentual. Coletivo
@@ -1492,6 +1528,7 @@ def tempo_da_aula(sessao_id: int):
     (camera desligada, sala vazia). A tela precisa tratar esse caso: mostrar
     "100% conteudo" ali seria elogiar uma aula que o sistema nao viu.
     """
+    exigir_sessao_visivel(escopo, sessao_id)
     resultado = tempo_aula.repartir_tempo_da_sessao(sessao_id)
     if resultado is None:
         raise HTTPException(status_code=404, detail=f"sessao {sessao_id} nao encontrada")
@@ -1500,7 +1537,7 @@ def tempo_da_aula(sessao_id: int):
 
 @app.get("/turmas/{turma_id}/tempo")
 @_uma_conexao_por_requisicao
-def tempo_da_turma(turma_id: int, limite: int = 10):
+def tempo_da_turma(turma_id: int, limite: int = 10, escopo: Escopo = Depends(lado_professor)):
     """Feature F1: a tendencia das ultimas aulas da turma.
 
     O valor da F1 esta na SERIE, nao numa aula isolada: "voce recuperou 11
@@ -1508,14 +1545,17 @@ def tempo_da_turma(turma_id: int, limite: int = 10):
 
     `media: null` quando nenhuma das aulas teve leitura util.
     """
+    exigir_turma_visivel(escopo, turma_id)
     if banco.buscar_turma_por_id(turma_id) is None:
         raise HTTPException(status_code=404, detail=f"turma {turma_id} nao encontrada")
-    return tempo_aula.repartir_tempo_da_turma(turma_id, limite=limite)
+    return tempo_aula.repartir_tempo_da_turma(
+        turma_id, limite=limite, professor_id=escopo.professor_filtrado
+    )
 
 
 @app.get("/turmas/{turma_id}/continuidade")
 @_uma_conexao_por_requisicao
-def continuidade_da_turma(turma_id: int):
+def continuidade_da_turma(turma_id: int, escopo: Escopo = Depends(lado_professor)):
     """Tela "Onde parei nesta turma?" (feature D): historico + paragrafo da IA.
 
     A costura acontece AQUI, e nao no montador, porque consultas.py e'
@@ -1528,7 +1568,10 @@ def continuidade_da_turma(turma_id: int):
     (ou porque a turma nao tem historico suficiente, que e' caso ESPERADO)
     esconderia do professor exatamente o que ele foi ver.
     """
-    resultado = consultas.montar_continuidade_da_turma(turma_id)
+    exigir_turma_visivel(escopo, turma_id)
+    resultado = consultas.montar_continuidade_da_turma(
+        turma_id, professor_id=escopo.professor_filtrado
+    )
     if resultado is None:
         raise HTTPException(status_code=404, detail=f"turma {turma_id} nao encontrada")
 
@@ -1573,12 +1616,13 @@ def continuidade_da_turma(turma_id: int):
 
 
 @app.post("/sessoes/{sessao_id}/chamada/{ra}/confirmar")
-def confirmar_presenca(sessao_id: int, ra: str, corpo: ConfirmacaoPresenca):
+def confirmar_presenca(sessao_id: int, ra: str, corpo: ConfirmacaoPresenca, escopo: Escopo = Depends(lado_professor)):
     """Professor confirma/corrige a presenca de um aluno pelo site (unica escrita).
 
     Grava confirmado_professor=1 e presente conforme o corpo. sessao/aluno
     inexistentes viram 404 (a FK do banco estoura IntegrityError no INSERT).
     """
+    exigir_sessao_visivel(escopo, sessao_id)
     try:
         banco.confirmar_presenca_professor(sessao_id, ra, corpo.presente)
     except sqlite3.IntegrityError:
@@ -1590,14 +1634,14 @@ def confirmar_presenca(sessao_id: int, ra: str, corpo: ConfirmacaoPresenca):
 
 @app.get("/admin/visao")
 @_uma_conexao_por_requisicao
-def visao_admin():
+def visao_admin(escopo: Escopo = Depends(lado_coordenacao)):
     """Tela 'Administracao': todas as turmas + todos os alunos numa requisicao so'."""
     return consultas.montar_visao_admin()
 
 
 @app.get("/admin/panorama")
 @_uma_conexao_por_requisicao
-def panorama_coordenacao():
+def panorama_coordenacao(escopo: Escopo = Depends(lado_coordenacao)):
     """Tela 'Coordenacao': estado de cadastro da escola numa requisicao so'.
 
     Complementa /admin/visao (que traz o cadastro editavel) com os numeros
@@ -1614,7 +1658,7 @@ def panorama_coordenacao():
 
 
 @app.post("/admin/turmas", status_code=201)
-def criar_turma(corpo: NovaTurma):
+def criar_turma(corpo: NovaTurma, escopo: Escopo = Depends(lado_coordenacao)):
     """Cadastra uma turma nova pela tela Administracao (so' nome + sala).
 
     A turma nao tem mais horario: a agenda mora nas aulas (POST
@@ -1712,6 +1756,7 @@ async def cadastrar_aluno(
     foto: UploadFile | None = File(default=None),
     embedding: str | None = Form(default=None),
     thumb: str | None = Form(default=None),
+    escopo: Escopo = Depends(lado_coordenacao),
 ):
     """Cadastra um aluno pela tela Administracao (rota mais sensivel do projeto em
     termos de privacidade).
@@ -1733,7 +1778,7 @@ async def cadastrar_aluno(
 
 
 @app.post("/admin/alunos/{ra}/turma")
-def mudar_turma_do_aluno(ra: str, corpo: MudancaTurma):
+def mudar_turma_do_aluno(ra: str, corpo: MudancaTurma, escopo: Escopo = Depends(lado_coordenacao)):
     """Move um aluno ja cadastrado pra outra turma pela tela Administracao.
 
     ValueError (RA ou turma inexistente) vira 404 com o motivo no detail.
@@ -1752,7 +1797,7 @@ def mudar_turma_do_aluno(ra: str, corpo: MudancaTurma):
 
 
 @app.delete("/admin/alunos/{ra}")
-def excluir_aluno(ra: str, confirmar_historico: bool = False):
+def excluir_aluno(ra: str, confirmar_historico: bool = False, escopo: Escopo = Depends(lado_coordenacao)):
     """Exclui um aluno cadastrado pela tela Administracao.
 
     Se houver historico de presenca associado e confirmar_historico nao for
@@ -1786,6 +1831,7 @@ async def editar_aluno_rota(
     remover_foto: bool = Form(default=False),
     embedding: str | None = Form(default=None),
     thumb: str | None = Form(default=None),
+    escopo: Escopo = Depends(lado_coordenacao),
 ):
     """Edita nome/turma de um aluno pela tela Administracao (RA e' imutavel) e,
     opcionalmente, a foto.
@@ -1816,13 +1862,14 @@ async def editar_aluno_rota(
 
 
 @app.get("/admin/alunos/{ra}/foto")
-def foto_do_aluno(ra: str):
+def foto_do_aluno(ra: str, escopo: Escopo = Depends(qualquer_papel)):
     """Devolve a miniatura JPEG do aluno, ou 404 se ele nao tem foto cadastrada.
 
     O <img> da tela Administracao aponta pra ca (via a ponte do site) pra mostrar
     o rosto do aluno na lista. So' a miniatura reduzida existe — a foto original
     em tamanho cheio nunca foi guardada (ver CLAUDE.md, Privacidade).
     """
+    exigir_aluno_visivel(escopo, ra)
     thumb = consultas.buscar_thumb_do_aluno(ra)
     if thumb is None:
         raise HTTPException(status_code=404, detail="aluno sem foto cadastrada.")
@@ -1846,7 +1893,7 @@ def foto_do_aluno(ra: str):
 
 @app.get("/admin/alunos/{ra}/ficha")
 @_uma_conexao_por_requisicao
-def ficha_do_aluno(ra: str, resposta: Response):
+def ficha_do_aluno(ra: str, resposta: Response, escopo: Escopo = Depends(qualquer_papel)):
     """Ficha de apoio de um aluno.
 
     404 quando o ALUNO nao existe. Aluno sem ficha devolve 200 com
@@ -1857,6 +1904,7 @@ def ficha_do_aluno(ra: str, resposta: Response):
     "sem ficha cadastrada". Afirmar o contrario seria inventar um diagnostico
     por omissao.
     """
+    exigir_aluno_visivel(escopo, ra)
     if not consultas.aluno_existe(ra):
         raise HTTPException(status_code=404, detail=f"aluno {ra} nao encontrado")
     resposta.headers["Cache-Control"] = "no-store"
@@ -1867,7 +1915,7 @@ def ficha_do_aluno(ra: str, resposta: Response):
 
 
 @app.put("/admin/alunos/{ra}/ficha")
-def definir_ficha_do_aluno(ra: str, corpo: FichaDoAluno, resposta: Response):
+def definir_ficha_do_aluno(ra: str, corpo: FichaDoAluno, resposta: Response, escopo: Escopo = Depends(lado_coordenacao)):
     """Cria ou atualiza a ficha de apoio.
 
     Enviar os TRES campos vazios APAGA a ficha: o professor que limpa tudo esta
@@ -1895,7 +1943,7 @@ def definir_ficha_do_aluno(ra: str, corpo: FichaDoAluno, resposta: Response):
 
 
 @app.delete("/admin/alunos/{ra}/ficha", status_code=204)
-def remover_ficha_do_aluno(ra: str):
+def remover_ficha_do_aluno(ra: str, escopo: Escopo = Depends(lado_coordenacao)):
     """Apaga a ficha de apoio.
 
     Rota propria, separada do PUT com campos vazios, porque a intencao e' outra
@@ -1911,13 +1959,14 @@ def remover_ficha_do_aluno(ra: str):
 
 @app.get("/admin/turmas/{turma_id}/fichas")
 @_uma_conexao_por_requisicao
-def fichas_da_turma(turma_id: int, resposta: Response):
+def fichas_da_turma(turma_id: int, resposta: Response, escopo: Escopo = Depends(qualquer_papel)):
     """Fichas dos alunos de uma turma, pro professor ver antes da aula.
 
     Traz SO' quem tem ficha. A lista completa da turma ja' existe em outra rota;
     misturar as duas mostraria, lado a lado, quem tem e quem nao tem laudo — um
     mapa de diagnostico da sala, que e' o oposto do que esta feature quer ser.
     """
+    exigir_turma_visivel(escopo, turma_id)
     if banco.buscar_turma_por_id(turma_id) is None:
         raise HTTPException(status_code=404, detail=f"turma {turma_id} nao encontrada")
     resposta.headers["Cache-Control"] = "no-store"
@@ -1925,7 +1974,7 @@ def fichas_da_turma(turma_id: int, resposta: Response):
 
 
 @app.put("/admin/turmas/{id_turma}")
-def editar_turma_rota(id_turma: int, corpo: NovaTurma):
+def editar_turma_rota(id_turma: int, corpo: NovaTurma, escopo: Escopo = Depends(lado_coordenacao)):
     """Edita nome e sala de uma turma pela tela Administracao.
 
     Turma inexistente -> 404; nome/sala vazios -> 422. Horario nao passa mais
@@ -1944,7 +1993,7 @@ def editar_turma_rota(id_turma: int, corpo: NovaTurma):
 
 
 @app.delete("/admin/turmas/{id_turma}")
-def excluir_turma_rota(id_turma: int):
+def excluir_turma_rota(id_turma: int, escopo: Escopo = Depends(lado_coordenacao)):
     """Exclui uma turma vazia pela tela Administracao.
 
     Turma com alunos -> 409 (a tela avisa pra mover/excluir os alunos primeiro);
@@ -1974,7 +2023,7 @@ def excluir_turma_rota(id_turma: int):
 
 @app.get("/admin/materias")
 @_uma_conexao_por_requisicao
-def listar_materias_rota():
+def listar_materias_rota(escopo: Escopo = Depends(qualquer_papel)):
     """Todas as materias pra tela Coordenacao (secao Materias).
 
     Leitura vem de consultas.py (SELECT mora la'), nao do gestao/ — a escrita
@@ -1984,7 +2033,7 @@ def listar_materias_rota():
 
 
 @app.post("/admin/materias", status_code=201)
-def criar_materia(corpo: NovaMateria):
+def criar_materia(corpo: NovaMateria, escopo: Escopo = Depends(lado_coordenacao)):
     """Cadastra uma materia nova. Nome vazio/duplicado ou cor invalida -> 422."""
     try:
         id_materia = gestao_materias.cadastrar_materia(corpo.nome, corpo.cor)
@@ -1994,7 +2043,7 @@ def criar_materia(corpo: NovaMateria):
 
 
 @app.put("/admin/materias/{id_materia}")
-def editar_materia_rota(id_materia: int, corpo: NovaMateria):
+def editar_materia_rota(id_materia: int, corpo: NovaMateria, escopo: Escopo = Depends(lado_coordenacao)):
     """Renomeia uma materia e define a cor dela.
 
     Materia inexistente -> 404; nome vazio/duplicado ou cor invalida -> 422.
@@ -2013,7 +2062,7 @@ def editar_materia_rota(id_materia: int, corpo: NovaMateria):
 
 
 @app.delete("/admin/materias/{id_materia}")
-def excluir_materia(id_materia: int):
+def excluir_materia(id_materia: int, escopo: Escopo = Depends(lado_coordenacao)):
     """Exclui uma materia. 409 se ela estiver em uso por alguma aula.
 
     Ordem dos excepts e' critica: MateriaEmUso e' subclasse de ValueError —
@@ -2035,7 +2084,7 @@ def excluir_materia(id_materia: int):
 
 @app.get("/admin/turmas/{id_turma}/aulas")
 @_uma_conexao_por_requisicao
-def listar_aulas_rota(id_turma: int, semana: str | None = None):
+def listar_aulas_rota(id_turma: int, semana: str | None = None, escopo: Escopo = Depends(qualquer_papel)):
     """Aulas (grade) de uma turma pra tela Coordenacao.
 
     Turma sem aula devolve lista vazia (nao e' 404): a turma pode existir sem
@@ -2047,31 +2096,57 @@ def listar_aulas_rota(id_turma: int, semana: str | None = None):
     inicializar_banco() antes de ler: desde 13/08/2026 esta consulta traz plano e
     anexo, que nao existem em banco criado antes disso. A API nao migra ao subir.
     """
+    exigir_turma_visivel(escopo, id_turma)
     banco.inicializar_banco()
-    return consultas.listar_aulas_da_turma(id_turma, semana=semana)
+    aulas = consultas.listar_aulas_da_turma(
+        id_turma, semana=semana, professor_id=escopo.professor_filtrado
+    )
+    if escopo.e_professor:
+        return aulas
+    # Coordenacao e admin escolhem o dono na grade: a resposta traz quem e'.
+    aulas = agenda_coordenacao.com_professor(aulas)
+    if escopo.e_coordenacao:
+        # Plano e anexo sao preparacao do professor; a coordenacao ve a grade
+        # so' com horario (decisao de 03/10/2026). O admin continua vendo tudo.
+        aulas = [agenda_coordenacao.sem_conteudo_do_professor(aula) for aula in aulas]
+    return aulas
 
 
 @app.post("/admin/turmas/{id_turma}/aulas", status_code=201)
-def criar_aula(id_turma: int, corpo: NovaAula):
+def criar_aula(id_turma: int, corpo: NovaAula, escopo: Escopo = Depends(qualquer_papel)):
     """Cria uma aula na turma. Conflito de sala/dia -> 409; validacao -> 422;
     turma/materia inexistente -> 422 (mensagem no detail).
 
     Ordem dos excepts e' critica: ConflitoDeHorario e' subclasse de ValueError —
     precisa vir ANTES do except generico pra virar 409, nao 422.
     """
+    # Professor so' cria aula em turma onde JA' da' aula: criar numa turma alheia
+    # daria a ele os alunos e as fichas dela (a visibilidade de turma vem das
+    # aulas). Acesso a turma nova so' pela coordenacao.
+    if escopo.e_professor:
+        exigir_turma_visivel(escopo, id_turma)
+    # Professor vira dono do que cria; coordenacao/admin escolhem (ou deixam sem).
+    dono = escopo.usuario_id if escopo.e_professor else corpo.professor_id
     try:
         aula_id = gestao_aulas.cadastrar_aula(
-            id_turma, corpo.dia_semana, corpo.hora_inicio, corpo.hora_fim, corpo.materia_id
+            id_turma,
+            corpo.dia_semana,
+            corpo.hora_inicio,
+            corpo.hora_fim,
+            corpo.materia_id,
+            professor_id=dono,
         )
     except ConflitoDeHorario as erro:
         raise HTTPException(status_code=409, detail={"nome": erro.nome_conflitante})
+    except ProfessorInvalido as erro:
+        raise HTTPException(status_code=422, detail=str(erro))
     except ValueError as erro:
         raise HTTPException(status_code=422, detail=str(erro))
     return {"id": aula_id}
 
 
 @app.put("/admin/aulas/{id_aula}")
-def editar_aula_rota(id_aula: int, corpo: NovaAula):
+def editar_aula_rota(id_aula: int, corpo: NovaAula, escopo: Escopo = Depends(qualquer_papel)):
     """Substitui dia/horario/materia de uma aula. Conflito -> 409; aula
     inexistente -> 404; validacao (dia, hora, materia inexistente) -> 422.
 
@@ -2083,12 +2158,24 @@ def editar_aula_rota(id_aula: int, corpo: NovaAula):
     (test_editar_aula_sem_materia_id_limpa_a_materia) — se um dia virar merge
     parcial, e' mudanca de contrato com o front, nao correcao de bug.
     """
+    exigir_aula_editavel(escopo, id_aula)
+    # So' coordenacao/admin trocam o dono, e so' quando o campo veio no corpo.
+    dono = gestao_aulas.NAO_INFORMADO
+    if not escopo.e_professor and "professor_id" in corpo.model_fields_set:
+        dono = corpo.professor_id
     try:
         gestao_aulas.editar_aula(
-            id_aula, corpo.dia_semana, corpo.hora_inicio, corpo.hora_fim, corpo.materia_id
+            id_aula,
+            corpo.dia_semana,
+            corpo.hora_inicio,
+            corpo.hora_fim,
+            corpo.materia_id,
+            professor_id=dono,
         )
     except ConflitoDeHorario as erro:
         raise HTTPException(status_code=409, detail={"nome": erro.nome_conflitante})
+    except ProfessorInvalido as erro:
+        raise HTTPException(status_code=422, detail=str(erro))
     except ValueError as erro:
         if "aula id" in str(erro) and "nao cadastrada" in str(erro):
             raise HTTPException(status_code=404, detail=str(erro))
@@ -2097,17 +2184,44 @@ def editar_aula_rota(id_aula: int, corpo: NovaAula):
 
 
 @app.delete("/admin/aulas/{id_aula}")
-def excluir_aula(id_aula: int):
+def excluir_aula(id_aula: int, escopo: Escopo = Depends(qualquer_papel)):
     """Exclui uma aula da grade. Aula inexistente -> 404.
 
     Sessoes que rodaram nessa aula NAO sao apagadas — so' perdem o vinculo
     (aula_id vira NULL, ver gestao/aulas.py). Chamada e engajamento continuam.
     """
+    exigir_aula_editavel(escopo, id_aula)
     try:
         gestao_aulas.deletar_aula(id_aula)
     except ValueError as erro:
         raise HTTPException(status_code=404, detail=str(erro))
     return {"id": id_aula}
+
+
+# --- Agenda da coordenacao (papeis, 03/10/2026) -------------------------------
+
+
+@app.get("/coordenacao/agenda")
+@_uma_conexao_por_requisicao
+def agenda_da_coordenacao(
+    professor_id: int | None = None,
+    turma_id: int | None = None,
+    escopo: Escopo = Depends(lado_coordenacao),
+):
+    """A grade da escola em formato de semana, com filtro por professor e turma.
+
+    So' horario, turma, materia e professor: a coordenacao nao ve plano, anexo,
+    conteudo nem sessao (ver gestao/agenda_coordenacao.py).
+    """
+    return agenda_coordenacao.montar_agenda_da_coordenacao(
+        professor_id=professor_id, turma_id=turma_id
+    )
+
+
+@app.get("/coordenacao/professores")
+def professores_da_escola(escopo: Escopo = Depends(lado_coordenacao)):
+    """Quem pode ser dono de aula (select "Professor" da grade e filtro da agenda)."""
+    return agenda_coordenacao.listar_professores()
 
 
 # --- Plano e anexo da aula (preparacao, na agenda da tela Minhas Aulas) --------
@@ -2118,13 +2232,14 @@ def excluir_aula(id_aula: int):
 
 
 @app.put("/admin/aulas/{id_aula}/plano")
-def definir_plano_da_aula(id_aula: int, corpo: PlanoDaAula, data: str | None = None):
+def definir_plano_da_aula(id_aula: int, corpo: PlanoDaAula, data: str | None = None, escopo: Escopo = Depends(lado_professor)):
     """Grava o plano de UM ENCONTRO. Texto vazio LIMPA o plano.
 
     Aula inexistente -> 404; `data` fora de AAAA-MM-DD -> 422. Sem `data`, o
     encontro da semana corrente — e' o que mantem um cliente antigo funcionando
     (ver o cabecalho de gestao/planos.py).
     """
+    exigir_aula_visivel(escopo, id_aula)
     try:
         gestao_planos.definir_plano(id_aula, corpo.texto, data=data)
     except gestao_planos.DataInvalidaError as erro:
@@ -2136,7 +2251,8 @@ def definir_plano_da_aula(id_aula: int, corpo: PlanoDaAula, data: str | None = N
 
 @app.put("/admin/aulas/{id_aula}/anexo")
 async def salvar_anexo_da_aula(
-    id_aula: int, arquivo: UploadFile = File(...), data: str | None = None
+    id_aula: int, arquivo: UploadFile = File(...), data: str | None = None,
+    escopo: Escopo = Depends(lado_professor),
 ):
     """Guarda (ou SUBSTITUI) o anexo de UM ENCONTRO. Aula inexistente -> 404;
     arquivo grande demais -> 422.
@@ -2151,6 +2267,7 @@ async def salvar_anexo_da_aula(
     barraria o formato legitimo do dia. O que protege aqui e' o TAMANHO. Nada
     executa este arquivo: ele entra como BLOB e sai como download.
     """
+    exigir_aula_visivel(escopo, id_aula)
     dados = await arquivo.read()
     if len(dados) > TAMANHO_MAXIMO_ANEXO_AULA_BYTES:
         raise HTTPException(
@@ -2171,13 +2288,14 @@ async def salvar_anexo_da_aula(
 
 
 @app.put("/admin/aulas/{id_aula}/link")
-def salvar_link_da_aula(id_aula: int, corpo: LinkDoMaterial, data: str | None = None):
+def salvar_link_da_aula(id_aula: int, corpo: LinkDoMaterial, data: str | None = None, escopo: Escopo = Depends(lado_professor)):
     """Guarda (ou SUBSTITUI) o material de UM ENCONTRO como LINK.
 
     Aula inexistente -> 404; link invalido ou data fora de AAAA-MM-DD -> 422.
     Substitui o que estava naquele dia, arquivo ou link, pelo mesmo motivo do
     PUT do anexo: e' UM material por encontro.
     """
+    exigir_aula_visivel(escopo, id_aula)
     try:
         gestao_planos.salvar_link(id_aula, corpo.url, corpo.nome, data=data)
     except (gestao_planos.LinkInvalidoError, gestao_planos.DataInvalidaError) as erro:
@@ -2205,7 +2323,8 @@ _TIPOS_QUE_ABREM_INLINE = frozenset(
 
 @app.get("/admin/aulas/{id_aula}/anexo")
 def baixar_anexo_da_aula(
-    id_aula: int, inline: bool = False, data: str | None = None
+    id_aula: int, inline: bool = False, data: str | None = None,
+    escopo: Escopo = Depends(lado_professor),
 ):
     """Devolve o arquivo anexado a um ENCONTRO. Sem anexo -> 404; material LINK -> 409.
 
@@ -2228,6 +2347,7 @@ def baixar_anexo_da_aula(
     renderizado como pagina. Com ele, o navegador respeita o media_type e nada
     mais.
     """
+    exigir_aula_visivel(escopo, id_aula)
     try:
         anexo = gestao_planos.buscar_anexo(id_aula, data=data)
     except gestao_planos.DataInvalidaError as erro:
@@ -2259,12 +2379,13 @@ def baixar_anexo_da_aula(
 
 
 @app.delete("/admin/aulas/{id_aula}/anexo")
-def remover_anexo_da_aula(id_aula: int, data: str | None = None):
+def remover_anexo_da_aula(id_aula: int, data: str | None = None, escopo: Escopo = Depends(lado_professor)):
     """Apaga o anexo de UM ENCONTRO. Encontro sem anexo -> 404.
 
     Sem `data`, so' o da semana corrente — nunca os outros encontros. Um DELETE
     sem data apagaria o semestre inteiro de material por causa de um clique.
     """
+    exigir_aula_visivel(escopo, id_aula)
     try:
         apagou = gestao_planos.remover_anexo(id_aula, data=data)
     except gestao_planos.DataInvalidaError as erro:
@@ -2289,23 +2410,25 @@ def remover_anexo_da_aula(id_aula: int, data: str | None = None):
 
 @app.get("/lembretes")
 @_uma_conexao_por_requisicao
-def listar_lembretes():
+def listar_lembretes(escopo: Escopo = Depends(qualquer_papel)):
     """Todos os lembretes: abertos primeiro, mais recentes no topo."""
-    return gestao_lembretes.listar()
+    return gestao_lembretes.listar(escopo=escopo)
 
 
 @app.post("/lembretes", status_code=201)
-def criar_lembrete(corpo: NovoLembrete):
+def criar_lembrete(corpo: NovoLembrete, escopo: Escopo = Depends(qualquer_papel)):
     """Cria um lembrete. Texto em branco -> 422 (o model ja barra antes daqui)."""
     try:
-        lembrete_id = gestao_lembretes.criar(corpo.texto, corpo.data)
+        lembrete_id = gestao_lembretes.criar(
+            corpo.texto, corpo.data, professor_id=escopo.usuario_id
+        )
     except gestao_lembretes.TextoVazioError as erro:
         raise HTTPException(status_code=422, detail=str(erro))
     return {"id": lembrete_id}
 
 
 @app.patch("/lembretes/{lembrete_id}")
-def editar_lembrete(lembrete_id: int, corpo: LembreteEditado):
+def editar_lembrete(lembrete_id: int, corpo: LembreteEditado, escopo: Escopo = Depends(qualquer_papel)):
     """Altera SO' os campos enviados. Lembrete inexistente -> 404; texto em
     branco -> 422.
 
@@ -2315,6 +2438,7 @@ def editar_lembrete(lembrete_id: int, corpo: LembreteEditado):
     Sem essa distincao, marcar como feito limparia o prazo do lembrete — o
     Pydantic entrega None nos dois casos.
     """
+    exigir_do_criador(escopo, "lembretes", lembrete_id, f"lembrete {lembrete_id} nao existe.")
     data = (
         corpo.data
         if "data" in corpo.model_fields_set
@@ -2332,8 +2456,9 @@ def editar_lembrete(lembrete_id: int, corpo: LembreteEditado):
 
 
 @app.delete("/lembretes/{lembrete_id}")
-def excluir_lembrete(lembrete_id: int):
+def excluir_lembrete(lembrete_id: int, escopo: Escopo = Depends(qualquer_papel)):
     """Apaga o lembrete. Lembrete inexistente -> 404."""
+    exigir_do_criador(escopo, "lembretes", lembrete_id, f"lembrete {lembrete_id} nao existe.")
     if not gestao_lembretes.remover(lembrete_id):
         raise HTTPException(status_code=404, detail=f"lembrete {lembrete_id} nao existe.")
     return {"id": lembrete_id}
@@ -2396,7 +2521,10 @@ def ligar_camera(corpo: LigarCamera = LigarCamera()):
         raise HTTPException(status_code=422, detail=f"modo desconhecido: {corpo.modo}")
     try:
         return camera_control.ligar(
-            turma_id=corpo.turma_id, modo=corpo.modo, audio=corpo.audio
+            turma_id=corpo.turma_id,
+            modo=corpo.modo,
+            audio=corpo.audio,
+            professor_id=corpo.professor_id,
         )
     except CameraJaRodando:
         raise HTTPException(status_code=409, detail="uma camera ja esta em execucao")
@@ -2483,7 +2611,7 @@ def capturar_lousa():
 
 @app.get("/sessoes/{sessao_id}/lousas")
 @_uma_conexao_por_requisicao
-def lousas_da_sessao(sessao_id: int, tarefas: BackgroundTasks):
+def lousas_da_sessao(sessao_id: int, tarefas: BackgroundTasks, escopo: Escopo = Depends(lado_professor)):
     """Lousas da aula, com o texto ja lido de cada quadro.
 
     Responde IMEDIATAMENTE com o estado atual e agenda a leitura do que estiver
@@ -2502,6 +2630,7 @@ def lousas_da_sessao(sessao_id: int, tarefas: BackgroundTasks):
     Nunca 404: aula sem lousa nenhuma devolve lista vazia, que e' a resposta
     correta pra "quais quadros foram guardados nesta aula?".
     """
+    exigir_sessao_visivel(escopo, sessao_id)
     lousas = banco.listar_lousas_da_sessao(sessao_id)
     if any(l["estado"] == banco.ESTADO_LOUSA_LENDO for l in lousas):
         tarefas.add_task(lousa_ia.ler_lousas_pendentes, sessao_id)
@@ -2509,13 +2638,14 @@ def lousas_da_sessao(sessao_id: int, tarefas: BackgroundTasks):
 
 
 @app.get("/sessoes/{sessao_id}/lousas/{lousa_id}/imagem")
-def imagem_da_lousa(sessao_id: int, lousa_id: int):
+def imagem_da_lousa(sessao_id: int, lousa_id: int, escopo: Escopo = Depends(lado_professor)):
     """Devolve o JPEG do quadro. 404 se a lousa nao existe ou nao e' dessa aula.
 
     A conferencia de `sessao_id` nao e' redundante: sem ela, a rota viraria um
     jeito de varrer TODAS as imagens do banco por id sequencial, sem passar
     pela aula. Com a checagem, so' quem sabe a aula chega na imagem dela.
     """
+    exigir_sessao_visivel(escopo, sessao_id)
     lousa = banco.buscar_lousa(lousa_id)
     if lousa is None or lousa["sessao_id"] != sessao_id:
         raise HTTPException(
@@ -2530,13 +2660,14 @@ def imagem_da_lousa(sessao_id: int, lousa_id: int):
 
 @app.get("/sessoes/{sessao_id}/transcricao")
 @_uma_conexao_por_requisicao
-def transcricao_da_sessao(sessao_id: int):
+def transcricao_da_sessao(sessao_id: int, escopo: Escopo = Depends(lado_professor)):
     """Transcricao da aula. 404 quando a aula nao teve audio gravado.
 
     E' do PROFESSOR: nenhuma tela de coordenacao consome esta rota. Transcricao
     de fala e' exatamente o dado que uma direcao usaria pra avaliar desempenho
     docente, o que o CLAUDE.md proibe.
     """
+    exigir_transcricao_visivel(escopo, sessao_id)
     resultado = consultas.montar_transcricao_da_sessao(sessao_id)
     if resultado is None:
         raise HTTPException(
@@ -2546,12 +2677,13 @@ def transcricao_da_sessao(sessao_id: int):
 
 
 @app.post("/sessoes/{sessao_id}/chat")
-def conversar_sobre_a_sessao(sessao_id: int, corpo: PerguntaDoChat):
+def conversar_sobre_a_sessao(sessao_id: int, corpo: PerguntaDoChat, escopo: Escopo = Depends(lado_professor)):
     """Responde a pergunta do professor sobre aquela aula.
 
     503 sem chave de API: nao e' bug do servidor, e' capacidade nao configurada —
     e o resto do app funciona sem ela.
     """
+    exigir_transcricao_visivel(escopo, sessao_id)
     aula = consultas.montar_transcricao_da_sessao(sessao_id)
     if aula is None:
         raise HTTPException(
@@ -2576,7 +2708,7 @@ def conversar_sobre_a_sessao(sessao_id: int, corpo: PerguntaDoChat):
 
 
 @app.post("/sessoes/{sessao_id}/transcricao/reprocessar")
-def reprocessar_transcricao(sessao_id: int):
+def reprocessar_transcricao(sessao_id: int, escopo: Escopo = Depends(lado_professor)):
     """Tenta transcrever de novo o audio de uma aula.
 
     Existe porque uma falha transitoria (modelo nao baixado, disco cheio) nao
@@ -2590,6 +2722,7 @@ def reprocessar_transcricao(sessao_id: int):
     # O ULTIMO trecho: uma aula pode ter varios periodos de gravacao (o professor
     # desligou e religou o microfone), e `buscar_transcricao_da_sessao` mostra a
     # transcricao mais recente — reprocessar precisa bater com o que a tela exibe.
+    exigir_transcricao_visivel(escopo, sessao_id)
     caminhos = listar_wavs_da_sessao(sessao_id, AUDIO_DIR)
     if not caminhos:
         raise HTTPException(
@@ -2614,7 +2747,7 @@ def reprocessar_transcricao(sessao_id: int):
 
 
 @app.get("/sessoes/{sessao_id}/audio")
-def audio_da_sessao(sessao_id: int):
+def audio_da_sessao(sessao_id: int, escopo: Escopo = Depends(lado_professor)):
     """Serve o WAV da aula, quando ele ainda existe.
 
     Existe pro professor escutar e conferir contra o texto. O audio so' fica no
@@ -2624,6 +2757,7 @@ def audio_da_sessao(sessao_id: int):
     O caminho e' montado de sessao_id, ja validado como int pelo FastAPI: nao ha
     string do cliente entrando aqui, entao nao ha como pedir outro arquivo.
     """
+    exigir_transcricao_visivel(escopo, sessao_id)
     caminhos = listar_wavs_da_sessao(sessao_id, AUDIO_DIR)
     if not caminhos:
         raise HTTPException(status_code=404, detail=f"sessao {sessao_id} nao tem audio")
@@ -2633,7 +2767,7 @@ def audio_da_sessao(sessao_id: int):
 
 
 @app.delete("/sessoes/{sessao_id}/audio")
-def excluir_audio_da_sessao(sessao_id: int):
+def excluir_audio_da_sessao(sessao_id: int, escopo: Escopo = Depends(lado_professor)):
     """Apaga o audio da aula a pedido do professor. Devolve quantos arquivos sairam.
 
     Existe porque a retencao temporaria (RETENCAO_AUDIO_DIAS) segura o WAV por
@@ -2648,6 +2782,7 @@ def excluir_audio_da_sessao(sessao_id: int):
     NAO toca na transcricao: o texto e' o registro da aula dele, o audio e' so'
     insumo de conferencia. Quem quiser o texto fora usa a expiracao dos 60 dias.
     """
+    exigir_transcricao_visivel(escopo, sessao_id)
     if not listar_wavs_da_sessao(sessao_id, AUDIO_DIR):
         raise HTTPException(status_code=404, detail=f"sessao {sessao_id} nao tem audio")
 
@@ -2683,22 +2818,25 @@ def estado_camera():
 
 @app.get("/ia/conversas")
 @_uma_conexao_por_requisicao
-def listar_conversas_do_assistente():
+def listar_conversas_do_assistente(escopo: Escopo = Depends(qualquer_papel)):
     """Conversas do professor, da mais recente pra mais antiga."""
-    return ia_conversas.listar_conversas()
+    return ia_conversas.listar_conversas(escopo=escopo)
 
 
 @app.post("/ia/conversas")
-def criar_conversa_do_assistente(corpo: NovaConversa):
+def criar_conversa_do_assistente(corpo: NovaConversa, escopo: Escopo = Depends(qualquer_papel)):
     """Cria a conversa. O titulo sai da primeira pergunta, cortado."""
-    conversa_id = ia_conversas.criar_conversa(corpo.primeira_pergunta)
+    conversa_id = ia_conversas.criar_conversa(
+        corpo.primeira_pergunta, professor_id=escopo.usuario_id
+    )
     return ia_conversas.buscar_conversa(conversa_id)
 
 
 @app.get("/ia/conversas/{conversa_id}")
 @_uma_conexao_por_requisicao
-def buscar_conversa_do_assistente(conversa_id: int):
+def buscar_conversa_do_assistente(conversa_id: int, escopo: Escopo = Depends(qualquer_papel)):
     """Conversa com as mensagens em ordem cronologica. 404 se nao existir."""
+    exigir_do_criador(escopo, "conversas", conversa_id, f"conversa {conversa_id} nao existe")
     conversa = ia_conversas.buscar_conversa(conversa_id)
     if conversa is None:
         raise HTTPException(status_code=404, detail=f"conversa {conversa_id} nao existe")
@@ -2706,8 +2844,9 @@ def buscar_conversa_do_assistente(conversa_id: int):
 
 
 @app.delete("/ia/conversas/{conversa_id}")
-def apagar_conversa_do_assistente(conversa_id: int):
+def apagar_conversa_do_assistente(conversa_id: int, escopo: Escopo = Depends(qualquer_papel)):
     """Apaga a conversa e as mensagens dela. 404 se nao existir."""
+    exigir_do_criador(escopo, "conversas", conversa_id, f"conversa {conversa_id} nao existe")
     if not ia_conversas.apagar_conversa(conversa_id):
         raise HTTPException(status_code=404, detail=f"conversa {conversa_id} nao existe")
     return {"apagada": True}
@@ -2719,6 +2858,7 @@ async def perguntar_ao_assistente(
     pergunta: str = Form(...),
     sessao_ids: str = Form(default=""),
     anexos: list[UploadFile] = File(default=[]),
+    escopo: Escopo = Depends(qualquer_papel),
 ):
     """Pergunta do professor: grava, consulta o modelo e grava a resposta.
 
@@ -2728,6 +2868,7 @@ async def perguntar_ao_assistente(
 
     503 sem chave: capacidade nao configurada, nao bug — o resto do app funciona.
     """
+    exigir_do_criador(escopo, "conversas", conversa_id, f"conversa {conversa_id} nao existe")
     if ia_conversas.buscar_conversa(conversa_id) is None:
         raise HTTPException(status_code=404, detail=f"conversa {conversa_id} nao existe")
 
@@ -2747,6 +2888,9 @@ async def perguntar_ao_assistente(
         except ValueError:
             raise HTTPException(status_code=400, detail=f"sessao invalida: {bruto!r}")
 
+        # Papeis: a transcricao e' do professor dono da sessao e do admin; a
+        # coordenacao nunca (ver escopo.pode_ver_transcricao).
+        exigir_transcricao_visivel(escopo, sessao_id)
         aula = consultas.montar_transcricao_da_sessao(sessao_id)
         if aula is None:
             raise HTTPException(
@@ -2797,12 +2941,15 @@ async def perguntar_ao_assistente(
     arquivos_da_vez = arquivos or anexos_pendentes.recuperar(conversa_id)
 
     try:
-        resultado = chat_ia.responder_na_conversa(
-            pergunta=pergunta,
-            historico=ia_conversas.historico_para_prompt(conversa_id),
-            aulas=aulas,
-            arquivos=arquivos_da_vez,
-        )
+        # O escopo vale pras ferramentas que o modelo chamar dentro da resposta:
+        # quais ele recebe e o que cada uma enxerga (gestao/escopo.py).
+        with escopo_da_conta.usando(escopo):
+            resultado = chat_ia.responder_na_conversa(
+                pergunta=pergunta,
+                historico=ia_conversas.historico_para_prompt(conversa_id),
+                aulas=aulas,
+                arquivos=arquivos_da_vez,
+            )
     except chat_ia.ErroDeChat as erro:
         # A pergunta ja esta gravada de proposito: o professor nao perde o que
         # escreveu por causa de uma falha de rede.
@@ -2859,7 +3006,7 @@ async def perguntar_ao_assistente(
 
 
 @app.get("/ia/config")
-def ler_configuracao_da_ia():
+def ler_configuracao_da_ia(escopo: Escopo = Depends(qualquer_papel)):
     """Modelo ativo, lista curada e se ha chave no servidor."""
     return {
         "modelo": ia_preferencias.ler_modelo(),
@@ -2869,7 +3016,7 @@ def ler_configuracao_da_ia():
 
 
 @app.put("/ia/config")
-def trocar_modelo_da_ia(corpo: TrocaDeModelo):
+def trocar_modelo_da_ia(corpo: TrocaDeModelo, escopo: Escopo = Depends(so_admin)):
     """Troca o modelo. Vale na proxima pergunta, sem reiniciar a API."""
     try:
         ia_preferencias.gravar_modelo(corpo.modelo)
@@ -2895,13 +3042,14 @@ class ConteudoEditado(BaseModel):
 
 @app.get("/sessoes/{sessao_id}/conteudo")
 @_uma_conexao_por_requisicao
-def conteudo_da_aula(sessao_id: int):
+def conteudo_da_aula(sessao_id: int, escopo: Escopo = Depends(lado_professor)):
     """O que foi ensinado nesta aula: topicos, resumo e ate onde a aula foi.
 
     404 quando ainda nao ha registro — inclui a sessao que nao existe e a aula
     cujo pos-sessao ainda nao rodou. A tela trata os dois igual: nao ha o que
     mostrar.
     """
+    exigir_sessao_visivel(escopo, sessao_id)
     registro = banco.buscar_conteudo_da_sessao(sessao_id)
     if registro is None:
         raise HTTPException(
@@ -2912,7 +3060,7 @@ def conteudo_da_aula(sessao_id: int):
 
 @app.get("/sessoes/{sessao_id}/diario")
 @_uma_conexao_por_requisicao
-def diario_da_aula(sessao_id: int):
+def diario_da_aula(sessao_id: int, escopo: Escopo = Depends(lado_professor)):
     """Diario de classe da aula: conteudo + presenca, pronto pra copiar.
 
     404 so' quando a sessao nao existe. Aula SEM conteudo registrado devolve 200
@@ -2922,6 +3070,7 @@ def diario_da_aula(sessao_id: int):
     Nao chama a IA: o conteudo ja foi gerado no encerramento da aula, e este
     texto e' formatacao pura do que esta no banco.
     """
+    exigir_sessao_visivel(escopo, sessao_id)
     resultado = consultas.montar_diario_da_sessao(sessao_id)
     if resultado is None:
         raise HTTPException(status_code=404, detail=f"sessao {sessao_id} nao encontrada")
@@ -2930,7 +3079,7 @@ def diario_da_aula(sessao_id: int):
 
 @app.get("/semana")
 @_uma_conexao_por_requisicao
-def preparacao_da_semana(turma_id: int | None = None, data: str | None = None):
+def preparacao_da_semana(turma_id: int | None = None, data: str | None = None, escopo: Escopo = Depends(lado_professor)):
     """Feature F12: o que me espera nesta semana.
 
     Junta grade, plano, anexos, lembretes e os eventos da agenda numa tela so'.
@@ -2948,7 +3097,9 @@ def preparacao_da_semana(turma_id: int | None = None, data: str | None = None):
             raise HTTPException(
                 status_code=422, detail="data precisa estar no formato AAAA-MM-DD"
             ) from None
-    return gestao_semana.montar_semana(turma_id=turma_id, referencia=referencia)
+    return gestao_semana.montar_semana(
+        turma_id=turma_id, referencia=referencia, escopo=escopo
+    )
 
 
 # --- Agenda: eventos com DATA ------------------------------------------------
@@ -2961,7 +3112,8 @@ def preparacao_da_semana(turma_id: int | None = None, data: str | None = None):
 @app.get("/agenda")
 @_uma_conexao_por_requisicao
 def listar_agenda(
-    inicio: str, fim: str, turma_id: int | None = None, incluir_pessoais: bool = True
+    inicio: str, fim: str, turma_id: int | None = None, incluir_pessoais: bool = True,
+    escopo: Escopo = Depends(qualquer_papel),
 ):
     """Eventos entre `inicio` e `fim` (inclusive), em ordem de data.
 
@@ -2972,14 +3124,15 @@ def listar_agenda(
     """
     try:
         return gestao_agenda.listar_eventos(
-            inicio, fim, turma_id=turma_id, incluir_pessoais=incluir_pessoais
+            inicio, fim, turma_id=turma_id, incluir_pessoais=incluir_pessoais,
+            escopo=escopo,
         )
     except gestao_agenda.ErroDeAgenda as erro:
         raise HTTPException(status_code=422, detail=str(erro)) from erro
 
 
 @app.post("/agenda/eventos", status_code=201)
-def criar_evento_da_agenda(corpo: EventoDaAgenda):
+def criar_evento_da_agenda(corpo: EventoDaAgenda, escopo: Escopo = Depends(qualquer_papel)):
     """Cria um evento. Validacao -> 422 com a mensagem no detail."""
     try:
         evento_id = gestao_agenda.criar_evento(
@@ -2989,6 +3142,7 @@ def criar_evento_da_agenda(corpo: EventoDaAgenda):
             turma_id=corpo.turma_id,
             aula_id=corpo.aula_id,
             descricao=corpo.descricao,
+            professor_id=escopo.usuario_id,
         )
     except gestao_agenda.ErroDeAgenda as erro:
         raise HTTPException(status_code=422, detail=str(erro)) from erro
@@ -2996,11 +3150,12 @@ def criar_evento_da_agenda(corpo: EventoDaAgenda):
 
 
 @app.put("/agenda/eventos/{evento_id}")
-def editar_evento_da_agenda(evento_id: int, corpo: EventoDaAgenda):
+def editar_evento_da_agenda(evento_id: int, corpo: EventoDaAgenda, escopo: Escopo = Depends(qualquer_papel)):
     """Substitui os campos do evento. Inexistente -> 404.
 
     Substituicao TOTAL, como os outros PUT do projeto: omitir um campo o limpa.
     """
+    exigir_do_criador(escopo, "agenda_eventos", evento_id, f"evento {evento_id} nao encontrado")
     try:
         achou = gestao_agenda.editar_evento(
             evento_id,
@@ -3021,8 +3176,9 @@ def editar_evento_da_agenda(evento_id: int, corpo: EventoDaAgenda):
 
 
 @app.delete("/agenda/eventos/{evento_id}")
-def apagar_evento_da_agenda(evento_id: int):
+def apagar_evento_da_agenda(evento_id: int, escopo: Escopo = Depends(qualquer_papel)):
     """Apaga o evento e os anexos dele. Inexistente -> 404."""
+    exigir_do_criador(escopo, "agenda_eventos", evento_id, f"evento {evento_id} nao encontrado")
     if not gestao_agenda.apagar_evento(evento_id):
         raise HTTPException(
             status_code=404, detail=f"evento {evento_id} nao encontrado"
@@ -3031,13 +3187,14 @@ def apagar_evento_da_agenda(evento_id: int):
 
 
 @app.post("/agenda/eventos/{evento_id}/anexos", status_code=201)
-async def anexar_na_agenda(evento_id: int, arquivo: UploadFile = File(...)):
+async def anexar_na_agenda(evento_id: int, arquivo: UploadFile = File(...), escopo: Escopo = Depends(qualquer_papel)):
     """Anexa um arquivo ao evento. Evento inexistente -> 404.
 
     O arquivo vira BLOB no SQLite e nunca toca o disco — mesma forma do anexo
     da aula (ver salvar_anexo_da_aula). O limite de tamanho e' o do corpo da
     requisicao, aplicado pelo middleware.
     """
+    exigir_do_criador(escopo, "agenda_eventos", evento_id, f"evento {evento_id} nao encontrado")
     if gestao_agenda.buscar_evento(evento_id) is None:
         raise HTTPException(
             status_code=404, detail=f"evento {evento_id} nao encontrado"
@@ -3065,13 +3222,14 @@ async def anexar_na_agenda(evento_id: int, arquivo: UploadFile = File(...)):
 
 
 @app.post("/agenda/eventos/{evento_id}/links", status_code=201)
-def anexar_link_na_agenda(evento_id: int, corpo: LinkDoAnexo):
+def anexar_link_na_agenda(evento_id: int, corpo: LinkDoAnexo, escopo: Escopo = Depends(qualquer_papel)):
     """Anexa um LINK ao evento. Evento inexistente -> 404, link invalido -> 422.
 
     Rota separada do upload de arquivo de proposito: uma recebe multipart e a
     outra JSON, e juntar as duas num endpoint so' obrigaria a tela a montar um
     multipart pra mandar uma string.
     """
+    exigir_do_criador(escopo, "agenda_eventos", evento_id, f"evento {evento_id} nao encontrado")
     try:
         anexo_id = gestao_agenda.anexar_link(evento_id, corpo.url, corpo.nome)
     except gestao_agenda.ErroDeAgenda as erro:
@@ -3086,12 +3244,13 @@ def anexar_link_na_agenda(evento_id: int, corpo: LinkDoAnexo):
 
 @app.get("/agenda/eventos/{evento_id}/anexos")
 @_uma_conexao_por_requisicao
-def listar_anexos_da_agenda(evento_id: int):
+def listar_anexos_da_agenda(evento_id: int, escopo: Escopo = Depends(qualquer_papel)):
     """Anexos do evento — arquivos e links juntos. Evento inexistente -> 404.
 
     Nao devolve o BLOB: `eh_link` diz a' tela se o clique abre o endereco ou
     baixa o arquivo por /agenda/anexos/{id}.
     """
+    exigir_do_criador(escopo, "agenda_eventos", evento_id, f"evento {evento_id} nao encontrado")
     if gestao_agenda.buscar_evento(evento_id) is None:
         raise HTTPException(
             status_code=404, detail=f"evento {evento_id} nao encontrado"
@@ -3099,13 +3258,26 @@ def listar_anexos_da_agenda(evento_id: int):
     return gestao_agenda.listar_anexos(evento_id)
 
 
+def _exigir_anexo_da_agenda_proprio(escopo, anexo_id):
+    """Anexo de evento de outra conta = 404, igual a anexo inexistente."""
+    with banco.get_connection() as conn:
+        linha = conn.execute(
+            "SELECT evento_id FROM agenda_anexos WHERE id = ?", (anexo_id,)
+        ).fetchone()
+    detalhe = f"anexo {anexo_id} nao encontrado"
+    if linha is None:
+        raise HTTPException(status_code=404, detail=detalhe)
+    exigir_do_criador(escopo, "agenda_eventos", linha["evento_id"], detalhe)
+
+
 @app.get("/agenda/anexos/{anexo_id}")
-def baixar_anexo_da_agenda(anexo_id: int):
+def baixar_anexo_da_agenda(anexo_id: int, escopo: Escopo = Depends(qualquer_papel)):
     """Baixa um anexo. Inexistente -> 404, anexo que e' LINK -> 409.
 
     Link nao tem bytes pra devolver: quem tenta baixar um esta usando a rota
     errada, e 409 diz isso — 404 mentiria que o anexo nao existe.
     """
+    _exigir_anexo_da_agenda_proprio(escopo, anexo_id)
     with banco.get_connection() as conn:
         linha = conn.execute(
             "SELECT nome, tipo, conteudo, url FROM agenda_anexos WHERE id = ?",
@@ -3131,8 +3303,9 @@ def baixar_anexo_da_agenda(anexo_id: int):
 
 
 @app.delete("/agenda/anexos/{anexo_id}")
-def apagar_anexo_da_agenda(anexo_id: int):
+def apagar_anexo_da_agenda(anexo_id: int, escopo: Escopo = Depends(qualquer_papel)):
     """Apaga um anexo. Inexistente -> 404."""
+    _exigir_anexo_da_agenda_proprio(escopo, anexo_id)
     with banco.get_connection() as conn:
         existe = conn.execute(
             "SELECT 1 FROM agenda_anexos WHERE id = ?", (anexo_id,)
@@ -3157,7 +3330,7 @@ def formatos_do_resumo():
 
 
 @app.post("/sessoes/{sessao_id}/resumo-aluno")
-def resumo_da_aula_pro_aluno(sessao_id: int, corpo: FormatoDoResumo):
+def resumo_da_aula_pro_aluno(sessao_id: int, corpo: FormatoDoResumo, escopo: Escopo = Depends(lado_professor)):
     """Feature F7: resumo da aula escrito pro aluno estudar.
 
     POST e nao GET porque GASTA chamada de IA — um GET seria cacheado e
@@ -3170,6 +3343,7 @@ def resumo_da_aula_pro_aluno(sessao_id: int, corpo: FormatoDoResumo):
     502 quando a aula nao tem conteudo registrado: sem material, qualquer
     resumo seria invencao, e o aluno estudaria por ele.
     """
+    exigir_sessao_visivel(escopo, sessao_id)
     if consultas.montar_chamada_da_sessao(sessao_id) is None:
         raise HTTPException(status_code=404, detail=f"sessao {sessao_id} nao encontrada")
     try:
@@ -3179,7 +3353,7 @@ def resumo_da_aula_pro_aluno(sessao_id: int, corpo: FormatoDoResumo):
 
 
 @app.post("/turmas/{turma_id}/conselho")
-def rascunho_do_conselho(turma_id: int, corpo: PeriodoDoRelatorio):
+def rascunho_do_conselho(turma_id: int, corpo: PeriodoDoRelatorio, escopo: Escopo = Depends(lado_professor)):
     """Feature F2: rascunho do relatorio de conselho de classe.
 
     POST e nao GET porque a rota GASTA uma chamada de IA. Um GET seria
@@ -3193,23 +3367,29 @@ def rascunho_do_conselho(turma_id: int, corpo: PeriodoDoRelatorio):
     Vem junto o resumo do material (quantas aulas houve, quantas tinham
     conteudo) pra tela poder dizer sobre QUANTO material o texto foi escrito.
     """
+    exigir_turma_visivel(escopo, turma_id)
     if banco.buscar_turma_por_id(turma_id) is None:
         raise HTTPException(status_code=404, detail=f"turma {turma_id} nao encontrada")
     try:
         return relatorios_periodo.gerar_rascunho_do_conselho(
-            turma_id, corpo.inicio, corpo.fim, periodo=corpo.periodo
+            turma_id,
+            corpo.inicio,
+            corpo.fim,
+            periodo=corpo.periodo,
+            professor_id=escopo.professor_filtrado,
         )
     except relatorios_periodo.ErroDeRelatorio as erro:
         raise HTTPException(status_code=502, detail=str(erro)) from erro
 
 
 @app.put("/sessoes/{sessao_id}/conteudo")
-def editar_conteudo_da_aula(sessao_id: int, corpo: ConteudoEditado):
+def editar_conteudo_da_aula(sessao_id: int, corpo: ConteudoEditado, escopo: Escopo = Depends(lado_professor)):
     """Grava a correcao do professor.
 
     Carimba `editado_em`, que impede a geracao automatica de sobrescrever esta
     versao depois (ver banco.registrar_conteudo).
     """
+    exigir_sessao_visivel(escopo, sessao_id)
     editou = banco.editar_conteudo(
         sessao_id,
         topicos=corpo.topicos,
@@ -3224,7 +3404,7 @@ def editar_conteudo_da_aula(sessao_id: int, corpo: ConteudoEditado):
 
 
 @app.post("/sessoes/{sessao_id}/conteudo/gerar")
-def gerar_conteudo_da_aula(sessao_id: int):
+def gerar_conteudo_da_aula(sessao_id: int, escopo: Escopo = Depends(lado_professor)):
     """Gera (de novo) o resumo da aula quando o automatico nao saiu.
 
     POR QUE EXISTE (29/09/2026): o resumo nasce sozinho no fim da transcricao,
@@ -3239,6 +3419,7 @@ def gerar_conteudo_da_aula(sessao_id: int):
       nao tem transcricao nem quadro pra resumir
     - 503 a IA segue indisponivel: tente de novo em instantes
     """
+    exigir_sessao_visivel(escopo, sessao_id)
     if banco.ler_inicio_da_sessao(sessao_id) is None:
         raise HTTPException(status_code=404, detail=f"sessao {sessao_id} nao encontrada")
 
@@ -3316,7 +3497,7 @@ def _nome_do_arquivo(titulo, extensao, sufixo="", prefixo="material"):
 
 
 @app.post("/ia/exportar")
-def exportar_material(corpo: dict = Body(...)):
+def exportar_material(corpo: dict = Body(...), escopo: Escopo = Depends(lado_professor)):
     """Transforma o material escrito no chat em .pptx, PDF ou PDF de slides.
 
     Recebe o TEXTO pronto, e nao um id de sessao ou turma: o professor le' e
@@ -3377,7 +3558,8 @@ class AtualizarQuestoesDaLista(BaseModel):
 
 @app.get("/listas/{lista_id}")
 @_uma_conexao_por_requisicao
-def buscar_lista_de_exercicios(lista_id: int):
+def buscar_lista_de_exercicios(lista_id: int, escopo: Escopo = Depends(lado_professor)):
+    exigir_do_criador(escopo, "listas_exercicios", lista_id, f"lista {lista_id} nao existe")
     lista = listas_exercicios.buscar_lista(lista_id)
     if lista is None:
         raise HTTPException(status_code=404, detail=f"lista {lista_id} nao existe")
@@ -3386,7 +3568,8 @@ def buscar_lista_de_exercicios(lista_id: int):
 
 @app.patch("/listas/{lista_id}")
 @_uma_conexao_por_requisicao
-def atualizar_lista_de_exercicios(lista_id: int, corpo: AtualizarQuestoesDaLista):
+def atualizar_lista_de_exercicios(lista_id: int, corpo: AtualizarQuestoesDaLista, escopo: Escopo = Depends(lado_professor)):
+    exigir_do_criador(escopo, "listas_exercicios", lista_id, f"lista {lista_id} nao existe")
     lista = listas_exercicios.buscar_lista(lista_id)
     if lista is None:
         raise HTTPException(status_code=404, detail=f"lista {lista_id} nao existe")
@@ -3436,7 +3619,7 @@ _PARTES_DO_ARQUIVO_DA_LISTA = {"lista", "gabarito"}
 
 @app.get("/listas/{lista_id}/arquivo")
 @_uma_conexao_por_requisicao
-def baixar_arquivo_da_lista(lista_id: int, formato: str, parte: str):
+def baixar_arquivo_da_lista(lista_id: int, formato: str, parte: str, escopo: Escopo = Depends(lado_professor)):
     """PDF ou Word da lista/gabarito, montado SO' do banco de questoes (Task 9).
 
     Nunca le' o texto da conversa: busca a lista, pega os ids das questoes NO
@@ -3444,6 +3627,7 @@ def baixar_arquivo_da_lista(lista_id: int, formato: str, parte: str):
     §9) e monta o arquivo com `questoes_por_id`, a mesma fonte que a
     ferramenta do Cup AI usa pra montar a lista.
     """
+    exigir_do_criador(escopo, "listas_exercicios", lista_id, f"lista {lista_id} nao existe")
     if formato not in _FORMATOS_DO_ARQUIVO_DA_LISTA:
         validos = ", ".join(f"'{f}'" for f in sorted(_FORMATOS_DO_ARQUIVO_DA_LISTA))
         raise HTTPException(status_code=400, detail=f"formato inválido: use {validos}")
@@ -3502,14 +3686,16 @@ def _plano_ou_404(plano_id):
 
 @app.get("/planos-de-aula/{plano_id}")
 @_uma_conexao_por_requisicao
-def buscar_plano_de_aula(plano_id: int):
+def buscar_plano_de_aula(plano_id: int, escopo: Escopo = Depends(lado_professor)):
+    exigir_do_criador(escopo, "planos_de_aula", plano_id, f"plano {plano_id} nao existe")
     return _plano_ou_404(plano_id)
 
 
 @app.get("/planos-de-aula/{plano_id}/arquivo")
 @_uma_conexao_por_requisicao
-def baixar_arquivo_do_plano(plano_id: int, formato: str):
+def baixar_arquivo_do_plano(plano_id: int, formato: str, escopo: Escopo = Depends(lado_professor)):
     """Word ou PDF montado SO' dos campos salvos, nunca do texto da conversa."""
+    exigir_do_criador(escopo, "planos_de_aula", plano_id, f"plano {plano_id} nao existe")
     if formato not in _ARQUIVOS_DO_PLANO:
         raise HTTPException(status_code=422, detail="formato inválido: use 'pdf' ou 'docx'")
     plano = _plano_ou_404(plano_id)
@@ -3523,8 +3709,15 @@ def baixar_arquivo_do_plano(plano_id: int, formato: str):
 
 
 @app.post("/planos-de-aula/{plano_id}/agenda")
-def gravar_plano_na_agenda(plano_id: int, corpo: GravarPlanoNaAgenda):
+def gravar_plano_na_agenda(plano_id: int, corpo: GravarPlanoNaAgenda, escopo: Escopo = Depends(lado_professor)):
     """Grava o plano no encontro (aula, data) da turma. 409 pede confirmacao."""
+    exigir_do_criador(escopo, "planos_de_aula", plano_id, f"plano {plano_id} nao existe")
+    # O plano e' dele, mas a AULA onde ele grava tambem precisa ser: senao um
+    # plano apontando pra aula de outro professor sobrescreveria a preparacao
+    # dele (papeis, 03/10/2026).
+    aula_do_plano = (planos_de_aula.buscar_plano(plano_id) or {}).get("aula_id")
+    if aula_do_plano is not None:
+        exigir_aula_visivel(escopo, aula_do_plano)
     try:
         agenda_do_plano.gravar_na_agenda(plano_id, corpo.substituir)
     except agenda_do_plano.PlanoInexistenteError:
@@ -3556,12 +3749,13 @@ def _roteiro_ou_404(plano_id):
 
 
 @app.post("/planos-de-aula/{plano_id}/roteiro")
-def gerar_roteiro_do_plano(plano_id: int):
+def gerar_roteiro_do_plano(plano_id: int, escopo: Escopo = Depends(lado_professor)):
     """Gera (ou gera de novo) o roteiro. Pode levar ~40s quando o Gemini insiste.
 
     O anterior so' e' substituido depois que o novo validou: falha aqui nunca
     deixa o professor sem roteiro.
     """
+    exigir_do_criador(escopo, "planos_de_aula", plano_id, f"plano {plano_id} nao existe")
     try:
         return roteiros_de_aula.gerar_e_salvar(plano_id)
     except roteiros_de_aula.PlanoInexistenteError:
@@ -3581,15 +3775,17 @@ def gerar_roteiro_do_plano(plano_id: int):
 
 @app.get("/planos-de-aula/{plano_id}/roteiro")
 @_uma_conexao_por_requisicao
-def buscar_roteiro_do_plano(plano_id: int):
+def buscar_roteiro_do_plano(plano_id: int, escopo: Escopo = Depends(lado_professor)):
+    exigir_do_criador(escopo, "planos_de_aula", plano_id, f"plano {plano_id} nao existe")
     _plano_ou_404(plano_id)
     return _roteiro_ou_404(plano_id)
 
 
 @app.get("/planos-de-aula/{plano_id}/roteiro/arquivo")
 @_uma_conexao_por_requisicao
-def baixar_arquivo_do_roteiro(plano_id: int, formato: str):
+def baixar_arquivo_do_roteiro(plano_id: int, formato: str, escopo: Escopo = Depends(lado_professor)):
     """Word ou PDF montado SO' do roteiro salvo."""
+    exigir_do_criador(escopo, "planos_de_aula", plano_id, f"plano {plano_id} nao existe")
     if formato not in _ARQUIVOS_DO_ROTEIRO:
         raise HTTPException(status_code=422, detail="formato inválido: use 'pdf' ou 'docx'")
     plano = _plano_ou_404(plano_id)

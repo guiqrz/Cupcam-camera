@@ -66,21 +66,28 @@ def _texto_valido(bruto):
     return texto[:LIMITE_DE_TEXTO]
 
 
-def _frequencia_media_da_turma(turma_id, inicio, fim):
+def _frequencia_media_da_turma(turma_id, inicio, fim, professor_id=None):
     """Percentual medio de presenca da turma no periodo, ou None.
 
     AGREGADO, sempre. Devolve um numero sobre a turma inteira — nenhum RA, nenhum
     nome. E' o unico dado de presenca que o prompt do conselho ve.
     """
+    # `professor_id` (papeis, 03/10/2026): so' as aulas de que ele e' dono.
+    filtro, parametros = "", (turma_id, inicio, fim)
+    if professor_id is not None:
+        filtro = " AND COALESCE(s.professor_id, a.professor_id) = ?"
+        parametros = (turma_id, inicio, fim, professor_id)
     with banco.get_connection() as conn:
         linha = conn.execute(
             """SELECT COUNT(*) AS total, SUM(c.presente) AS presentes
                  FROM chamada c
                  JOIN sessoes s ON s.id = c.sessao_id
+                 LEFT JOIN aulas a ON a.id = s.aula_id
                 WHERE s.turma_id = ?
                   AND s.iniciada_em >= ?
-                  AND s.iniciada_em < date(?, '+1 day')""",
-            (turma_id, inicio, fim),
+                  AND s.iniciada_em < date(?, '+1 day')"""
+            + filtro,
+            parametros,
         ).fetchone()
 
     if not linha or not linha["total"]:
@@ -118,9 +125,11 @@ def _gerar(prompt, enviar):
     return texto
 
 
-def _carregar_aulas(turma_id, inicio, fim):
+def _carregar_aulas(turma_id, inicio, fim, professor_id=None):
     """Aulas do periodo, com a checagem que impede relatorio sobre o nada."""
-    aulas = banco.listar_sessoes_da_turma_no_periodo(turma_id, inicio, fim)
+    aulas = banco.listar_sessoes_da_turma_no_periodo(
+        turma_id, inicio, fim, professor_id=professor_id
+    )
     if not aulas:
         raise ErroDeRelatorio(
             "Nenhuma aula desta turma foi registrada no período escolhido. "
@@ -147,7 +156,9 @@ def _resumo_do_material(aulas):
     }
 
 
-def gerar_rascunho_do_conselho(turma_id, inicio, fim, periodo=None, enviar=None):
+def gerar_rascunho_do_conselho(
+    turma_id, inicio, fim, periodo=None, enviar=None, professor_id=None
+):
     """Rascunho do relatorio de conselho de classe (F2).
 
     `inicio` e `fim` sao "AAAA-MM-DD", com o fim inclusivo. `periodo` e' o
@@ -155,9 +166,11 @@ def gerar_rascunho_do_conselho(turma_id, inicio, fim, periodo=None, enviar=None)
 
     Devolve dict com `texto`, `modelo` e o resumo do material. NAO grava nada e
     NAO envia nada: o professor le, corrige e cola onde quiser.
+
+    `professor_id` (papeis, 03/10/2026): so' as aulas dele entram no rascunho.
     """
-    aulas = _carregar_aulas(turma_id, inicio, fim)
-    frequencia = _frequencia_media_da_turma(turma_id, inicio, fim)
+    aulas = _carregar_aulas(turma_id, inicio, fim, professor_id=professor_id)
+    frequencia = _frequencia_media_da_turma(turma_id, inicio, fim, professor_id=professor_id)
 
     prompt = montar_prompt_do_conselho(
         aulas,

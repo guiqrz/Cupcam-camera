@@ -71,12 +71,16 @@ def _inicio_da_semana(dia):
     return dia - datetime.timedelta(days=dia.weekday())
 
 
-def montar_semana(turma_id=None, referencia=None):
+def montar_semana(turma_id=None, referencia=None, escopo=None):
     """As aulas da semana, com o que esta pronto e o que falta.
 
     `turma_id` None traz todas as turmas — e' a visao de quem da' aula em
     varias. `referencia` e' qualquer dia da semana desejada (default: hoje).
+
+    `escopo` (papeis, 03/10/2026): professor so' ve as aulas e os eventos dele.
+    None = tudo, como antes.
     """
+    professor_id = escopo.professor_filtrado if escopo is not None else None
     _preparar_banco()
     hoje = referencia or datetime.date.today()
     segunda = _inicio_da_semana(hoje)
@@ -85,6 +89,9 @@ def montar_semana(turma_id=None, referencia=None):
     with get_connection() as conn:
         filtro = "WHERE a.turma_id = ?" if turma_id else ""
         parametros = (turma_id,) if turma_id else ()
+        if professor_id is not None:
+            filtro = (filtro + " AND" if filtro else "WHERE") + " a.professor_id = ?"
+            parametros += (professor_id,)
         aulas = conn.execute(
             f"""SELECT a.id, a.turma_id, a.dia_semana, a.hora_inicio, a.hora_fim,
                        t.nome AS turma, m.nome AS materia
@@ -128,7 +135,7 @@ def montar_semana(turma_id=None, referencia=None):
     #
     # Uma consulta pro periodo inteiro, em vez de uma por dia.
     eventos = agenda.listar_eventos(
-        segunda.isoformat(), domingo.isoformat(), turma_id=turma_id
+        segunda.isoformat(), domingo.isoformat(), turma_id=turma_id, escopo=escopo
     )
 
     eventos_por_data = {}

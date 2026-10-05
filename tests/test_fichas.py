@@ -15,6 +15,8 @@ import cupcam.persistencia.banco as banco
 from cupcam.gestao import fichas
 
 
+from conftest import headers_de_admin
+
 def _turma_com_alunos(quantos=2):
     with banco.get_connection() as conn:
         turma_id = conn.execute(
@@ -321,7 +323,7 @@ def test_rota_da_ficha_aceita_descricao(banco_temporario, monkeypatch):
     import cupcam.web.api as api
 
     monkeypatch.setattr(api, "API_KEY", "chave-de-teste")
-    cliente = TestClient(api.app)
+    cliente = TestClient(api.app, headers=headers_de_admin())
     cabecalho = {"X-API-Key": "chave-de-teste"}
 
     _turma_com_alunos()

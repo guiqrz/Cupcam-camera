@@ -33,6 +33,8 @@ para a feature E (material do aluno).
 
 import logging
 
+from cupcam.gestao import escopo as esc
+
 from cupcam.ia.ferramentas import (
     agenda, aluno, consulta, exercicios, historico, material, material_adaptado,
     planejamento, plano_de_aula, turma,
@@ -150,6 +152,40 @@ ACOES_QUE_EXIGEM_CONFIRMACAO = {
 # ensina o professor a confirmar no automatico.
 
 
+# Ferramentas por papel (subprojetos B+C, 03/10/2026).
+#
+# Professor: tudo, menos o cadastro da escola (aluno e turma sao da
+# coordenacao). Coordenacao: so' o que a tela Coordenacao mostra -- turmas,
+# alunos, grade (so' horario) -- mais a agenda e os lembretes dela. Nada de
+# sessao, historico, conteudo de aula, plano ou material: a coordenacao nao
+# entra nas telas do professor, e o chat seria uma porta lateral pra elas.
+# Admin: todas.
+_SO_DA_COORDENACAO = frozenset({"cadastrar_alunos", "editar_aluno", "criar_turma"})
+_DA_COORDENACAO = frozenset({
+    "listar_turmas", "listar_alunos", "buscar_aluno", "ver_grade",
+    "cadastrar_alunos", "editar_aluno", "criar_turma", "adicionar_aulas",
+    "gerenciar_agenda", "gerenciar_lembretes",
+})
+RECUSA_DO_PAPEL = "Esta conta não tem acesso a essa ação."
+
+
+def ferramentas_do_papel(papel):
+    """Nomes das ferramentas que `papel` pode usar."""
+    if papel == "admin":
+        return frozenset(EXECUTORES)
+    if papel == "coordenacao":
+        return _DA_COORDENACAO
+    return frozenset(EXECUTORES) - _SO_DA_COORDENACAO
+
+
+def _liberadas_agora():
+    """Ferramentas do escopo em curso; todas quando nao ha' escopo (antes dos papeis)."""
+    escopo = esc.escopo_atual()
+    if escopo is None:
+        return frozenset(EXECUTORES)
+    return ferramentas_do_papel(escopo.papel)
+
+
 def _gravou_sem_confirmacao(nome, argumentos, resultado):
     """True quando a ferramenta diz ter gravado sem o professor ter confirmado.
 
@@ -181,6 +217,10 @@ def executar(nome, argumentos, anexos=None, **extras):
     executor = EXECUTORES.get(nome)
     if executor is None:
         return {"ok": False, "erro": f"ferramenta {nome!r} não existe"}
+    # Defesa extra: a ferramenta fora do papel nem e' declarada ao modelo, mas
+    # ele pode inventar o nome.
+    if nome not in _liberadas_agora():
+        return {"ok": False, "erro": RECUSA_DO_PAPEL}
 
     if nome in FERRAMENTAS_COM_ANEXO:
         resultado = executor(argumentos or {}, anexos=anexos, **extras)
@@ -274,7 +314,8 @@ def declaracoes():
     As descricoes sao instrucao de comportamento, nao so' documentacao — e' o
     texto que o modelo le pra decidir quando chamar e o que NAO fazer.
     """
-    return [
+    liberadas = _liberadas_agora()
+    todas = [
         {
             "name": "listar_turmas",
             "description": (
@@ -1158,3 +1199,5 @@ def declaracoes():
             },
         },
     ]
+    # Papeis (03/10/2026): ferramenta fora do papel nem chega ao modelo.
+    return [d for d in todas if d["name"] in liberadas]
