@@ -6,6 +6,7 @@ import pytest
 
 import cupcam.main as m
 from cupcam import modos
+from cupcam.ia_visao.veredito import Veredito
 
 
 @pytest.fixture(autouse=True)
@@ -176,7 +177,11 @@ class PainelFalso:
         self.chamadas_desenhar = []  # lista dos dicts `dados` recebidos
         self.fechou = False
         self.pedir_saida = False  # se True, desenhar() devolve True (simula tecla 'q')
+        self.pedidos_ia = []  # um bool por desenhar(): True simula a tecla i naquele frame
         PainelFalso.instancias.append(self)
+
+    def consumir_pedido_ia(self):
+        return self.pedidos_ia.pop(0) if self.pedidos_ia else False
 
     def desenhar(self, frame, dados):
         self.chamadas_desenhar.append(dados)
@@ -186,7 +191,7 @@ class PainelFalso:
         self.fechou = True
 
 
-def _mockar_painel(monkeypatch, pedir_saida=False):
+def _mockar_painel(monkeypatch, pedir_saida=False, pedidos_ia=None):
     """Faz m.Painel construir PainelFalsos e devolve a lista de instancias criadas.
 
     pedir_saida controla se o painel vai pedir pra sair no primeiro desenhar()
@@ -196,6 +201,7 @@ def _mockar_painel(monkeypatch, pedir_saida=False):
     def construir(sala_id, nome_turma=None, sessao_id=None):
         painel = PainelFalso(sala_id, nome_turma=nome_turma, sessao_id=sessao_id)
         painel.pedir_saida = pedir_saida
+        painel.pedidos_ia = list(pedidos_ia or [])
         return painel
 
     monkeypatch.setattr(m, "Painel", construir)
@@ -2361,3 +2367,100 @@ def test_inicializa_o_banco_antes_de_sincronizar(monkeypatch):
 
     assert m._inicializar_e_sincronizar_banco() is True
     assert ordem == ["inicializar", "sincronizar"]
+
+
+class _AnalisadorFalso:
+    """Faz o papel da IA: conta as chamadas e responde "escrevendo" pra todos."""
+
+    def __init__(self):
+        self.chamadas = 0
+
+    def __call__(self, frame, caixas, hora_da_foto):
+        self.chamadas += 1
+        item = {"acao": "escrevendo", "atento": True, "motivo": "x"}
+        return Veredito(hora_da_foto, tuple(caixas), tuple(item for _ in caixas))
+
+
+def _rodar_com_ia(monkeypatch, frames, pedidos_ia, analisador, debug=True, fabrica=None):
+    class DetectorComUmaPessoa:
+        def detectar_pessoas_e_celulares(self, frame):
+            return [(0, 0, 100, 200)], []
+
+    instancias = _mockar_painel(monkeypatch, pedidos_ia=pedidos_ia)
+    monkeypatch.setattr(m, "MOSTRAR_DEBUG", debug)
+    monkeypatch.setattr(m, "criar_analisador", fabrica if fabrica is not None else (lambda: analisador))
+    monkeypatch.setattr(m, "Camera", lambda: CameraFalsa(frames=frames))
+    monkeypatch.setattr(m, "Detector", DetectorComUmaPessoa)
+    monkeypatch.setattr(m, "ExtractorLandmarks", ExtratorFalso)
+    monkeypatch.setattr(m, "Classificador", ClassificadorFalso)
+    monkeypatch.setattr(m, "Agregador", AgregadorFalso)
+    _mockar_banco(monkeypatch)
+    _mockar_mqtt(monkeypatch)
+    m.main()
+    return instancias
+
+
+def test_ia_comeca_desligada_e_nada_sai_sem_a_tecla(monkeypatch):
+    analisador = _AnalisadorFalso()
+    instancias = _rodar_com_ia(monkeypatch, ["f1", "f2", "f3"], [], analisador)
+    assert analisador.chamadas == 0
+    dados = instancias[0].chamadas_desenhar[-1]
+    assert dados["status_ia"] == "IA desligada"
+    assert dados["acoes_ia"] == [None]
+
+
+def test_tecla_i_liga_e_a_acao_aparece_no_frame_seguinte(monkeypatch):
+    analisador = _AnalisadorFalso()
+    instancias = _rodar_com_ia(monkeypatch, ["f1", "f2"], [True], analisador)
+    assert analisador.chamadas == 1
+    primeiro, segundo = instancias[0].chamadas_desenhar
+    assert primeiro["acoes_ia"] == [None]
+    assert segundo["acoes_ia"][0]["acao"] == "escrevendo"
+    assert segundo["status_ia"] == "IA ligada"
+
+
+def test_ia_ligada_grava_o_log_de_comparacao(monkeypatch):
+    _rodar_com_ia(monkeypatch, ["f1", "f2"], [True], _AnalisadorFalso())
+    with open(m.IA_VISAO_LOG_PATH, encoding="utf-8") as arquivo:
+        linhas = arquivo.read().splitlines()
+    assert len(linhas) == 1 and '"ia": "escrevendo"' in linhas[0]
+
+
+def test_sem_chave_a_tecla_nao_liga(monkeypatch):
+    instancias = _rodar_com_ia(monkeypatch, ["f1", "f2"], [True], None)
+    assert instancias[0].chamadas_desenhar[-1]["status_ia"] == "IA indisponivel (sem chave)"
+
+
+def test_sem_painel_a_ia_nem_e_criada(monkeypatch):
+    criada = []
+    instancias = _mockar_painel(monkeypatch)
+    monkeypatch.setattr(m, "MOSTRAR_DEBUG", False)
+    monkeypatch.setattr(m, "criar_analisador", lambda: criada.append("criou"))
+    monkeypatch.setattr(m, "Camera", lambda: CameraFalsa(frames=["f1"]))
+    monkeypatch.setattr(m, "Detector", DetectorFalso)
+    monkeypatch.setattr(m, "ExtractorLandmarks", ExtratorFalso)
+    monkeypatch.setattr(m, "Classificador", ClassificadorFalso)
+    monkeypatch.setattr(m, "Agregador", AgregadorFalso)
+    _mockar_banco(monkeypatch)
+    _mockar_mqtt(monkeypatch)
+    m.main()
+    assert criada == [] and instancias == []
+
+
+def test_tecla_i_fora_do_modo_aula_nao_envia(monkeypatch):
+    # CUPCAM_MODO_INICIAL e "descanso" conferidos em cupcam/main.py:_modo_inicial
+    # e cupcam/modos.py (05/10).
+    monkeypatch.setenv("CUPCAM_MODO_INICIAL", "descanso")
+    analisador = _AnalisadorFalso()
+    instancias = _rodar_com_ia(monkeypatch, ["f1", "f2"], [True], analisador)
+    assert analisador.chamadas == 0
+    assert instancias[0].chamadas_desenhar[-1]["status_ia"] == "IA so no modo Aula"
+
+
+def test_falha_ao_criar_analisador_nao_derruba_a_camera(monkeypatch):
+    def fabrica_que_quebra():
+        raise RuntimeError("chave=SEGREDO")
+
+    instancias = _rodar_com_ia(monkeypatch, ["f1", "f2"], [True], None, fabrica=fabrica_que_quebra)
+    assert len(instancias[0].chamadas_desenhar) == 2
+    assert instancias[0].chamadas_desenhar[-1]["status_ia"] == "IA indisponivel (sem chave)"
