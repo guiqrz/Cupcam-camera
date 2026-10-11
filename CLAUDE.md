@@ -53,7 +53,6 @@
 
 **Ambiente do usuário:**
 - Python 3.14.6 (via launcher `py`), VS Code com extensão Claude Code (conta Pro).
-- Bibliotecas instaladas: opencv-python 4.13.0, mediapipe 0.10.35, ultralytics 8.4.83, numpy 2.5.0, scikit-learn 1.9.0, pandas 3.0.3, pytest 9.1.1, insightface 1.0.1, onnxruntime 1.27.0.
 - Câmera disponível: apenas webcam de notebook Acer Nitro V15 — câmera definitiva (Logitech C920S) ainda não chegou.
 - **Máquina (verificado em 30/07/2026):** Acer Nitro V15 — Intel Core i7-13620H, 10 núcleos / 16 threads, 7,7 GB de RAM, **NVIDIA RTX 3050 6 GB (Laptop)**. A linha anterior dizia "notebook Acer (2013)", o que estava **errado** e invertia qualquer recomendação de modelo pesado: num i5 de 2010 o Whisper `small` roda ~3,6× **mais lento** que o tempo real (inviável); neste i7, ~6× mais rápido — medido em 30/07 com o Parakeet.
 - **A GPU está EM USO desde 06/09/2026 — mas só no YOLO.** O `torch` foi trocado pela build CUDA (`2.11.0+cu128`), e `torch.cuda.is_available()` é `True` na RTX 3050. O YOLO passa por `ultralytics`/PyTorch, então quem decide o dispositivo dele é o `torch` — `YOLO_DEVICE` no `config.py` detecta sozinho (`cuda:0` quando há GPU, `cpu` quando não há) e a variável de ambiente de mesmo nome vence a detecção. Medido no mesmo instante, mesma foto: YOLO **171,1 ms em CPU → 23,3 ms em GPU (7,3×)**; o frame inteiro caiu de 236,5 para 95,9 ms.
@@ -92,13 +91,6 @@
 - Razão da escolha: heurística fixa teria implicações psicológicas ao definir arbitrariamente o que é desatenção.
 
 **Estrutura de pastas aprovada:**
-```
-Cupcam/
-  cupcam/         ← sistema principal (main.py, config.py + subpastas)
-  models/         ← body_language_pose.pkl (gerado pelos tools), yolov8n.pt, holistic_landmarker.task
-  tools/          ← collect_data.py, train_model.py, coords_pose*.csv (um arquivo por coletor)
-  tests/          ← testes automatizados (pytest), um arquivo test_*.py por módulo testado
-```
 Cada subpasta de `cupcam/` tem seu próprio `__init__.py`.  
 `tools/` é completamente separado de `cupcam/` — o sistema principal nunca depende dos scripts de coleta/treino, apenas lê o `.pkl` final.  
 `tests/` importa de `cupcam/` para testá-lo (mão única: testes dependem do sistema, nunca o contrário).
@@ -114,11 +106,7 @@ Cada subpasta de `cupcam/` tem seu próprio `__init__.py`.
 8. Painel visual + insights (definida em 10/07/2026) — painel OpenCV completo em `cupcam/visualizacao/painel.py` (vídeo + demarcações + contagens + barras de engajamento + chamada N/M + FPS real + modo calibração de similaridade facial via `MODO_CALIBRACAO` em `config.py`), e insights pós-sessão em `cupcam/analytics/insights.py` gravados na tabela `insights` do SQLite pro site (outro repositório) exibir ao professor: `resumo_sessao`, `queda_atencao`, `recomendacao`, `presenca_padrao` (único com RA — só presença), `comparativo_sessoes`. Decisão explícita: NÃO construir dashboard web neste repositório — o site do outro time é quem mostra as coisas pro professor; o CUPCAM entrega o dado pronto no banco.
 
 **Pendências por fase:**
-- Fase 1: ✅ concluída — Mosquitto instalado e funcionando como serviço do Windows; bug de falha silenciosa da câmera (`isOpened()` não verificado) corrigido em 03/07/2026
-- Fase 2: ✅ implementada e validada com câmera real (02/07/2026); revisão de bugs em 03/07/2026 não encontrou problema — falta rodada de coleta de dados mais variada (múltiplas sessões) pra melhorar generalização; não bloqueia avanço
-- Fase 3: ✅ implementada, testada e validada ao vivo com câmera real (03/07/2026 — aluno cadastrado reconhecido e marcado presente); bug de timestamp em UTC corrigido — falta calibrar `LIMIAR_SIMILARIDADE_ROSTO` com um segundo aluno de teste (ver Fase 6)
-- Fase 4: ✅ implementada, testada e validada ao vivo (03/07/2026) — MQTT + persistência de engajamento no SQLite; dois bugs corrigidos (timestamp em UTC, flood de mensagens MQTT do evento de celular)
-- Fase 5: ✅ implementada e testada (03/07/2026) — visualização de debug opcional, avisos de terceiros suprimidos no terminal, README revisado, critérios de aceitação verificados; revisão de bugs não encontrou problema
+- Fases 1–5: ✅ concluídas (histórico no git).
 - Fase 6: ✅ concluída (11/07/2026) — itens 1 (resiliência a falha por frame), 2 (roster dinâmico, com fix de `marcar_presenca` no caminho) e 3 (log persistente, `cupcam.log`) concluídos em 06/07; item 4 (calibração do limiar facial) fechado em 11/07 com teste presencial: desconhecido ~0.40 (rejeitado), cadastrado entre 0.67 (ao vivo) e 0.85 (foto boa) — `LIMIAR_SIMILARIDADE_ROSTO = 0.55` (meio entre pior genuíno e impostor), `MODO_CALIBRACAO` desligado. Bônus: a resiliência do item 1 foi validada de graça quando dois processos disputaram a câmera — o perdedor encerrou a sessão limpo sozinho
 - Fase 7: 🔲 em andamento (06/07/2026) — opção 1 (automação via pasta `entrada/`, sem API) ✅ concluída, testada e validada ao vivo; opção 2 (API formal pro site integrar diretamente) é decisão futura, deliberadamente adiada até o projeto avançar mais
 - Fase 8: ✅ concluída e validada ao vivo (10-11/07/2026, 152 testes) — painel visual completo + insights no SQLite; dois bugs pré-existentes corrigidos no caminho (`cadastrar_turma` agora valida HH:MM, rejeita turma cruzando a meia-noite e normaliza hora sem zero à esquerda — `9:00` gravado como texto era invisível pra `buscar_turma_atual`, que compara horário como string; visto num banco real). Validação ao vivo em 11/07 (sessão 6): chamada automática com 2 alunos (ambos `presente=1`), engajamento por segundo, insights no encerramento, FPS 8–10 no painel. Travamento de FPS ~1 diagnosticado por profiling e corrigido em `reconhecedor.py`: `FaceAnalysis` carregava os 5 modelos do buffalo_l e rodava 3 inúteis por rosto (landmarks 3D/2D, gênero/idade) = 2.1s por ciclo de reconhecimento; com `allowed_modules=["detection", "recognition"]` + `det_size=(320, 320)` caiu pra ~0.3–0.5s, mesma similaridade. Revisitar `det_size` com a C920S (aluno distante = recorte pequeno, pode exigir 640). Teste multi-pessoa foi superficial (foto na tela é pequena pro YOLO, média ~1.1 pessoa/frame) — validação multi-pessoa real fica pro cenário com a C920S. Versão do scikit-learn alinhada em 10/07/2026 (1.8.0 → 1.9.0, mesma do `.pkl` — suíte sem warnings)
