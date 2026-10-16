@@ -18,15 +18,16 @@ echo   ========================================
 echo.
 
 REM --- A chave. Sem ela a API sobe com a de desenvolvimento, ou nem sobe. ---
-if not exist "%TEMP%\CHAVE_CUPCAM.txt" (
+REM Mora em %LOCALAPPDATA%\Cupcam, que o Windows nao limpa (a %TEMP% limpava e a
+REM chave sumia). A %TEMP% fica so' como reserva pra quem ainda nao migrou.
+set "PASTA_CHAVES=%LOCALAPPDATA%\Cupcam"
+if not exist "%PASTA_CHAVES%\CHAVE_CUPCAM.txt" if not exist "%TEMP%\CHAVE_CUPCAM.txt" (
     echo   [X] A chave nao foi encontrada em:
-    echo       %TEMP%\CHAVE_CUPCAM.txt
+    echo       %PASTA_CHAVES%\CHAVE_CUPCAM.txt
     echo.
-    echo   A pasta Temp do Windows e' limpa de tempos em tempos, e a chave
-    echo   provavelmente foi apagada. Sem ela a API nao sobe exposta.
-    echo.
-    echo   Pra gerar uma nova ^(e trocar tambem na Vercel, senao tudo da 401^):
-    echo       py -c "import secrets; print(secrets.token_urlsafe(32))"
+    echo   Ela precisa ser a MESMA que esta em CUPCAM_API_KEY na Vercel,
+    echo   senao o site recebe 401 quando estiver apontando pra este notebook.
+    echo   Grave o valor nesse arquivo ^(uma linha, sem espaco^) e rode de novo.
     echo.
     pause
     exit /b 1

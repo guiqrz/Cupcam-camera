@@ -27,13 +27,29 @@ param(
 
 $ErrorActionPreference = "Stop"
 
+# Onde as chaves moram. %LOCALAPPDATA%\Cupcam primeiro: o Windows nao limpa essa
+# pasta, e so' a conta do usuario le. A %TEMP% era o lugar antigo e o Windows a
+# esvazia de tempos em tempos — a chave sumia e o app nao subia. Ela continua
+# na lista so' como reserva pra quem ainda nao migrou.
+$pastasDasChaves = @((Join-Path $env:LOCALAPPDATA "Cupcam"), $env:TEMP)
+
+function Ler-ArquivoDeChave([string]$nomeDoArquivo) {
+    foreach ($pasta in $pastasDasChaves) {
+        $caminho = Join-Path $pasta $nomeDoArquivo
+        if (Test-Path $caminho) {
+            $valor = (Get-Content $caminho -Raw)
+            if ($valor) {
+                Write-Host "Chave lida de $caminho" -ForegroundColor DarkGray
+                return $valor.Trim()
+            }
+        }
+    }
+    return ""
+}
+
 # 1. A chave. Sem ela nao ha o que fazer.
 if (-not $Chave) {
-    $arquivoDaChave = Join-Path $env:TEMP "CHAVE_CUPCAM.txt"
-    if (Test-Path $arquivoDaChave) {
-        $Chave = (Get-Content $arquivoDaChave -Raw).Trim()
-        Write-Host "Chave lida de $arquivoDaChave" -ForegroundColor DarkGray
-    }
+    $Chave = Ler-ArquivoDeChave "CHAVE_CUPCAM.txt"
 }
 
 if (-not $Chave) {
@@ -59,11 +75,7 @@ if ($Chave -eq "cupcam-dev-trocar-no-dia") {
 #    proprio: sao valores diferentes de proposito, e guardar os dois no mesmo
 #    lugar convidaria a colar um no campo do outro.
 if (-not $ChaveDaCamera) {
-    $arquivoDaChaveDaCamera = Join-Path $env:TEMP "CHAVE_CUPCAM_CAMERA.txt"
-    if (Test-Path $arquivoDaChaveDaCamera) {
-        $ChaveDaCamera = (Get-Content $arquivoDaChaveDaCamera -Raw).Trim()
-        Write-Host "Chave da camera lida de $arquivoDaChaveDaCamera" -ForegroundColor DarkGray
-    }
+    $ChaveDaCamera = Ler-ArquivoDeChave "CHAVE_CUPCAM_CAMERA.txt"
 }
 
 # Recusa antes de subir, e nao um aviso: sem esta chave o notebook rejeita o
