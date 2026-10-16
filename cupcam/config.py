@@ -251,7 +251,9 @@ INTERVALO_VERIFICACAO_ENTRADA_SEGUNDOS = 10
 # qualquer pessoa com a URL leria dado pessoal. O valor real NUNCA vai pro git:
 # definir a variavel de ambiente CUPCAM_API_KEY com um valor secreto.
 CHAVE_DE_DESENVOLVIMENTO = "cupcam-dev-trocar-no-dia"
-API_KEY = os.environ.get("CUPCAM_API_KEY", CHAVE_DE_DESENVOLVIMENTO)
+# .strip(): espaco ou Enter colado sem querer no painel do Render (invisivel la')
+# fazia a comparacao falhar e o site inteiro dar 401 (15/10/2026).
+API_KEY = os.environ.get("CUPCAM_API_KEY", CHAVE_DE_DESENVOLVIMENTO).strip()
 
 # Chave SEPARADA pra instancia que roda no notebook (20/08/2026).
 #

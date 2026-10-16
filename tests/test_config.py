@@ -32,6 +32,22 @@ def test_manter_audio_desligado_por_padrao():
 # com senha conhecida no instante em que o tunel abre. A API serve nome e RA de
 # alunos, entao a guarda recusa SUBIR em vez de so' avisar.
 
+def test_chave_da_nuvem_ignora_espaco_e_quebra_de_linha_nas_pontas(monkeypatch):
+    """Colar a chave no painel do Render leva junto, facil, um espaco ou Enter
+    no fim — que o painel nao mostra. Sem o strip, a comparacao letra a letra
+    falha e o site inteiro da 401 sem nenhuma pista (15/10/2026). A chave da
+    camera ja' tinha essa protecao; a da nuvem nao."""
+    import importlib
+
+    monkeypatch.setenv("CUPCAM_API_KEY", "  chave-de-teste \r\n")
+    try:
+        recarregado = importlib.reload(config)
+        assert recarregado.API_KEY == "chave-de-teste"
+    finally:
+        monkeypatch.undo()
+        importlib.reload(config)
+
+
 def test_local_com_chave_de_desenvolvimento_pode_subir():
     """Rodar local com o default e' o fluxo normal — clonar e rodar sem
     configurar nada nao pode dar erro."""
